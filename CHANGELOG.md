@@ -7,7 +7,8 @@ Found by running the official conformance suite
 (`modelcontextprotocol/conformance` 0.2.0-alpha.12) against micromcp, by
 differential testing against the Python and TypeScript SDK servers and
 clients, and by a review against the 2026-07-28 specification.
-`server-stateless` now passes on both transports.
+`server-stateless` and every Tasks scenario this server's scope covers now
+pass on both transports.
 - **A handshake method inside a modern envelope is an unknown method.**
   `initialize` or `ping` sent with a well-formed 2026-07-28 envelope is
   answered `404` / `-32601`, as the transport requires of any method a server
@@ -63,6 +64,86 @@ clients, and by a review against the 2026-07-28 specification.
   accepts SSE gets a finished `text/event-stream` body, the acknowledgment
   first and then the result, as the spec orders them; it was the JSON result
   alone. A JSON-only client still gets JSON.
+
+### Tasks (experimental)
+- **`task=` on `mcp.tool()`**: the Tasks extension
+  (`io.modelcontextprotocol/tasks`, ext-tasks v0.2.3). A client that declares
+  the extension on its request gets a task handle (`resultType: "task"`) and
+  polls `tasks/get`; `tasks/cancel` and `tasks/update` are served too.
+  `task=True` runs inline for other clients; `task="required"` refuses them
+  with `-32021` under `400`. `server/discover` advertises the extension only
+  when a task can be made (a store and an in-process task tool, or a runner
+  tool); the legacy `initialize` does not, and 2025-era requests
+  always run inline. Bad calls (unknown or hidden tool, bad arguments, auth,
+  guards) are answered at once and never become tasks.
+- How a run ends: a result, or an ordinary exception as `isError`, completes
+  the task (the inline and task paths share one result tail, so they cannot
+  answer differently); `micromcp.Error` fails it with that JSON-RPC error;
+  `tasks/cancel` cancels it; `task_timeout` fails it with `-32603`.
+- `Context` works unchanged in a task: a progress message becomes the task's
+  `statusMessage`, log messages are dropped, and `cancelled` follows
+  `tasks/cancel`. New: `ctx.task_id` and `ctx.set_status(message)`, safe from
+  a sync handler's thread; store writes are spaced a second apart.
+- **The task store is explicit**: server option `tasks=` (a `TaskStore`,
+  such as `MemoryTaskStore()` for one process) is required when a tool has
+  `task=` and no `runner=`; without it the server raises `ValueError` naming
+  the tool. Nothing is made by default, so per-process memory under several
+  workers is always a stated choice. A task tool registered after the server
+  was built with no store makes no tasks: `task=True` runs inline (one error
+  logged per tool), `task="required"` answers a declaring client with a
+  logged `500`. Runner tools need no store; `tasks/*` are served when a store
+  was given or a runner tool exists. Further server options
+  `task_timeout=`, `task_result_ttl=`, `task_poll=`, `task_workers=` (a pool
+  of its own for sync task handlers), `max_tasks=` (one more is `503`), and
+  `task_owner=`. Tasks run on the server's loop (ASGI) or the background loop
+  (WSGI, where `timeout=` does not apply); `close()` fails running tasks.
+- Security: 256-bit task IDs; with `authenticate=`, a task is bound to its
+  creator's `sub` (paired with `claims["iss"]`) or `task_owner(principal)`,
+  and an unknown, expired, or another caller's task is one indistinguishable
+  `-32602` "Task not found". The task methods bind `Mcp-Name` to
+  `params.taskId`. Arguments are not stored, results count against
+  `max_body`, and task IDs never reach the log above debug.
+- `subscriptions/listen` checks `notifications.taskIds` (a list of strings;
+  `-32021` without the extension) and acknowledges none of them.
+- New constants `TASKS_EXT`, `MISSING_CAPABILITY`, `TASK_TIMEOUT`,
+  `TASK_RESULT_TTL`, `TASK_POLL`, `TASK_WORKERS`, `MAX_TASKS`. Declaring
+  `io.modelcontextprotocol/tasks` by hand in `MCP(extensions=...)` is refused.
+- **Task runners**: `mcp.tool(task=..., runner=...)` hands a tool's tasks to
+  a `TaskRunner` (`start`, `get`, `cancel`, all synchronous, called on the
+  request pool) that runs them elsewhere; `start` returning `None` runs the
+  call inline. The server keeps every check, the owner binding, and "Task not
+  found"; `tasks/*` ask each runner, then the in-process store. A runner's
+  tool receives its arguments as validated JSON values, unconverted, inline
+  too, and may not take a `Context`. New public `tool_result(tool, value)`
+  and `tool_error(text)` on the server build results exactly as an inline
+  call would; inline calls, in-process tasks, and `tool_result` share one
+  result tail.
+- **`QueueRunner`, `TaskTokens`, `JobState`**: a `TaskRunner` for any job
+  queue that can look a job up by its ID, in the standard library. A
+  subclass supplies `enqueue(tool, job, kwargs)` and `lookup(tool, job,
+  job_id) -> JobState | None` (optionally `stop`, `secrets`, `same_job`);
+  `add(mcp, fn, job, required=False, **options)` registers the tool. Job
+  states `queued`, `running`, `done`, `failed`, and `cancelled` map to MCP
+  task states; a `lookup` that raises or answers an unknown state is logged
+  and the task reads `working`, "status unavailable". The task ID is a
+  `TaskTokens` token (HMAC-SHA256, `<body>.<signature>` in base64url) over
+  the job ID, owner key, and tool, so no store is kept: `secret` (16 bytes
+  or more, or a list for rotation), `salt=`, `max_age=`; read in constant
+  time, and never raising on a bad token.
+- **`DjangoTasks`** (importable from `micromcp`; Django imported lazily), a
+  `QueueRunner`: `@jobs.tool(mcp)` above Django 6.0's `@task` enqueues calls
+  on the task's backend and reads results back by a signed task ID, with no
+  store. New `secret=`; by default it signs with `SECRET_KEY` and also
+  verifies with `SECRET_KEY_FALLBACKS`, read when first needed. A backend
+  that cannot read results back runs calls inline. A failed Django task
+  completes as `isError` naming only the exception class.
+- **`CeleryTasks`** (importable from `micromcp`; Celery imported lazily; the
+  `celery` extra), a `QueueRunner`: `@jobs.tool(mcp)` above `@app.task` sends
+  calls to Celery with `apply_async` and reads `AsyncResult` back by a signed
+  task ID, with no store. An app with no result backend, or a task with
+  `ignore_result`, runs calls inline. `tasks/cancel` revokes the job
+  (`terminate=True` to stop a running one). A failed job completes as
+  `isError` naming only the exception class.
 
 ## 0.3.1 — 2026-11-17
 

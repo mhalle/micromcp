@@ -1,4 +1,6 @@
-"""Django adapters. Django is imported lazily, when a view is built."""
+"""Django adapters: views, and Django Tasks as a task runner. Django is
+imported lazily, when a view is built or a task is registered or read, so
+importing micromcp never imports Django."""
 
 from __future__ import annotations
 
@@ -6,6 +8,7 @@ import io
 
 from ..asgi import ASGIServer
 from ..core import _encode
+from ..tasks import JobState, QueueRunner
 from ..wsgi import Server
 
 
@@ -86,3 +89,123 @@ def django_async_view(server: ASGIServer):
         return resp
 
     return view
+
+
+# Django `TaskResultStatus` values, as JobState states.
+_DJANGO_STATES = {"READY": "queued", "RUNNING": "running", "SUCCESSFUL": "done",
+                  "FAILED": "failed"}
+
+
+class DjangoTasks(QueueRunner):
+    """Run task tools on Django Tasks (`django.tasks`, Django 6.0+): a call from
+    a client that declares the Tasks extension is enqueued on the task's
+    backend, and `tasks/get` reads its `TaskResult` back, so the web process
+    runs nothing and any worker can answer. A `QueueRunner`; experimental, see
+    sections 12.3 and 13.4 of docs/design/tasks.md.
+
+        jobs = DjangoTasks()
+
+        @jobs.tool(mcp)
+        @task
+        def build_report(account: int, fmt: str = "pdf") -> dict: ...
+
+    The task ID is a `TaskTokens` token holding the result ID, the owner key,
+    and the tool, so there is no store to keep. It is signed, not encrypted:
+    its holder can read those, and nothing else is in it.
+
+    secret    the signing secret(s), as for TaskTokens; None (the default)
+              signs with Django's SECRET_KEY and also verifies with
+              SECRET_KEY_FALLBACKS, read when first needed, so rotating the
+              key the Django way keeps issued tasks readable
+    max_age   seconds a task is reachable after it is created (its `ttlMs`)
+    salt      separates these tokens from other uses of the secret; change it
+              to invalidate every token issued
+
+    Django Tasks cannot cancel, so `tasks/cancel` is acknowledged and the work
+    goes on. A failed task completes with an `isError` result naming only the
+    exception class; the traceback stays on the server. A backend that cannot
+    be read for a valid token reads as `working`, "status unavailable". One
+    instance serves one MCP.
+    """
+
+    def __init__(self, *, secret=None, max_age: float = 86400.0, salt: str = "micromcp.tasks"):
+        super().__init__(secret=secret, salt=salt, max_age=max_age)
+
+    def secrets(self):
+        from django.conf import settings
+        return [settings.SECRET_KEY, *getattr(settings, "SECRET_KEY_FALLBACKS", ())]
+
+    def same_job(self, a, b) -> bool:
+        # A module reloaded, or `replace=True` with the same decorated
+        # function: two Task objects, one function.
+        return a.func is b.func
+
+    def tool(self, mcp, *, required: bool = False, **options):
+        """Register a Django task as a tool of `mcp`, as `mcp.tool` would
+        register its function (name, schema, description), with `task=True`
+        (`"required"` when `required=True`) and this runner; other options
+        pass through to `mcp.tool`. Returns the task unchanged, so
+        `.enqueue()` works as before. Use it above `@task`."""
+        # The decorator's own arguments are refused at once, before any task.
+        if self._mcp is not None and self._mcp is not mcp:
+            raise ValueError("this DjangoTasks already serves another MCP; make one per MCP")
+        for key in ("task", "runner"):
+            if key in options:
+                raise TypeError(f"DjangoTasks.tool sets {key}= itself")
+        if not isinstance(required, bool):
+            raise TypeError("required must be a bool")
+
+        def wrap(t):
+            from django.tasks import Task
+            if not isinstance(t, Task):
+                raise TypeError("DjangoTasks.tool registers a django.tasks Task: put it above "
+                                "@task")
+            if t.takes_context:
+                raise ValueError(f"task {t.name!r} takes a context: a tool cannot supply "
+                                 f"Django's TaskContext")
+            return self.add(mcp, t.func, t, required=required, **options)
+        return wrap
+
+    # -- QueueRunner hooks --------------------------------------------------
+    # Both run on micromcp's pool threads, outside Django's request cycle, so
+    # stale or broken connections are closed here, as a request would, before
+    # and after.
+    def enqueue(self, tool, job, kwargs):
+        if not job.get_backend().supports_get_result:
+            # A backend that cannot report results (Django's own immediate
+            # one, say) would issue a task nobody can ever read: run inline.
+            return None
+        from django.db import close_old_connections
+        close_old_connections()
+        try:
+            return job.enqueue(**kwargs).id
+        finally:
+            close_old_connections()
+
+    def lookup(self, tool, job, job_id):
+        from django.db import close_old_connections
+        from django.tasks.exceptions import TaskResultDoesNotExist, TaskResultMismatch
+        close_old_connections()
+        try:
+            res = job.get_result(job_id)
+        except (TaskResultDoesNotExist, TaskResultMismatch):
+            return None
+        finally:
+            close_old_connections()
+        # Any other exception (a database blip) reaches QueueRunner.get, which
+        # logs it and answers "status unavailable".
+        status = str(getattr(res.status, "value", res.status))
+        when = res.finished_at or res.started_at or res.enqueued_at
+        updated = when.timestamp() if when else None
+        state = _DJANGO_STATES.get(status)
+        if state == "done":
+            return JobState("done", value=res.return_value, updated=updated)
+        if state == "failed":
+            # The class name only: a message or traceback can carry anything
+            # the server knows, and the caller is not the server's operator.
+            path = res.errors[-1].exception_class_path if res.errors else ""
+            return JobState("failed", error=path.rsplit(".", 1)[-1] or None, updated=updated)
+        if state is None:
+            # A status this Django does not have yet: still going, by name.
+            return JobState("running", message=status.lower(), updated=updated)
+        return JobState(state, updated=updated)

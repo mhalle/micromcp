@@ -18,21 +18,26 @@ import os
 import pathlib
 import queue
 import re
+import secrets
 import threading
+import time
 
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from ._constants import (
     CANCEL_GRACE, CORS_HEADERS, HANDSHAKE_METHODS, HEADER_MISMATCH, INTERNAL_ERROR,
     INVALID_PARAMS, INVALID_REQUEST, KEEPALIVE, LIST_METHODS, LOG_LEVELS, MAX_BODY, MAX_URI,
-    LEGACY_VERSIONS, META_CAPS, META_CLIENT, META_LOG, META_SERVER, META_SUB, META_VER,
-    METHOD_NOT_FOUND, OFFLOAD_BYTES, PARSE_ERROR, PROTOCOL, QUEUE_SIZE, ROUTING_HEADERS,
-    SERVER_CARD, SERVER_CARD_MIME, SERVER_CARD_SCHEMA, SINGLETON_HEADERS, DIRECTORY_MIME,
-    SKILLS_EXT, STREAM_BUDGET, UNSUPPORTED_VERSION, WELL_KNOWN, WORKERS, log,
+    LEGACY_VERSIONS, MAX_TASKS, META_CAPS, META_CLIENT, META_LOG, META_SERVER, META_SUB, META_VER,
+    METHOD_NOT_FOUND, MISSING_CAPABILITY, OFFLOAD_BYTES, PARSE_ERROR, PROTOCOL, QUEUE_SIZE,
+    ROUTING_HEADERS, SERVER_CARD, SERVER_CARD_MIME, SERVER_CARD_SCHEMA, SINGLETON_HEADERS,
+    DIRECTORY_MIME, SKILLS_EXT, STREAM_BUDGET, TASK_POLL, TASK_RESULT_TTL, TASK_TIMEOUT,
+    TASK_WORKERS, TASKS_EXT, UNSUPPORTED_VERSION, WELL_KNOWN, WORKERS, log,
 )
 from .errors import Error, Unauthorized, _Reply, _err
 from .markers import Context
 from .skills import read_contents
+from .tasks import TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
 from .schema import _check, _from_json
 
@@ -473,6 +478,10 @@ class _ResourceNotFound(Error):
         super().__init__(INVALID_PARAMS, "Resource not found", data={"uri": uri})
 
 
+def _error_result(text: str) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
 class _BadArguments:
     """What `_bind_call` hands back for arguments that fail the tool's schema
     or conversion. The call is answered with an in-band `isError` result, so
@@ -485,7 +494,170 @@ class _BadArguments:
         self.message = message
 
     def result(self):
-        return {"content": [{"type": "text", "text": self.message}], "isError": True}
+        return _error_result(self.message)
+
+
+# ---------------------------------------------------------------- tasks (experimental)
+_TASK_METHODS = frozenset({"tasks/get", "tasks/cancel", "tasks/update"})
+_STATUS_EVERY = 1.0     # seconds between status-message writes for one task
+_PURGE_EVERY = 30.0     # seconds between purges of expired tasks, outside task creation
+
+
+class _TaskShape(dict):
+    """A result that is a task (CreateTaskResult, GetTaskResult). It names its
+    own `resultType`, and its `ttlMs` is the task's lifetime, so `respond`
+    must not give it the cache defaults every other result gets: inheriting
+    `ttlMs: 0` would make a live task read as already expired."""
+
+
+def _declares_tasks(params) -> bool:
+    """True when this request's own capabilities declare the Tasks extension.
+    The spec decides per request: an earlier declaration never carries over."""
+    caps = (params.get("_meta") or {}).get(META_CAPS)
+    ext = caps.get("extensions") if isinstance(caps, dict) else None
+    return isinstance(ext, dict) and isinstance(ext.get(TASKS_EXT), dict)
+
+
+def _needs_tasks() -> Error:
+    """-32021, naming the extension the client must declare; 400, as the spec
+    requires for this code over HTTP."""
+    return Error(MISSING_CAPABILITY, "Missing required client capability",
+                 data={"requiredCapabilities": {"extensions": {TASKS_EXT: {}}}})
+
+
+def _names_task_ids(params) -> bool:
+    subs = params.get("notifications")
+    return isinstance(subs, dict) and "taskIds" in subs
+
+
+def _iso(t: float) -> str:
+    """Epoch seconds as the ISO 8601 UTC timestamp the wire carries."""
+    return datetime.datetime.fromtimestamp(t, datetime.UTC).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _rpc_error(code, message, data=None) -> dict:
+    """A JSON-RPC error object to store on a failed task. `data` that will not
+    serialize is dropped here, or every later `tasks/get` would fail on it."""
+    out = {"code": code, "message": str(message)}
+    if data is not None:
+        try:
+            json.dumps(data, allow_nan=False)
+            out["data"] = data
+        except (TypeError, ValueError):
+            log.warning("a task's error data is not JSON-serializable; dropped")
+    return out
+
+
+class _RunnerFailed(Exception):
+    """A TaskRunner method raised; the runner's exception is its __cause__."""
+
+
+def _runner_record_problem(rec, owner) -> str | None:
+    """Why the record `runner.start` returned cannot be a task handle, or None.
+    The ID goes into a header and into later requests, so it is checked here,
+    once, rather than trusted."""
+    if not isinstance(rec, TaskRecord):
+        return f"start must return a TaskRecord or None, not {type(rec).__name__}"
+    tid = rec.task_id
+    if not isinstance(tid, str) or not tid or len(tid) > MAX_URI \
+            or any(ord(c) < 0x21 or ord(c) > 0x7E for c in tid):
+        return (f"task_id must be 1 to {MAX_URI} printable ASCII characters without "
+                f"spaces (it travels in the Mcp-Name header)")
+    if rec.owner != owner:
+        return "the record's owner is not the one start was given"
+    if rec.status not in TASK_STATUSES:
+        return f"unknown status {rec.status!r}"
+    return None
+
+
+def _on_loop(loop) -> bool:
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:                     # a worker thread: no running loop
+        return False
+
+
+def _call_on(loop, fn, *args):
+    """Run `fn(*args)` on `loop`: at once when this is its thread, else soon."""
+    if _on_loop(loop):
+        fn(*args)
+        return
+    try:
+        loop.call_soon_threadsafe(fn, *args)
+    except RuntimeError:                     # the loop is closed: nothing left to stop
+        pass
+
+
+def _quietly(fn, *args, **kw):
+    """A store write nobody waits for: a failure is logged, not lost."""
+    try:
+        fn(*args, **kw)
+    except Exception:
+        log.exception("task store write failed")
+
+
+class _TaskRun:
+    """One task running in this process: what stops it, and its status
+    messages on their way to the store.
+
+    `status()` may be called from any thread, since a sync handler runs on a
+    pool thread. Writes are spaced `_STATUS_EVERY` apart so a tight loop
+    cannot flood the store; a message that arrives too soon waits on a timer
+    on the loop, so the latest one always lands, at the latest when the run
+    ends. A blocking store is never written on the event loop itself.
+    """
+
+    def __init__(self, core, store, task_id, tool, loop):
+        self.core, self.store, self.task_id, self.tool, self.loop = core, store, task_id, tool, loop
+        self.stop = threading.Event()        # what `ctx.cancelled` reads
+        self.handle = None                   # the asyncio.Task, once scheduled
+        self._lock = threading.Lock()
+        self._pending = None                 # the latest message not yet written
+        self._last = float("-inf")           # time.monotonic() of the last write
+        self._timer = False                  # a delayed write is scheduled
+        self._ended = False
+
+    def status(self, message):
+        with self._lock:
+            if self._ended:
+                return
+            self._pending = message
+            if self._timer:
+                return                       # the scheduled write takes the latest
+            wait = self._last + _STATUS_EVERY - time.monotonic()
+            if wait > 0:
+                self._timer = True
+            else:
+                self._last, self._pending = time.monotonic(), None
+        if wait > 0:
+            _call_on(self.loop, self.loop.call_later, wait, self._flush)
+        else:
+            self._write(message)
+
+    def _flush(self):
+        with self._lock:
+            self._timer = False
+            if self._ended or self._pending is None:
+                return
+            message, self._pending = self._pending, None
+            self._last = time.monotonic()
+        self._write(message)
+
+    def _write(self, message):
+        if self.store.blocking and _on_loop(self.loop):
+            self.core._aux.submit(functools.partial(
+                _quietly, self.store.set_message, self.task_id, message, time.time()))
+        else:
+            _quietly(self.store.set_message, self.task_id, message, time.time())
+
+    def end(self):
+        """Stop taking messages. Returns the one still waiting, if any, for
+        the final write to carry."""
+        with self._lock:
+            self._ended = True
+            message, self._pending = self._pending, None
+        return message
 
 
 class _Core:
@@ -534,6 +706,29 @@ class _Core:
                       the RFC 9728 document stay micromcp's. For plain routes
                       beside /mcp, such as links a tool returns to things it
                       renders.
+
+    Tasks (experimental, the `io.modelcontextprotocol/tasks` extension; they
+    apply to tools registered with `task=`):
+
+    tasks             a TaskStore, such as `MemoryTaskStore()` for one process.
+                      Required when a tool runs its tasks here (`task=` with no
+                      `runner=`): None then raises ValueError, since no store
+                      is ever made for you. Per-process memory under several
+                      workers is a choice the operator must make in writing,
+                      not a default nobody noticed. Tools with `runner=` need
+                      no store.
+    task_timeout      seconds a task may run before it is cancelled and failed
+                      (the WSGI `timeout=` does not apply to tasks)
+    task_result_ttl   seconds a finished task is kept after it ends
+    task_poll         seconds, sent to clients as `pollIntervalMs`
+    task_workers      thread-pool size for sync task handlers, apart from
+                      `workers`, so long jobs cannot hold every request thread
+    max_tasks         tasks running at once; one more is refused with 503
+    task_owner        (principal) -> str, the key that binds a task to whoever
+                      created it; may be `async def`. The default is the
+                      principal's `sub`, paired with `claims["iss"]` when
+                      present. Without `authenticate=` tasks have no owner and
+                      the unguessable task ID is the only credential.
     """
 
     def __init__(self, mcp: MCP, *, allowed_origins=(), allowed_hosts=(),
@@ -541,7 +736,10 @@ class _Core:
                  workers=WORKERS, timeout=300.0, stream_budget=STREAM_BUDGET,
                  keepalive=KEEPALIVE, cancel_grace=CANCEL_GRACE,
                  queue_size=QUEUE_SIZE, offload_bytes=OFFLOAD_BYTES,
-                 legacy=None, resource_metadata=None, server_card=None, fallback=None):
+                 legacy=None, resource_metadata=None, server_card=None, fallback=None,
+                 tasks=None, task_timeout=TASK_TIMEOUT, task_result_ttl=TASK_RESULT_TTL,
+                 task_poll=TASK_POLL, task_workers=TASK_WORKERS, max_tasks=MAX_TASKS,
+                 task_owner=None):
         if legacy not in (None, "stateless"):
             raise ValueError('legacy must be None or "stateless"')
         if path and not str(path).startswith("/"):
@@ -606,6 +804,41 @@ class _Core:
         # Pre-dispatch work (authenticate, parsing large bodies) gets its own
         # lane, so untrusted handler code can never starve the auth path.
         self._aux = _Pool(max(2, workers // 4), "micromcp-aux")
+        self._init_tasks(tasks, task_timeout, task_result_ttl, task_poll, task_workers,
+                         max_tasks, task_owner)
+
+    def _init_tasks(self, store, timeout, result_ttl, poll, workers, max_tasks, owner):
+        if store is not None and not isinstance(store, TaskStore):
+            raise TypeError("tasks must be a TaskStore, such as MemoryTaskStore()")
+        for label, v, low in (("task_timeout", timeout, 0), ("task_poll", poll, 0),
+                              ("task_result_ttl", result_ttl, None)):
+            # Finite, since each becomes an integer count of milliseconds.
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not (0 <= v < float("inf")) or (low is not None and v <= low):
+                raise ValueError(f"{label} must be a finite number of seconds"
+                                 + (" above 0" if low is not None else " (0 or more)"))
+        for label, v in (("task_workers", workers), ("max_tasks", max_tasks)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{label} must be an int of 1 or more")
+        if owner is not None and not callable(owner):
+            raise TypeError("task_owner must be a callable (principal) -> str")
+        if store is None:
+            local = [e["name"] for e in list(self.mcp.tools.values())
+                     if e.get("_task") and e.get("_runner") is None]
+            if local:
+                raise ValueError(
+                    f"tool {local[0]!r} has task= but no runner=, so its tasks run in this "
+                    f"process and need a store: pass tasks= to the server, such as "
+                    f"tasks=MemoryTaskStore() for one process")
+        self._tasks_given = store
+        self.task_timeout, self.task_result_ttl, self.task_poll = timeout, result_ttl, poll
+        self.max_tasks, self.task_owner = max_tasks, owner
+        self._task_pool = _Pool(workers, "micromcp-task")
+        self._warned_fork = False
+        self._no_store_logged: set[str] = set()   # tool names, logged once each
+        self._purged_at = float("-inf")
+        self._task_gen = None
+        self._task_state()
 
     async def offload(self, fn, *args, aux=False):
         """Run a blocking callable off the loop, with contextvars. A full pool
@@ -618,9 +851,13 @@ class _Core:
             pool, functools.partial(ctx.run, fn, *args))
 
     def close(self):
-        """Release the worker pools. Idempotent; the ASGI lifespan calls it."""
+        """Release the worker pools, and fail the tasks still running here so
+        a store that outlives this process does not keep them as `working`.
+        Idempotent; the ASGI lifespan calls it."""
+        self._close_tasks()
         self._pool.shutdown()
         self._aux.shutdown()
+        self._task_pool.shutdown()
 
     # -- HTTP-level answers -----------------------------------------------
     def _origin_ok(self, headers) -> bool:
@@ -826,7 +1063,7 @@ class _Core:
                if era == "legacy" else ())
         return self.extra_headers("POST", headers, 200, own)
 
-    def _capabilities(self) -> dict:
+    def _capabilities(self, modern=True) -> dict:
         caps = {"tools": {"listChanged": False},
                 "resources": {"subscribe": False, "listChanged": False},
                 "prompts": {"listChanged": False},
@@ -834,6 +1071,10 @@ class _Core:
         ext = copy.deepcopy(self.mcp.extensions)
         if self.mcp.skills:
             ext[SKILLS_EXT] = {"directoryRead": True}
+        if modern and self._tasks_offered():
+            # Not to a 2025-era client: its era's tasks were another protocol,
+            # and this server runs every call of that era inline.
+            ext[TASKS_EXT] = {}
         if ext:
             caps["extensions"] = ext
         return caps
@@ -935,6 +1176,23 @@ class _Core:
             args = params.get("arguments")
             if args is not None and not isinstance(args, dict):
                 raise Error(INVALID_PARAMS, "params.arguments must be an object")
+        if method in _TASK_METHODS and era == "modern" and self._tasks_on():
+            # The same binding for the task methods: clients route them by
+            # Mcp-Name to the instance holding the task. A 2025-era request
+            # falls through to "unknown method"; tasks are not of its era.
+            tid = params.get("taskId")
+            if not isinstance(tid, str):
+                raise Error(INVALID_PARAMS, "params.taskId must be a string")
+            if len(tid) > MAX_URI:
+                raise Error(INVALID_PARAMS, "params.taskId is too long")
+            if _decode_hdr(headers.get("mcp-name")) != tid:
+                raise Error(HEADER_MISMATCH, "Mcp-Name header does not match params.taskId")
+            if method == "tasks/update":
+                answers = params.get("inputResponses")
+                if not isinstance(answers, dict) or not all(
+                        isinstance(v, dict) for v in answers.values()):
+                    raise Error(INVALID_PARAMS,
+                                "params.inputResponses must be an object of objects")
         if (method in LIST_METHODS or method in ("skills/list", "resources/directory/read")) \
                 and params.get("cursor") is not None:
             # We never issue cursors, so any cursor is one we did not issue.
@@ -953,6 +1211,11 @@ class _Core:
                                      or not all(isinstance(u, str) for u in uris)):
                 raise Error(INVALID_PARAMS,
                             "params.notifications.resourceSubscriptions must be a list of strings")
+            ids = subs.get("taskIds")
+            if ids is not None and (not isinstance(ids, list)
+                                    or not all(isinstance(t, str) for t in ids)):
+                raise Error(INVALID_PARAMS,
+                            "params.notifications.taskIds must be a list of strings")
         return method, params, era
 
     def _validate_modern(self, ver, method, headers, meta):
@@ -1032,7 +1295,7 @@ class _Core:
             return {}
         pv = params.get("protocolVersion")
         out = {"protocolVersion": pv if pv in LEGACY_VERSIONS else LEGACY_VERSIONS[0],
-               "capabilities": self._capabilities(),
+               "capabilities": self._capabilities(modern=False),
                "serverInfo": self.mcp.server_info()}
         if self.mcp.instructions:
             out["instructions"] = self.mcp.instructions
@@ -1053,6 +1316,11 @@ class _Core:
                    else _check(kwargs, entry["inputSchema"]))
         if problem:
             return _BadArguments(f"Invalid arguments for tool {name}: {problem}")
+        if entry.get("_runner") is not None:
+            # A runner's tool gets the JSON values themselves, in both modes:
+            # what crosses to its queue must be JSON, and the function must
+            # see the same values whether it runs there or inline here.
+            return kwargs
         try:
             return {k: _from_json(v, entry["_hints"].get(k)) for k, v in kwargs.items()}
         except Exception:
@@ -1061,32 +1329,101 @@ class _Core:
             return _BadArguments(f"Invalid arguments for tool {name}")
 
     # -- dispatch ---------------------------------------------------------
+    async def _queue_on(self, pool, fn, *args):
+        """Run a blocking callable on `pool`, waiting for a thread rather than
+        refusing: for work already accepted (a running task, a store write it
+        depends on), where a 503 has no client left to receive it."""
+        ctx = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, functools.partial(ctx.run, fn, *args))
+
+    async def _invoke(self, entry, kwargs=None, pool=None):
+        """Call a handler. Sync handlers (and generators) run on the request
+        pool, which refuses when full; or on `pool`, the task pool, which
+        queues."""
+        fn, kwargs = entry["_fn"], kwargs or {}
+        off = self.offload if pool is None else functools.partial(self._queue_on, pool)
+        if _is_async(fn):
+            out = fn(**kwargs)
+        else:
+            try:
+                out = await off(functools.partial(fn, **kwargs))
+            except asyncio.CancelledError:
+                # Threads cannot be interrupted: the call keeps running
+                # until it returns. Make that visible. For a task this is
+                # routine (tasks/cancel, or the timeout), and a handler that
+                # polls ctx.cancelled is already stopping: not a warning.
+                (log.warning if pool is None else log.info)(
+                    "sync handler %r abandoned on cancellation; its thread "
+                    "runs until it returns (poll ctx.cancelled to stop early)",
+                    entry.get("name"))
+                raise
+        if inspect.isawaitable(out):
+            out = await out
+        if inspect.isgenerator(out):
+            out = await off(list, out)
+        elif inspect.isasyncgen(out):
+            out = [x async for x in out]
+        return out
+
+    async def _tool_result(self, entry, kwargs, pool=None) -> dict:
+        """Run a tool and turn what it returns into a CallToolResult; an
+        ordinary exception becomes an in-band `isError`, and an `Error`
+        propagates. Inline calls and in-process tasks both end here."""
+        try:
+            value = await self._invoke(entry, kwargs, pool)
+        except Error:
+            raise                      # transport-level answers (503 busy) keep their status
+        except Exception as exc:
+            return _error_result(str(exc))
+        return self._shape(entry, value)
+
+    def _shape(self, entry, value) -> dict:
+        """What a tool returned, as a CallToolResult: content conversion and
+        the `outputSchema` check. The one tail shared by inline calls,
+        in-process tasks, and `tool_result` (task runners), so no two of them
+        can ever answer the same value differently."""
+        name = entry["name"]
+        try:
+            result = _as_content(value)
+        except Error:
+            raise
+        except Exception as exc:
+            return _error_result(str(exc))
+        if "outputSchema" in entry:
+            sc = result.get("structuredContent")
+            problem = ("no structuredContent returned" if sc is None
+                       else _check(sc, entry["outputSchema"]))
+            if problem:
+                return _error_result(f"tool {name!r} result does not match "
+                                     f"its outputSchema: {problem}")
+        return result
+
+    def tool_result(self, tool: str, value) -> dict:
+        """The result an inline call of `tool` would answer had it returned
+        `value`: content conversion, the `outputSchema` check (a mismatch is
+        an `isError` result), and the envelope, exactly as an in-process task
+        stores it. For TaskRunners, which report results computed elsewhere.
+        Synchronous and safe on any thread. Raises LookupError when no tool of
+        that name is registered."""
+        entry = self.mcp.tools.get(tool)
+        if entry is None:
+            raise LookupError(f"no tool named {tool!r} is registered")
+        return self._complete(self._shape(entry, value))
+
+    def tool_error(self, text: str) -> dict:
+        """An `isError` result carrying `text`, enveloped as `tool_result`'s
+        are: a tool-level failure the model reads. Say nothing in `text` that
+        the caller must not see; a traceback never belongs here."""
+        if not isinstance(text, str):
+            raise TypeError("tool_error text must be a string")
+        return self._complete(_error_result(text))
+
     async def _dispatch(self, method, params, principal, emit=None, stop=None, bound=None,
                         era="modern"):
         """Async so handlers may be `async def`. Sync handlers run on the pool."""
         m = self.mcp
-
-        async def run(entry, kwargs=None):
-            fn, kwargs = entry["_fn"], kwargs or {}
-            if _is_async(fn):
-                out = fn(**kwargs)
-            else:
-                try:
-                    out = await self.offload(functools.partial(fn, **kwargs))
-                except asyncio.CancelledError:
-                    # Threads cannot be interrupted: the call keeps running
-                    # until it returns. Make that visible.
-                    log.warning("sync handler %r abandoned on cancellation; its thread "
-                                "runs until it returns (poll ctx.cancelled to stop early)",
-                                entry.get("name"))
-                    raise
-            if inspect.isawaitable(out):
-                out = await out
-            if inspect.isgenerator(out):
-                out = await self.offload(list, out)
-            elif inspect.isasyncgen(out):
-                out = [x async for x in out]
-            return out
+        run = self._invoke
 
         async def public(entries):
             out = []
@@ -1099,7 +1436,7 @@ class _Core:
                 out.append(item)
             return out
 
-        def inject(entry, kwargs):
+        def inject(entry, kwargs, ctx=None):
             if entry["_principal"]:
                 kwargs[entry["_principal"]] = principal
             if entry["_context"]:
@@ -1107,8 +1444,8 @@ class _Core:
                 # 2026-07-28 sends log messages only to a request that names a
                 # level; a 2025-era request has no such field and gets them all.
                 level = meta.get(META_LOG) or (None if era == "modern" else LOG_LEVELS[0])
-                kwargs[entry["_context"]] = Context(emit, meta.get("progressToken"), stop, meta,
-                                                    log_level=level)
+                kwargs[entry["_context"]] = ctx or Context(emit, meta.get("progressToken"), stop,
+                                                           meta, log_level=level)
 
         if method == "server/discover":
             # Era negotiation. A modern client probes this FIRST; answering it
@@ -1149,23 +1486,35 @@ class _Core:
             kwargs = bound if bound is not None else await self._bind_call(params, principal, False)
             if isinstance(kwargs, _BadArguments):
                 return kwargs.result()
+            # Everything above answers at once, so a bad call never becomes a
+            # task. A 2025-era call always runs inline: that era cannot
+            # declare the extension, and its own tasks were another protocol.
+            mode = entry.get("_task") if era == "modern" else False
+            if mode and entry.get("_runner") is None and self._tasks_given is None:
+                # Registered after the server was built, with no store (the
+                # constructor refuses the rest): no task can be made for it.
+                if mode == "required" and _declares_tasks(params):
+                    # Every such 500 is logged, as any server fault is.
+                    log.error("tool %r has task=\"required\" but this server was built "
+                              "without tasks=, so it cannot make the task: answered 500. "
+                              "Pass tasks= (such as MemoryTaskStore()) to the server", name)
+                    raise Error(INTERNAL_ERROR, "Internal error", 500)
+                self._no_store(name)
+                if mode is True:
+                    mode = False         # inline, for every client
+            if mode:
+                if _declares_tasks(params):
+                    if entry.get("_runner") is None:
+                        return await self._start_task(entry, kwargs, params, principal, inject)
+                    handle = await self._start_runner(entry, kwargs, principal)
+                    if handle is not None:
+                        return handle
+                    # The runner made no task of it: inline, as for a client
+                    # without the extension.
+                elif mode == "required":
+                    raise _needs_tasks()
             inject(entry, kwargs)
-            try:
-                result = _as_content(await run(entry, kwargs))
-            except Error:
-                raise                      # transport-level answers (503 busy) keep their status
-            except Exception as exc:
-                return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
-            if "outputSchema" in entry:
-                sc = result.get("structuredContent")
-                problem = ("no structuredContent returned" if sc is None
-                           else _check(sc, entry["outputSchema"]))
-                if problem:
-                    return {"content": [{"type": "text",
-                                         "text": f"tool {name!r} result does not match "
-                                                 f"its outputSchema: {problem}"}],
-                            "isError": True}
-            return result
+            return await self._tool_result(entry, kwargs)
 
         if method == "resources/read":
             uri = params.get("uri") or ""
@@ -1262,6 +1611,8 @@ class _Core:
 
         if m.skills and method in ("skills/list", "skills/get", "resources/directory/read"):
             return await self._skills(method, params, principal)
+        if method in _TASK_METHODS and self._tasks_on():
+            return await self._task_method(method, params, principal)
 
         raise Error(METHOD_NOT_FOUND, f"unknown method {method!r}", 404)
 
@@ -1298,6 +1649,380 @@ class _Core:
         if uri not in children:
             raise Error(INVALID_PARAMS, f"{uri} is not a directory resource", data={"uri": uri})
         return {"resources": [children[uri][k] for k in sorted(children[uri])]}
+
+    # -- tasks (experimental: io.modelcontextprotocol/tasks) ---------------
+    def _tasks_offered(self) -> bool:
+        """Whether discovery lists the extension: only when a task can really
+        be made, by a runner, or here with a store and an in-process task tool.
+        A task tool registered late with no store makes none, so a client
+        must not be told to expect one."""
+        if self._runners():
+            return True
+        return self._tasks_given is not None and any(
+            e.get("_task") and e.get("_runner") is None for e in list(self.mcp.tools.values()))
+
+    def _tasks_on(self) -> bool:
+        """Whether `tasks/*` are served: a store was given, or a tool has a
+        runner. Neither means no task can exist here to be asked about."""
+        return self._tasks_given is not None or bool(self._runners())
+
+    def _no_store(self, name):
+        """Log, once per tool, that a task tool registered after the server
+        was built has no store to keep its tasks: an operator error the
+        constructor could not see. Once, not per call, so a busy tool does not
+        flood the log; `_dispatch` runs on one loop, so no lock is needed."""
+        if name not in self._no_store_logged:
+            self._no_store_logged.add(name)
+            log.error("tool %r has task= but no runner=, and this server was built without "
+                      "tasks=, so it cannot make tasks for it: task=True runs inline and "
+                      "task=\"required\" fails with 500. Pass tasks= (such as "
+                      "MemoryTaskStore()) to the server", name)
+
+    def _runners(self) -> list:
+        """Each distinct runner named by a tool, in registration order."""
+        out = []
+        for e in list(self.mcp.tools.values()):
+            r = e.get("_runner")
+            if r is not None and e.get("_task") and not any(r is o for o in out):
+                out.append(r)
+        return out
+
+    async def _runner_call(self, fn, *args):
+        """Call a runner method on the request pool. A full pool is the usual
+        503 `Error`; anything the runner itself raises comes out as
+        `_RunnerFailed`, chained, so the two cannot be confused: a runner's
+        own `Error` must not choose the answer."""
+        def call():
+            try:
+                return fn(*args)
+            except Exception as exc:
+                raise _RunnerFailed() from exc
+        return await self.offload(call)
+
+    async def _runner_get(self, runner, tid, now):
+        """`runner.get`, read defensively. A runner that raises, or answers
+        with anything but a live record for this very ID, is logged and read
+        as "not mine": one broken runner must not hide every other runner's
+        tasks and the store's, and answering anything but "Task not found"
+        would let a caller tell IDs apart by how a runner fails on them."""
+        try:
+            rec = await self._runner_call(runner.get, self, tid, now)
+        except _RunnerFailed:
+            log.exception("task runner %s raised in get; read as not its task",
+                          type(runner).__name__)
+            return None
+        if rec is None:
+            return None
+        if not isinstance(rec, TaskRecord) or rec.task_id != tid:
+            log.error("task runner %s returned %s from get, not the record for the ID "
+                      "asked; read as not its task", type(runner).__name__, type(rec).__name__)
+            return None
+        return rec if rec.expires > now else None
+
+    async def _start_runner(self, entry, kwargs, principal):
+        """Hand a tools/call to its tool's runner: the owner is derived as for
+        an in-process task, then `runner.start` runs on the request pool.
+        Returns the task handle, or None when the runner made no task (the
+        caller then runs the tool inline). `max_tasks` is not consumed: the
+        work does not run here."""
+        name, runner = entry["name"], entry["_runner"]
+        owner = await self._creator(name, principal)
+        args = dict(kwargs)
+        if entry["_principal"]:
+            args[entry["_principal"]] = principal      # passed as is
+        now = time.time()
+        try:
+            rec = await self._runner_call(runner.start, self, name, args, owner, now)
+        except _RunnerFailed:
+            log.exception("task runner %s failed to start a task for tool %r",
+                          type(runner).__name__, name)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+        if rec is None:
+            return None
+        problem = _runner_record_problem(rec, owner)
+        if problem:
+            log.error("task runner %s returned a bad record for tool %r: %s",
+                      type(runner).__name__, name, problem)
+            raise Error(INTERNAL_ERROR, "Internal error", 500)
+        log.debug("task %s handed to runner %s for tool %r", rec.task_id,
+                  type(runner).__name__, name)
+        return self._task_wire(rec, "task")
+
+    def _task_state(self):
+        """Reset the bookkeeping of running tasks in a forked child: the
+        parent's runs (and their loop thread) did not come along, and a lock
+        held across fork() would never be released."""
+        if self._task_gen != _Fork.gen:
+            self._task_lock = threading.Lock()
+            self._runs: dict[str, _TaskRun] = {}
+            self._active = 0             # running tasks, plus those being created
+            self._task_gen = _Fork.gen
+
+    def _task_store(self):
+        """The store given as `tasks=`; called only when there is one."""
+        self._task_state()
+        store = self._tasks_given
+        if _Fork.gen and isinstance(store, MemoryTaskStore) and not self._warned_fork:
+            self._warned_fork = True
+            log.warning("tasks are kept in this worker's memory, and this is a forked worker: "
+                        "a tasks/get that reaches another worker answers 'Task not found'. "
+                        "Run one worker, or route tasks/* by Mcp-Name to the worker that "
+                        "created the task")
+        return store
+
+    async def _sc(self, store, name, *args, wait=False, **kw):
+        """Call the store. A store that never blocks is called directly; a
+        blocking one runs on the aux pool, refused when full on a request
+        path, queued (`wait`) when a running task depends on the write."""
+        fn = functools.partial(getattr(store, name), *args, **kw)
+        if not store.blocking:
+            return fn()
+        return await (self._queue_on(self._aux, fn) if wait else self.offload(fn, aux=True))
+
+    async def _purge(self, store, now, force=False):
+        """Delete expired tasks: on every creation, and at most every
+        `_PURGE_EVERY` seconds otherwise. Never on the read path itself:
+        deleting there races writers, and reads hide expired records anyway."""
+        if not force and now - self._purged_at < _PURGE_EVERY:
+            return
+        self._purged_at = now
+        try:
+            await self._sc(store, "purge", now)
+        except Error:
+            pass                         # aux pool full: the next request purges
+        except Exception:
+            log.exception("task store purge failed")
+
+    async def _owner_of(self, principal):
+        """The owner key for `principal`, or None when there is none. Raises
+        LookupError when a principal is present and no key can be derived:
+        guessing would lock everyone out or let everyone in."""
+        if principal is None:
+            return None
+        if self.task_owner is not None:
+            key = self.task_owner(principal)
+            if inspect.isawaitable(key):
+                key = await key
+        else:
+            key, sub = None, principal.get("sub") if isinstance(principal, Mapping) else None
+            if isinstance(sub, str) and sub:
+                claims = principal.get("claims")
+                iss = claims.get("iss") if isinstance(claims, Mapping) else None
+                # One JSON pair, so no (iss, sub) can spell another one's key.
+                key = json.dumps([iss if isinstance(iss, str) else None, sub])
+        if not isinstance(key, str) or not key:
+            raise LookupError("no task owner key")
+        return key
+
+    async def _owns(self, rec, principal) -> bool:
+        if rec.owner is None:
+            return True                  # created without a principal: the ID is the credential
+        try:
+            return await self._owner_of(principal) == rec.owner
+        except Exception:
+            return False
+
+    def _task_wire(self, rec, result_type, detailed=False) -> _TaskShape:
+        """A record as the wire's Task: `ttlMs` counts from `createdAt` to the
+        record's expiry, so it grows once the task finishes (see 5.7 of the
+        design). `detailed` inlines a finished task's result or error."""
+        out = _TaskShape(resultType=result_type, taskId=rec.task_id, status=rec.status,
+                         createdAt=_iso(rec.created), lastUpdatedAt=_iso(rec.updated),
+                         ttlMs=max(0, round((rec.expires - rec.created) * 1000)),
+                         pollIntervalMs=max(1, round(self.task_poll * 1000)))
+        if rec.message is not None:
+            out["statusMessage"] = rec.message
+        if detailed and rec.status == "completed" and rec.result is not None:
+            out["result"] = rec.result
+        if detailed and rec.status == "failed" and rec.error is not None:
+            out["error"] = rec.error
+        return out
+
+    async def _creator(self, name, principal):
+        """The owner key a new task of tool `name` is bound to (see
+        `_owner_of`); a principal with no derivable key is a logged 500."""
+        try:
+            return await self._owner_of(principal)
+        except LookupError:
+            log.error("tool %r: cannot bind a task to this principal: it has no 'sub', or "
+                      "task_owner returned no key. Pass task_owner= to the server to say "
+                      "which key identifies a caller", name)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+        except Exception:
+            log.exception("tool %r: task_owner raised", name)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+
+    async def _start_task(self, entry, kwargs, params, principal, inject):
+        """Answer a tools/call with a task: reserve a slot (503 when
+        `max_tasks` are running), write the record and wait for the write, so
+        `tasks/get` finds the handle the client is about to receive, then
+        schedule the handler on this loop and return the handle. Under WSGI
+        this loop is the process-wide background loop, so the run outlives
+        the request and its `timeout=`."""
+        name = entry["name"]
+        owner = await self._creator(name, principal)
+        store = self._task_store()
+        with self._task_lock:
+            if self._active >= self.max_tasks:
+                raise Error(INTERNAL_ERROR, "server busy", status=503)
+            self._active += 1
+        try:
+            now = time.time()
+            await self._purge(store, now, force=True)
+            rec = TaskRecord(task_id=secrets.token_urlsafe(32), owner=owner, tool=name,
+                             status="working", created=now, updated=now,
+                             deadline=now + self.task_timeout,
+                             expires=now + self.task_timeout + self.task_result_ttl,
+                             heartbeat=now)
+            await self._sc(store, "create", rec)
+            loop = asyncio.get_running_loop()
+            run = _TaskRun(self, store, rec.task_id, name, loop)
+            inject(entry, kwargs, Context(None, None, run.stop, params.get("_meta"),
+                                          task_id=rec.task_id, status=run.status))
+            with self._task_lock:
+                self._runs[rec.task_id] = run
+            # The arguments live only in this coroutine, never in the store.
+            run.handle = loop.create_task(self._run_task(run, entry, kwargs, rec.deadline))
+        except BaseException:
+            with self._task_lock:
+                self._active -= 1
+            raise
+        log.debug("task %s started for tool %r", rec.task_id, name)
+        return self._task_wire(rec, "task")
+
+    async def _run_task(self, run, entry, kwargs, deadline):
+        """Run one task to its end and record how it ended (design table 5.3):
+        a result (an ordinary exception included, as `isError`) completes it;
+        an `Error` fails it with that JSON-RPC error; cancellation cancels it;
+        running past `task_timeout` fails it with -32603."""
+        store, name = run.store, entry["name"]
+        fields = {}
+        try:
+            try:
+                async with asyncio.timeout(max(0.0, deadline - time.time())):
+                    result = await self._tool_result(entry, kwargs, self._task_pool)
+            except TimeoutError:
+                status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "task timed out")
+            except asyncio.CancelledError:
+                status, fields["message"] = "cancelled", "Cancelled"
+            except Error as e:
+                status, fields["error"] = "failed", _rpc_error(e.code, e.message, e.data)
+            except Exception:
+                log.exception("task for tool %r failed", name)
+                status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "Internal error")
+            else:
+                # Stored as the inline call would have answered: what tasks/get
+                # inlines is "exactly what the underlying request would have
+                # returned". Its size counts against max_body.
+                result = self._complete(result)
+                try:
+                    size = len(json.dumps(result, allow_nan=False))
+                except (TypeError, ValueError):
+                    log.exception("task result of tool %r is not JSON", name)
+                    size = None
+                if size is None or size > self.max_body:
+                    if size is not None:
+                        log.warning("tool %r returned %d bytes for a task; the cap is "
+                                    "max_body=%d", name, size, self.max_body)
+                    status, fields["error"] = "failed", _rpc_error(
+                        INTERNAL_ERROR, "task result is too large" if size else "Internal error")
+                else:
+                    status, fields["result"] = "completed", result
+            run.stop.set()                   # an abandoned sync handler sees ctx.cancelled
+            pending = run.end()
+            if "error" in fields:
+                fields["message"] = fields["error"]["message"]
+            elif pending is not None and status == "completed":
+                fields["message"] = pending
+            now = time.time()
+            try:
+                await self._sc(store, "transition", run.task_id, now, expect="working",
+                               status=status, expires=now + self.task_result_ttl, wait=True,
+                               **fields)
+            except Exception:
+                log.exception("could not record the end of a task for tool %r", name)
+            log.debug("task %s ended %s", run.task_id, status)
+        finally:
+            run.stop.set()
+            run.end()
+            with self._task_lock:
+                if self._runs.get(run.task_id) is run:
+                    del self._runs[run.task_id]
+                self._active -= 1
+
+    async def _task_method(self, method, params, principal):
+        """`tasks/get`, `tasks/cancel`, and `tasks/update`. An unknown, expired,
+        or someone else's task is "Task not found", alike in all three cases,
+        as hidden tools are. Tool guards are not re-run here; the owner check
+        is the authorization. Each task runner is asked first, then the
+        in-process store."""
+        if not _declares_tasks(params):
+            raise _needs_tasks()
+        tid, now = params["taskId"], time.time()
+        for runner in self._runners():
+            rec = await self._runner_get(runner, tid, now)
+            if rec is None:
+                continue
+            # Claimed: this runner's answer is final, found or not, so a
+            # foreign owner reads exactly like an ID nobody issued.
+            if not await self._owns(rec, principal):
+                raise Error(INVALID_PARAMS, "Task not found")
+            if method == "tasks/get":
+                return self._task_wire(rec, "complete", detailed=True)
+            if method == "tasks/cancel" and rec.status == "working":
+                try:
+                    await self._runner_call(runner.cancel, self, rec, now)
+                except _RunnerFailed:
+                    log.exception("task runner %s failed to cancel a task of tool %r",
+                                  type(runner).__name__, rec.tool)
+            return {}                    # acknowledged, as for an in-process task
+        if self._tasks_given is None:
+            # Runners only, and none claimed it: no task is kept here.
+            raise Error(INVALID_PARAMS, "Task not found")
+        store = self._task_store()
+        await self._purge(store, now)
+        rec = await self._sc(store, "get", tid, now)
+        if rec is None or not await self._owns(rec, principal):
+            raise Error(INVALID_PARAMS, "Task not found")
+        if method == "tasks/get":
+            return self._task_wire(rec, "complete", detailed=True)
+        if method == "tasks/cancel" and await self._sc(store, "request_cancel", rec.task_id, now):
+            self._cancel_run(rec.task_id)
+        # tasks/update: no task here ever asks for input, so no key is ever
+        # outstanding, and the spec says to ignore answers to such keys.
+        return {}
+
+    def _cancel_run(self, task_id):
+        """Stop a task running in this process, as `finish()` stops a dropped
+        stream: set the event `ctx.cancelled` reads, and cancel the coroutine.
+        A sync handler's thread runs on; its result is discarded."""
+        with self._task_lock:
+            run = self._runs.get(task_id)
+        if run is not None:
+            run.stop.set()
+            if run.handle is not None:
+                _call_on(run.loop, run.handle.cancel)
+
+    def _close_tasks(self):
+        """Fail every task still running here (see `close`)."""
+        if getattr(self, "_task_gen", None) is None:
+            return                       # never set up (a failed constructor)
+        self._task_state()
+        with self._task_lock:
+            runs = list(self._runs.values())
+        now = time.time()
+        for run in runs:
+            run.stop.set()
+            run.end()
+            try:
+                run.store.transition(run.task_id, now, expect="working", status="failed",
+                                     message="server shut down",
+                                     error=_rpc_error(INTERNAL_ERROR, "server shut down"),
+                                     expires=now + self.task_result_ttl)
+            except Exception:
+                log.exception("could not fail a task for tool %r at shutdown", run.tool)
+            if run.handle is not None:
+                _call_on(run.loop, run.handle.cancel)
 
     # -- one request, start to finish -------------------------------------
     async def prepare(self, http_method, headers, raw):
@@ -1446,7 +2171,8 @@ class _Core:
                         raise Error(INVALID_PARAMS,
                                     f"level must be one of {', '.join(LOG_LEVELS)}")
                     result = {}
-                elif method in ("server/discover", "subscriptions/listen"):
+                elif method in ("server/discover", "subscriptions/listen") \
+                        or method in _TASK_METHODS:
                     # Modern methods without the envelope: not a 2025 method.
                     raise Error(METHOD_NOT_FOUND, f"unknown method {method!r}", 404)
                 else:
@@ -1460,23 +2186,32 @@ class _Core:
                 return _Reply(200, {"jsonrpc": "2.0", "id": rid, "result": result},
                               [("MCP-Protocol-Version", served)])
             if method == "subscriptions/listen":
+                if _names_task_ids(params) and not _declares_tasks(params):
+                    raise _needs_tasks()     # the spec's MUST, tasks served here or not
                 result = await self._listen(rid, emit)
             else:
                 result = await self._dispatch(method, params, principal, emit, stop, bound)
-            # 2026-07-28 requires these on EVERY result. They have SDK-side
-            # defaults when parsing, but the strict per-version schema that
-            # governs a live connection demands them explicitly. Server
-            # identity travels in _meta on every result, not in discover.
-            result = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private",
-                      **result}
-            result["_meta"] = {**result.get("_meta", {}),
-                               META_SERVER: self.mcp.server_info()}
+            if isinstance(result, _TaskShape):
+                # A task names its own resultType, and its ttlMs is its lifetime.
+                result = {**result, "_meta": {META_SERVER: self.mcp.server_info()}}
+            else:
+                result = self._complete(result)
             return _Reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
         except Error as e:
             return self._error_reply(e, rid, headers or {}, era)
         except Exception:
             log.exception("dispatch of %r failed", method)
             return _err(200 if era == "legacy" else 500, rid, INTERNAL_ERROR, "Internal error")
+
+    def _complete(self, result) -> dict:
+        """A finished result as the wire carries it. 2026-07-28 requires
+        these on EVERY result. They have SDK-side defaults when parsing, but
+        the strict per-version schema that governs a live connection demands
+        them explicitly. Server identity travels in _meta on every result, not
+        in discover."""
+        result = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private", **result}
+        result["_meta"] = {**result.get("_meta", {}), META_SERVER: self.mcp.server_info()}
+        return result
 
     async def _listen(self, rid, emit):
         """`subscriptions/listen`, answered by graceful closure.
@@ -1522,7 +2257,8 @@ class _Core:
         if not _accepts_sse(headers):
             return False
         if method == "subscriptions/listen":
-            return era == "modern"
+            # A -32021 refusal is answered as plain JSON with its 400.
+            return era == "modern" and (_declares_tasks(params) or not _names_task_ids(params))
         if method != "tools/call":
             return False
         # `prepare` bound arguments only for a tool this caller may use. A
@@ -1532,6 +2268,14 @@ class _Core:
         if req[4] is None or isinstance(req[4], _BadArguments):
             return False
         entry = self.mcp.tools.get(params.get("name"))
+        if entry and era == "modern" and entry.get("_task") and (
+                entry["_task"] == "required" or _declares_tasks(params)) and not (
+                entry["_task"] is True and entry.get("_runner") is None
+                and self._tasks_given is None):
+            # It becomes a task, answered by one JSON handle; or it is
+            # refused with -32021 (or, with no store, 500), which needs its
+            # status. A task=True tool with no store runs inline: it may stream.
+            return False
         return bool(entry and entry.get("_context"))
 
     _HEAD_HOLD = 1.0       # seconds a stream's head waits for its first frame, at most

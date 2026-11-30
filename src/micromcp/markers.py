@@ -32,14 +32,25 @@ class Context:
     the handler (surfacing as an in-band isError) rather than tearing the
     stream down. A sync (`def`) handler cannot be interrupted by cancellation;
     poll `ctx.cancelled` from long loops to stop cooperatively.
+
+    When the call runs as a task (a tool registered with `task=`, called by a
+    client that declared the Tasks extension), the same handler works
+    unchanged: `report_progress`'s message becomes the task's status message
+    (the numbers are dropped), log messages are dropped (the extension does
+    not carry them), `streaming` is False, and `cancelled` turns true on
+    `tasks/cancel` or when the task's run time is up. `task_id` tells the two
+    modes apart, and `set_status` sets the status message directly.
     """
 
-    def __init__(self, emit=None, progress_token=None, stop=None, meta=None, log_level=None):
+    def __init__(self, emit=None, progress_token=None, stop=None, meta=None, log_level=None,
+                 task_id=None, status=None):
         self._emit = emit
         self._token = progress_token
         self._stop = stop
         self._meta = dict(meta or {})
         self._level = log_level
+        self._task_id = task_id
+        self._status = status       # (message) -> None, thread-safe; set only for a task
 
     @property
     def log_level(self) -> str | None:
@@ -74,10 +85,32 @@ class Context:
 
     @property
     def cancelled(self) -> bool:
-        """True once the client has gone away. Sync handlers should poll this."""
+        """True once the client has gone away (for a task: once `tasks/cancel`
+        arrived or its run time is up). Sync handlers should poll this."""
         return self._stop is not None and self._stop.is_set()
 
+    @property
+    def task_id(self) -> str | None:
+        """The task's ID when this call runs as a task, else None."""
+        return self._task_id
+
+    def set_status(self, message: str) -> None:
+        """Set the task's status message, which `tasks/get` shows the client.
+        A no-op for an inline call. Plain `def` on purpose: a sync handler on
+        a worker thread calls it as is. Writes to the task store are spaced at
+        least a second apart; the latest message always lands."""
+        if not isinstance(message, str):
+            raise TypeError("set_status: message must be a str")
+        if self._status is not None:
+            self._status(message)
+
     async def report_progress(self, progress, total=None, message=None):
+        if self._status is not None:
+            # A task has no stream: progress travels as its status message,
+            # which is all the extension can carry.
+            if message is not None:
+                self._status(str(message))
+            return
         # No token means the client did not opt in; there is nothing to
         # correlate the notification to, so dropping it is the correct behavior.
         if self._emit is None or self._token is None:

@@ -10,7 +10,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from ._constants import _NAME_RE, INVALID_PARAMS, SKILLS_EXT, log
+from ._constants import _NAME_RE, INVALID_PARAMS, SKILLS_EXT, TASKS_EXT, log
 
 from .docstrings import _parse_doc
 from .errors import Error, Unauthorized
@@ -55,6 +55,8 @@ def _extensions_ok(extensions) -> dict:
                              f"e.g. 'com.example/feature'")
         if ident == SKILLS_EXT:
             raise ValueError(f"{SKILLS_EXT} is declared by mcp.skill(), not by hand")
+        if ident == TASKS_EXT:
+            raise ValueError(f"{TASKS_EXT} is declared by mcp.tool(task=...), not by hand")
         if not isinstance(settings, dict):
             raise ValueError(f"extension {ident!r}: settings must be a dict ({{}} for none)")
     try:
@@ -349,7 +351,7 @@ class MCP:
     def tool(self, fn=None, *, name=None, title=None, guards=(),
              annotations=None, output_schema=None, read_only=None,
              destructive=None, idempotent=None, replace=False, meta=None,
-             visibility=None, icons=None):
+             visibility=None, icons=None, task=False, runner=None):
         """Register a tool.
 
         title       human-readable label for UIs
@@ -369,15 +371,48 @@ class MCP:
                     an ordinary tool to any other client, so guard it.
         icons       for host UIs: dicts with `src` (an http(s) URL or a base64
                     `data:` URI) and optionally `mimeType`, `sizes`, `theme`
+        task        experimental, the Tasks extension: True answers a call from
+                    a client that declares `io.modelcontextprotocol/tasks` with
+                    a task handle it polls, and runs it inline for any other
+                    client; "required" refuses those others with -32021. False
+                    (the default) always answers inline. Without `runner=` the
+                    tasks run in this process and the server needs a store,
+                    `tasks=` (such as `MemoryTaskStore()`): none is made by
+                    default, and building a server without one over such a
+                    tool raises ValueError.
+        runner      experimental: a TaskRunner (needs `task=`) that runs this
+                    tool's tasks somewhere else, such as a job queue, instead
+                    of in this process. Its arguments then cross a process
+                    boundary, so they are passed as the JSON values the client
+                    sent (validated, not converted), inline too, and a
+                    `Context` parameter is refused.
 
         Arguments are validated against the generated schema and converted to
         the declared Python types (dates, enums, sets, dataclasses, pydantic
         models) before the handler runs. A Google/NumPy-style `Args:` docstring
         section becomes per-parameter `description`s.
         """
+        # Checked by identity, not equality: 1 == True would slip through.
+        if not (task is False or task is True or (isinstance(task, str) and task == "required")):
+            raise ValueError(f'task must be False, True, or "required" (got {task!r})')
+        if runner is not None:
+            if task is False:
+                raise ValueError('runner= needs task=True or task="required": a runner runs '
+                                 'tasks, and this tool would never be one')
+            missing = [m for m in ("start", "get", "cancel")
+                       if not callable(getattr(runner, m, None))]
+            if missing:
+                raise TypeError(f"runner must be a TaskRunner, with callable start, get, and "
+                                f"cancel (missing: {', '.join(missing)})")
+
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
             schema, inject = _input_schema(f)
+            if runner is not None and inject["context"]:
+                # A Context talks to this request or to an in-process task;
+                # a function run by a runner has neither.
+                raise ValueError(f"tool {n!r}: a tool with runner= cannot take a Context "
+                                 f"parameter ({inject['context']!r})")
             hints = {"readOnlyHint": read_only, "destructiveHint": destructive,
                      "idempotentHint": idempotent}
             ann = {**{k: v for k, v in hints.items() if v is not None},
@@ -388,6 +423,7 @@ class MCP:
                 "inputSchema": schema,
                 "_fn": f, "_guards": guards, "_hints": inject["hints"],
                 "_principal": inject["principal"], "_context": inject["context"],
+                "_task": task, "_runner": runner,
             }
             if title:
                 entry["title"] = title

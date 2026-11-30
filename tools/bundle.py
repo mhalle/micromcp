@@ -16,8 +16,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / "src" / "micromcp"
-ORDER = ["_constants", "errors", "markers", "docstrings", "schema", "skills", "registry",
-         "core", "wsgi", "asgi", "contrib/django"]
+ORDER = ["_constants", "errors", "markers", "docstrings", "schema", "skills", "tasks", "registry",
+         "core", "wsgi", "asgi", "contrib/django", "contrib/celery"]
 
 
 def _strip(src: str, *, docstring: bool, relative_imports: bool, all_: bool) -> str:
