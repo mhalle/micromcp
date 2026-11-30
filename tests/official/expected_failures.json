@@ -1,0 +1,35 @@
+{
+  "suite": "@modelcontextprotocol/conformance@0.2.0-alpha.12",
+  "expected_failures": {
+    "tasks-mrtr-composition": {
+      "transports": ["asgi", "wsgi"],
+      "reason": "a question asked before a call becomes a task is not supported; a task tool asks through the task",
+      "documented": "docs/design/ask.md, section 4 (Not included)",
+      "checks": ["sep-2663-mrtr-synchronous-before-task-creation"]
+    },
+    "completion-complete": {
+      "transports": ["asgi", "wsgi"],
+      "reason": "completion/complete is deliberately not implemented",
+      "documented": "README.md, Scope",
+      "checks": ["completion-complete"]
+    },
+    "http-custom-header-server-validation": {
+      "transports": ["asgi", "wsgi"],
+      "reason": "no tool publishes the optional x-mcp-header annotation (micromcp refuses it at registration), so the suite reports every check as not testable",
+      "documented": "CHANGELOG.md, Unreleased, Conformance (an input schema carrying x-mcp-header is refused at registration)",
+      "checks": [
+        "sep-2243-server-no-xmcp-tool",
+        "sep-2243-server-decode-base64",
+        "sep-2243-server-validate-param-match",
+        "sep-2243-server-reject-invalid-param-chars",
+        "sep-2243-server-reject-param-mismatch"
+      ]
+    },
+    "tools-call-with-progress": {
+      "transports": ["wsgi"],
+      "reason": "WSGI sends no notifications; the call returns plain JSON",
+      "documented": "README.md, Injected parameters (Under WSGI, notifications are dropped)",
+      "checks": ["tools-call-with-progress"]
+    }
+  }
+}

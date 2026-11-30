@@ -57,9 +57,53 @@ jobs:
           " "$PWD/build"
           PYTHONPATH="$PWD/build" .venv/bin/pytest -q
 
+  # The opt-in suites a runner can support (tests/official, tests/clients; the
+  # READMEs there say what each covers). One Python on Ubuntu: they test the
+  # wire against other implementations, which the matrix above does not change.
+  # tests/live (real queue workers) is run by hand.
+  conformance:
+    runs-on: ubuntu-latest
+    env:
+      MICROMCP_REQUIRE: "1"   # a suite that could not run is a failure, not a skip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv/bin/python -e . --group test
+      - name: Official conformance suite, ASGI and WSGI
+        run: .venv/bin/python tests/official/run.py
+
+  clients:
+    runs-on: ubuntu-latest
+    env:
+      MICROMCP_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv/bin/python -e . --group clients
+      - name: mcp 2.x and FastMCP clients
+        run: .venv/bin/python tests/clients/python_clients.py
+      - name: mcp 1.x client
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python tests/clients/legacy_v1.py
+      - name: TypeScript Tasks client
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python tests/clients/ts_tasks.py
+
   build:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, conformance, clients]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2

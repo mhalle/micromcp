@@ -208,6 +208,19 @@ Design: `docs/design/ask.md`.
 - **`TaskTokens` secrets must be at least 32 bytes** (they were 16).
   **Behavior change.**
 
+### Tests
+- **The external checks are part of the repository.** Three opt-in groups,
+  left out of a plain `pytest` and each with a README:
+  `tests/official` runs the official conformance suite (pinned,
+  0.2.0-alpha.12) on ASGI and WSGI against a baseline of the scenarios that
+  fail by design, and fails on a regression or on a baseline entry that has
+  started to pass; `tests/clients` drives the `mcp` 2.3.0, FastMCP 4.2.6,
+  `mcp` 1.30.0 and TypeScript `ext-tasks` 0.2.3 clients against micromcp
+  servers; `tests/live` runs `CeleryTasks` and `DjangoTasks` against real web
+  and worker processes. CI runs the first two on every push
+  (`pytest -m official`, `-m clients`, `-m live`; dependency groups `clients`
+  and `live`).
+
 ## 0.3.1 — 2026-11-17
 
 Follows a correction to the 2026-07-28 schema: a tool call with bad

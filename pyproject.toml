@@ -52,6 +52,18 @@ test = [
   "pydantic>=2",
   "PyJWT[crypto]>=2.14",
 ]
+# The opt-in suites (tests/clients, tests/live); each directory's README says
+# what else it needs. tests/official runs on the test group and Node.
+clients = [
+  {include-group = "test"},
+  "mcp==2.3.0",                # the pins are PINS in tests/clients/python_clients.py
+  "fastmcp[tasks]==4.2.6",
+]
+live = [
+  {include-group = "test"},
+  "django>=6.0",               # django.tasks; needs Python 3.12 or later
+  "django-tasks-db",
+]
 
 [project.urls]
 Homepage = "https://github.com/mhalle/micromcp"
@@ -69,11 +81,16 @@ packages = ["src/micromcp"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_scripts.py"]   # the other files are runnable scripts, driven by test_scripts.py
+# The last three markers are opt-in: a -m on the command line replaces this one.
+addopts = "-m 'not official and not clients and not live'"
 markers = [
   "unit: stdlib only (may bind a loopback port), no optional dependencies",
   "conform: schema validation against mcp-types",
   "server: starts local servers (uvicorn, waitress, gunicorn)",
   "interop: drives the official mcp / FastMCP clients",
+  "official: the official MCP conformance suite, fetched with npx (opt-in)",
+  "clients: other implementations' clients at pinned versions (opt-in)",
+  "live: real web servers and queue workers as separate processes (opt-in)",
 ]
 
 [tool.ruff]
