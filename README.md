@@ -611,6 +611,29 @@ the cap. `stream_budget` caps the notification bytes one streaming call may
 emit — the backstop for servers such as daphne whose `send()` never blocks,
 where the bounded queue alone cannot apply backpressure.
 
+`thread_scope=` is for per-thread resources a framework manages per request,
+such as database connections or a scoped session: a callable taking no
+arguments that returns a context manager. Every callable the server runs on
+its pools (sync handlers, the consuming of a sync generator, a sync
+`authenticate`, task runner calls, blocking task-store calls) runs inside a
+fresh one, entered and exited on that worker thread, also when the callable
+raises. An exception from entering or exiting it is the callable's failure
+(when entering fails, the callable does not run), and a scope cannot swallow
+the callable's own exception. It runs on every offloaded call, so keep it
+cheap:
+
+```python
+@contextlib.contextmanager
+def fresh_connections():
+    close_old_connections()          # Django's; Channels does the same
+    try:
+        yield
+    finally:
+        close_old_connections()
+
+app = ASGIServer(mcp, thread_scope=fresh_connections)
+```
+
 `allowed_origins` also drives CORS: preflights from a listed Origin get `204`
 with `Access-Control-Allow-*`, other Origins (including an empty one) get
 `403`, and no Origin header means a non-browser client. `allowed_hosts` is off
@@ -933,6 +956,32 @@ for a tool this runner does not hold, is "Task not found" without a hook
 being called. With `secret=None`, the runner asks its `secrets()` hook once,
 on first use (`DjangoTasks` answers with `SECRET_KEY`).
 
+**Clients that cannot take a task.** By default (`wait=None`), a client that
+does not declare the Tasks extension (for a tool that is not `required`), and
+every 2025-era call, gets the function run inline, in the web process. With
+`wait=` a finite number of seconds, such a call is enqueued anyway and the
+request waits for it, so the web process runs nothing:
+
+```python
+runner = MyQueue(secret=..., wait=30)    # None, or a finite number of seconds above 0
+```
+
+The server polls `get` with no thread held in between (first after 50 ms,
+then at intervals growing by half, to at most a second) and answers as an
+inline call would: the job's result (a failed job is the same `isError`
+"<tool> failed: KeyError" a polling client reads), or an `isError` result
+when the job was cancelled ("<tool> was cancelled"), was lost by the queue
+("<tool> failed", and a logged error), or is still running after `wait`
+seconds ("<tool> is still running after 30 seconds; ..."; the job is not
+stopped). "Status unavailable" is not an answer: polling goes on. The task
+is bound to no owner, since its ID never leaves the server, and `max_tasks`
+does not count it. If `enqueue` returns `None`, the function runs inline as
+before; a `required` tool still refuses a 2026-07-28 client that cannot take
+a task (`-32021`), and a client that declares the extension still gets a
+task handle. The server reads only the runner's `wait` attribute, so any
+`TaskRunner` can opt in with one. On WSGI the request is still capped by the
+server's `timeout=`, so keep `wait` below it.
+
 ### Django Tasks
 
 `DjangoTasks` runs task tools on Django 6.0's Tasks framework (`django.tasks`):
@@ -955,7 +1004,7 @@ from django.tasks import task
 from micromcp import MCP, DjangoTasks
 
 mcp = MCP("reports")
-jobs = DjangoTasks()                  # one per MCP; secret=None, max_age=86400.0, salt="micromcp.tasks"
+jobs = DjangoTasks()                  # one per MCP; secret=None, max_age=86400.0, salt="micromcp.tasks", wait=None
 
 @jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
 @task
@@ -966,8 +1015,10 @@ def build_report(account: int, fmt: str = "pdf") -> dict:
 `jobs.tool` registers the task's function as a tool, with `task=True`
 (`"required"` with `required=True`), and returns the Django `Task`
 unchanged, so `build_report.enqueue(...)` still works elsewhere. A client
-that does not declare the extension gets the function run inline. So does
-every client when the task's backend cannot read results back
+that does not declare the extension gets the function run inline, or, with
+`wait=` seconds, enqueued while the request waits for its result (see
+[Queue runners](#queue-runners)). Every client gets it run inline when the
+task's backend cannot read results back
 (`supports_get_result` is false, as for Django's own immediate and dummy
 backends): use a queue backend that can, such as the database backend of
 the `django-tasks-db` package.
@@ -1010,7 +1061,7 @@ from micromcp import MCP, CeleryTasks
 
 app = Celery("reports", broker="redis://...", backend="redis://...")
 mcp = MCP("reports")
-jobs = CeleryTasks(secret=os.environ["MCP_TASK_SECRET"])  # 32+ bytes; max_age=, salt=, terminate=False
+jobs = CeleryTasks(secret=os.environ["MCP_TASK_SECRET"])  # 32+ bytes; max_age=, salt=, terminate=False, wait=None
 
 @jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
 @app.task
@@ -1022,8 +1073,10 @@ def build_report(account: int, fmt: str = "pdf") -> dict:
 (`"required"` with `required=True`), and returns the Celery task unchanged,
 so `build_report.delay(...)` still works elsewhere. A `bind=True` task is
 refused. A client that does not declare the extension gets the function run
-inline. So does every client when the app has no result backend or the task
-has `ignore_result`, since nobody could ever read such a job back.
+inline, or, with `wait=` seconds, sent to the queue while the request waits
+for its result (see [Queue runners](#queue-runners)). Every client gets it run
+inline when the app has no result backend or the task has `ignore_result`,
+since nobody could ever read such a job back.
 
 | Celery state | MCP task |
 |---|---|
@@ -1073,6 +1126,18 @@ routes = [Mount("/mcp", app=ASGIServer(mcp))]
 from micromcp.contrib.django import django_view, django_async_view
 urlpatterns = [path("mcp", django_async_view(ASGIServer(mcp)))]
 ```
+
+**For adapter authors.** An adapter that has already identified the caller
+in its framework's own way passes that to `server.handle(http_method,
+headers, raw, principal=...)` (or `prepare(..., principal=...)`) instead of
+building the server with `authenticate=`. The server then calls no
+`authenticate` for that request and uses the value exactly as if
+`authenticate` had returned it: an `Error` such as `Unauthorized(...)` is the
+answer (a `401` with the challenge), any other exception instance or class is
+a logged `500`, `None` is an anonymous caller, and anything else is the
+principal that guards and `Principal` parameters see. `thread_scope=` (under
+[Auth](#auth)) is the other seam for adapters, for the framework's
+per-thread resources.
 
 **Other routes, no framework.** `fallback=` hands every path but the endpoint
 to another app of the same kind, so one process serves `/mcp` and the plain

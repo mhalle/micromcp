@@ -272,6 +272,13 @@ class TaskRunner(Protocol):
         and the caller owns. It may do nothing: the spec lets a server
         acknowledge a cancel without stopping the work."""
 
+    # Optional, not part of the protocol check: `wait`, None or a finite
+    # number of seconds above 0. With a number, a call from a client that
+    # cannot take a task is started here anyway (owner None) and the core
+    # polls `get` for up to that long, answering as an inline call would
+    # (section 10.3 of docs/design/django.md). A runner without the attribute,
+    # or with any other value, behaves as None.
+
 
 # ------------------------------------------------------------------ queue runners
 # A TaskRunner for any job queue that can look a job up by its ID, with the
@@ -332,6 +339,19 @@ def _tokens_age(max_age) -> float:
             or not math.isfinite(max_age) or max_age <= 0:
         raise ValueError("max_age must be a finite number of seconds above 0")
     return float(max_age)
+
+
+def _runner_wait(wait) -> float | None:
+    """A runner's `wait`, checked: None, or a finite number of seconds above
+    0, as a float. Anything else raises (TypeError for a bool or a non-number,
+    ValueError for a number out of range)."""
+    if wait is None:
+        return None
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)):
+        raise TypeError("wait must be None or a number of seconds")
+    if not math.isfinite(wait) or wait <= 0:
+        raise ValueError("wait must be None or a finite number of seconds above 0")
+    return float(wait)
 
 
 def _tokens_salt(salt) -> bytes:
@@ -510,6 +530,15 @@ class QueueRunner:
             Whether two jobs registered under one tool name are the same one.
             The default is identity.
 
+    `wait` (None, the default, or a finite number of seconds above 0) is for
+    clients that cannot take a task (no Tasks extension declared, for a tool
+    that is not `required`, or a 2025-era call). With None their calls run the
+    function inline, in the web process. With a number the job is enqueued
+    anyway and the server polls `get` for up to `wait` seconds, then answers
+    as an inline call would: the result, or an `isError` result when the job
+    failed, was cancelled, was lost, or is still running (it is not stopped).
+    Section 10.3 of docs/design/django.md.
+
     `job` is whatever the adapter enqueues for a tool; this class only keeps
     it per tool name and hands it back. The task ID is a `TaskTokens` token
     over `{"j": job_id, "o": owner, "t": tool}`; a task is reachable for
@@ -517,9 +546,11 @@ class QueueRunner:
     serves one MCP. The provided methods are thread-safe.
     """
 
-    def __init__(self, *, secret=None, salt: str = "micromcp.tasks", max_age: float = 86400.0):
+    def __init__(self, *, secret=None, salt: str = "micromcp.tasks", max_age: float = 86400.0,
+                 wait: float | None = None):
         _tokens_salt(salt)                      # checked now even when the secret comes later
         self.salt, self.max_age = salt, _tokens_age(max_age)
+        self.wait = _runner_wait(wait)
         self._lock = threading.Lock()
         self._tok = None if secret is None else TaskTokens(secret, salt=salt, max_age=max_age)
         self._jobs: dict = {}                   # tool name -> job

@@ -48,6 +48,10 @@ class CeleryTasks(QueueRunner):
     salt, max_age  as for QueueRunner: the signing salt, and how long a task
                is reachable after it is created (keep it at or below Celery's
                `result_expires`)
+    wait       None (the default): a client that cannot take a task gets the
+               function run inline, in the web process. A finite number of
+               seconds above 0: its call is sent to the queue anyway, and the
+               web process waits up to that long for the result (QueueRunner)
 
     A failed job completes with an `isError` result naming only the exception
     class; its message and traceback stay on the server. One instance serves
@@ -55,14 +59,14 @@ class CeleryTasks(QueueRunner):
     """
 
     def __init__(self, *, secret, salt: str = "micromcp.tasks", max_age: float = 86400.0,
-                 terminate: bool = False):
+                 terminate: bool = False, wait: float | None = None):
         if secret is None:
             # The base would fall back to secrets(), which Celery cannot
             # supply; say so here rather than at the first call.
             raise ValueError("CeleryTasks needs secret=: Celery has no secret of its own")
         if not isinstance(terminate, bool):
             raise TypeError("terminate must be a bool")
-        super().__init__(secret=secret, salt=salt, max_age=max_age)
+        super().__init__(secret=secret, salt=salt, max_age=max_age, wait=wait)
         self.terminate = terminate
 
     def tool(self, mcp, *, required: bool = False, **options):

@@ -643,7 +643,8 @@ on the server's pool threads:
 
 ```python
 class QueueRunner:
-    def __init__(self, *, secret=None, salt="micromcp.tasks", max_age=86400.0): ...
+    def __init__(self, *, secret=None, salt="micromcp.tasks", max_age=86400.0,
+                 wait=None): ...
 
     # hooks
     def enqueue(self, tool: str, job, kwargs: dict) -> str | None: ...   # the queue's job ID; None: run inline
@@ -697,6 +698,14 @@ issue time; `expires` and `deadline` are `created + max_age`; `updated` is
 the state's `updated` when given, never before `created`, else `created`.
 `start` answers with a `working` record, "queued", without calling `lookup`.
 `cancel` reads the token and calls `stop`.
+
+`wait` (None, or a finite number of seconds above 0, exposed as the attribute
+`wait`; `DjangoTasks` and `CeleryTasks` pass it on) changes what a client
+that cannot take a task gets. With None, as above, the function runs inline.
+With a number the call is started with owner None and the core polls `get`
+for up to `wait` seconds, then answers as an inline call would. The core
+reads only the attribute, so any `TaskRunner` can carry one. The full
+contract is section 10.3 of `docs/design/django.md`.
 
 ### 13.4 `DjangoTasks(QueueRunner)`
 

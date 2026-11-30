@@ -38,7 +38,7 @@ from .errors import Error, Unauthorized, _Reply, _err
 from .markers import _UNUSABLE, CannotAsk, Context, _AskStop, _ask_mode_ok, _ask_refusal
 from .skills import read_contents
 from .tasks import (_TASK_RUNNING, TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore,
-                    TaskTokens)
+                    TaskTokens, _runner_wait)
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
 from .schema import _check, _from_json
 
@@ -400,11 +400,13 @@ class _Pool:
       parent's dead threads.
 
     `submit()` returns a concurrent.futures.Future, which is all
-    `loop.run_in_executor` needs.
+    `loop.run_in_executor` needs. With `scope` (the server's `thread_scope=`),
+    every callable runs inside a fresh `scope()`, entered and exited on the
+    worker thread; see `_in_scope`.
     """
 
-    def __init__(self, size: int, name: str):
-        self.size, self.name = max(1, size), name
+    def __init__(self, size: int, name: str, scope=None):
+        self.size, self.name, self.scope = max(1, size), name, scope
         self._lock = threading.Lock()
         self._reset()
 
@@ -437,7 +439,8 @@ class _Pool:
             fut, fn, args = self._q.get()
             if fut.set_running_or_notify_cancel():
                 try:
-                    fut.set_result(fn(*args))
+                    fut.set_result(fn(*args) if self.scope is None
+                                   else _in_scope(self.scope, fn, args))
                 except BaseException as exc:
                     fut.set_exception(exc)
             with self._lock:
@@ -446,6 +449,23 @@ class _Pool:
     def shutdown(self):
         with self._lock:
             self._reset()
+
+
+def _in_scope(scope, fn, args):
+    """`fn(*args)` inside a fresh `scope()`, on this thread. Entering or
+    exiting the scope may raise, and that is then the call's failure. A scope
+    cannot suppress the call's own exception: the server must not read a
+    failed handler as one that returned None."""
+    cm = scope()
+    kind = type(cm)
+    kind.__enter__(cm)
+    try:
+        out = fn(*args)
+    except BaseException as exc:
+        kind.__exit__(cm, type(exc), exc, exc.__traceback__)
+        raise
+    kind.__exit__(cm, None, None, None)
+    return out
 
 def _not_json(token):
     raise ValueError(f"{token} is not JSON")
@@ -664,6 +684,26 @@ def _rpc_error(code, message, data=None) -> dict:
         except (TypeError, ValueError):
             log.warning("a task's error data is not JSON-serializable; dropped")
     return out
+
+
+def _inline_result(result: dict) -> dict:
+    """A runner's finished CallToolResult (enveloped, as `tool_result` makes
+    it) as an inline call returns it before `respond`: without the envelope,
+    which `respond` adds back for the modern era and a 2025-era answer never
+    carries."""
+    out = {k: v for k, v in result.items() if k not in ("resultType", "ttlMs", "cacheScope")}
+    meta = out.get("_meta")
+    if isinstance(meta, dict) and META_SERVER in meta:
+        meta = {k: v for k, v in meta.items() if k != META_SERVER}
+        if meta:
+            out["_meta"] = meta
+        else:
+            del out["_meta"]
+    return out
+
+
+# `prepare(principal=...)` not given: `authenticate` decides, as it always has.
+_NOT_SUPPLIED = object()
 
 
 class _RunnerFailed(Exception):
@@ -1015,6 +1055,17 @@ class _Core:
                       the RFC 9728 document stay micromcp's. For plain routes
                       beside /mcp, such as links a tool returns to things it
                       renders.
+    thread_scope      None, or a callable taking no arguments that returns a
+                      context manager. Every callable the server runs on its
+                      thread pools (sync handlers, the consuming of a sync
+                      generator, a sync `authenticate`, task runner calls,
+                      blocking task-store calls) runs inside a fresh one,
+                      entered and exited on that worker thread, also when the
+                      callable raises. An exception from entering or exiting
+                      is the callable's failure. For per-thread resources a
+                      framework manages per request: closing stale database
+                      connections, a scoped session. It runs on every
+                      offloaded call, so keep it cheap.
 
     Tasks (experimental, the `io.modelcontextprotocol/tasks` extension; they
     apply to tools registered with `task=`):
@@ -1059,7 +1110,11 @@ class _Core:
                  legacy=None, resource_metadata=None, server_card=None, fallback=None,
                  tasks=None, task_timeout=TASK_TIMEOUT, task_result_ttl=TASK_RESULT_TTL,
                  task_poll=TASK_POLL, task_workers=TASK_WORKERS, max_tasks=MAX_TASKS,
-                 task_owner=None, secret=None, ask_ttl=ASK_TTL):
+                 task_owner=None, secret=None, ask_ttl=ASK_TTL, thread_scope=None):
+        if thread_scope is not None and not callable(thread_scope):
+            raise TypeError("thread_scope must be None or a callable returning a context "
+                            "manager")
+        self.thread_scope = thread_scope
         if legacy not in (None, "stateless"):
             raise ValueError('legacy must be None or "stateless"')
         if path and not str(path).startswith("/"):
@@ -1120,10 +1175,10 @@ class _Core:
         self.server_card = self.card_path = self._card_etag = None
         if server_card is not None:
             self._build_card(server_card, path)
-        self._pool = _Pool(workers, "micromcp-worker")
+        self._pool = _Pool(workers, "micromcp-worker", thread_scope)
         # Pre-dispatch work (authenticate, parsing large bodies) gets its own
         # lane, so untrusted handler code can never starve the auth path.
-        self._aux = _Pool(max(2, workers // 4), "micromcp-aux")
+        self._aux = _Pool(max(2, workers // 4), "micromcp-aux", thread_scope)
         self._init_tasks(tasks, task_timeout, task_result_ttl, task_poll, task_workers,
                          max_tasks, task_owner)
         self._init_ask(secret, ask_ttl)
@@ -1168,9 +1223,10 @@ class _Core:
         self._tasks_given = store
         self.task_timeout, self.task_result_ttl, self.task_poll = timeout, result_ttl, poll
         self.max_tasks, self.task_owner = max_tasks, owner
-        self._task_pool = _Pool(workers, "micromcp-task")
+        self._task_pool = _Pool(workers, "micromcp-task", self.thread_scope)
         self._warned_fork = False
         self._no_store_logged: set[str] = set()   # tool names, logged once each
+        self._bad_wait_logged: set[str] = set()   # runner class names, logged once each
         self._purged_at = float("-inf")
         self._task_gen = None
         self._task_state()
@@ -1864,6 +1920,16 @@ class _Core:
                     # without the extension.
                 elif mode == "required":
                     raise _needs_tasks()
+            if entry.get("_task") and entry.get("_runner") is not None \
+                    and (era != "modern" or not _declares_tasks(params)):
+                # A client that cannot take a task, for a runner's tool: with
+                # the runner's `wait`, the job still goes to its queue and
+                # this request waits for it (docs/design/django.md 10.3).
+                wait = self._runner_wait_of(entry["_runner"])
+                if wait is not None:
+                    waited = await self._wait_runner(entry, kwargs, principal, wait)
+                    if waited is not None:
+                        return waited
             ask = asker()
             inject(entry, kwargs, ask=ask)
             try:
@@ -2061,26 +2127,27 @@ class _Core:
                 out.append(r)
         return out
 
-    async def _runner_call(self, fn, *args):
+    async def _runner_call(self, fn, *args, queue=False):
         """Call a runner method on the request pool. A full pool is the usual
-        503 `Error`; anything the runner itself raises comes out as
-        `_RunnerFailed`, chained, so the two cannot be confused: a runner's
-        own `Error` must not choose the answer."""
+        503 `Error` (with `queue`, the call waits for a thread instead);
+        anything the runner itself raises comes out as `_RunnerFailed`,
+        chained, so the two cannot be confused: a runner's own `Error` must
+        not choose the answer."""
         def call():
             try:
                 return fn(*args)
             except Exception as exc:
                 raise _RunnerFailed() from exc
-        return await self.offload(call)
+        return await (self._queue_on(self._pool, call) if queue else self.offload(call))
 
-    async def _runner_get(self, runner, tid, now):
+    async def _runner_get(self, runner, tid, now, queue=False):
         """`runner.get`, read defensively. A runner that raises, or answers
         with anything but a live record for this very ID, is logged and read
         as "not mine": one broken runner must not hide every other runner's
         tasks and the store's, and answering anything but "Task not found"
         would let a caller tell IDs apart by how a runner fails on them."""
         try:
-            rec = await self._runner_call(runner.get, self, tid, now)
+            rec = await self._runner_call(runner.get, self, tid, now, queue=queue)
         except _RunnerFailed:
             log.exception("task runner %s raised in get; read as not its task",
                           type(runner).__name__)
@@ -2121,6 +2188,87 @@ class _Core:
         log.debug("task %s handed to runner %s for tool %r", rec.task_id,
                   type(runner).__name__, name)
         return self._task_wire(rec, "task")
+
+    def _runner_wait_of(self, runner):
+        """The runner's `wait`, or None: a runner without the attribute, or
+        with a value that is not a finite number above 0, does not wait. The
+        latter is logged once per runner class, since it is a mistake (a
+        method named `wait`, say), but not one worth failing calls over."""
+        wait = getattr(runner, "wait", None)
+        try:
+            return _runner_wait(wait)
+        except (TypeError, ValueError):
+            kind = type(runner).__name__
+            if kind not in self._bad_wait_logged:
+                self._bad_wait_logged.add(kind)
+                log.warning("task runner %s has a wait attribute that is not None or a finite "
+                            "number of seconds above 0; its tools run inline for clients that "
+                            "cannot take a task", kind)
+            return None
+
+    async def _wait_runner(self, entry, kwargs, principal, wait):
+        """Run a call from a client that cannot take a task through the tool's
+        runner and wait for the result (section 10.3 of docs/design/django.md).
+        The task is bound to no owner, since its ID never leaves the server,
+        and `max_tasks` is not consumed. Returns the CallToolResult an inline
+        call would have answered, or None when `start` made no task (the
+        caller then runs the tool inline). `get` is polled with no thread held
+        between polls: first after 50 ms, then at intervals growing by half,
+        to at most a second. A task that is still running when `wait` runs
+        out is left running."""
+        name, runner = entry["name"], entry["_runner"]
+        args = dict(kwargs)
+        if entry["_principal"]:
+            args[entry["_principal"]] = principal      # passed as is
+        try:
+            rec = await self._runner_call(runner.start, self, name, args, None, time.time())
+        except _RunnerFailed:
+            log.exception("task runner %s failed to start a task for tool %r",
+                          type(runner).__name__, name)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+        if rec is None:
+            return None
+        problem = _runner_record_problem(rec, None)
+        if problem:
+            log.error("task runner %s returned a bad record for tool %r: %s",
+                      type(runner).__name__, name, problem)
+            raise Error(INTERNAL_ERROR, "Internal error", 500)
+        tid = rec.task_id
+        # Its shortest form: 3, 0.5 (never 3.0, nor :g's 1e+06).
+        shown = str(int(wait)) if wait.is_integer() else repr(wait)
+        deadline = time.monotonic() + wait
+        delay = 0.05
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return _error_result(f"{name} is still running after {shown} seconds; it was "
+                                     f"not stopped, and this client cannot collect its "
+                                     f"result later")
+            await asyncio.sleep(min(delay, left))
+            delay = min(delay * 1.5, 1.0)
+            # Queued, not refused, when the pool is full: the job is already
+            # in the queue, and a 503 now would lose its result.
+            rec = await self._runner_get(runner, tid, time.time(), queue=True)
+            if rec is None:
+                # Never the task ID in a log line: it is a credential.
+                log.error("task runner %s lost the job of a waited call of tool %r: get "
+                          "found no task", type(runner).__name__, name)
+                return _error_result(f"{name} failed")
+            if rec.status == "completed":
+                if not isinstance(rec.result, dict):
+                    log.error("task runner %s reported a completed task of tool %r with no "
+                              "result", type(runner).__name__, name)
+                    return _error_result(f"{name} failed")
+                return _inline_result(rec.result)
+            if rec.status == "cancelled":
+                return _error_result(f"{name} was cancelled")
+            if rec.status == "failed":
+                # A runner's own failure record; its JSON-RPC error is not
+                # the caller's to read here (QueueRunner never makes one).
+                log.error("task runner %s reported a waited call of tool %r as failed",
+                          type(runner).__name__, name)
+                return _error_result(f"{name} failed")
+            # working or input_required ("status unavailable" included): on.
 
     def _task_state(self):
         """Reset the bookkeeping of running tasks in a forked child: the
@@ -2417,13 +2565,21 @@ class _Core:
             run.halt()
 
     # -- one request, start to finish -------------------------------------
-    async def prepare(self, http_method, headers, raw):
+    async def prepare(self, http_method, headers, raw, *, principal=_NOT_SUPPLIED):
         """Parse, validate, authenticate, and bind tool arguments — everything
         that must happen before a single response byte is committed.
 
         Returns (early, req): `early` is a finished (status, payload) answer
         (payload None means an empty body), otherwise `req` is the validated
         (method, params, principal, id, bound-kwargs) tuple for `respond`.
+
+        `principal`, when given, is who the caller is, already established by
+        the adapter calling this (a framework's own login, say): `authenticate`
+        is not called for this request, whether or not the server has one, and
+        wherever it would have been, the given value is used exactly as if it
+        had returned it. An `Error` instance (such as `Unauthorized(...)`) is
+        that answer; any other exception instance or class is a logged 500;
+        None is an anonymous caller; anything else is the principal.
         """
         if http_method == "OPTIONS":                       # CORS preflight
             if not self._origin_ok(headers) or not self._host_ok(headers):
@@ -2479,10 +2635,12 @@ class _Core:
                 # an era, and SDK clients fall back to the 2025 handshake on any
                 # error: an outage or a missing token on the modern probe would
                 # reach the user as this refusal. Authentication answers first.
-                if e.code == UNSUPPORTED_VERSION and self.authenticate:
-                    await self._authenticate(headers)
+                if e.code == UNSUPPORTED_VERSION and (
+                        self.authenticate or principal is not _NOT_SUPPLIED):
+                    await self._authenticate(headers, principal)
                 raise
-            principal = await self._authenticate(headers) if self.authenticate else None
+            principal = (await self._authenticate(headers, principal)
+                         if self.authenticate or principal is not _NOT_SUPPLIED else None)
             # A retry's answers are checked before anything else about the
             # call, whether or not its target exists, so a bad requestState
             # answers alike for a hidden, a missing, and a visible tool.
@@ -2586,18 +2744,22 @@ class _Core:
         return _InputRequired(resultType="input_required", inputRequests=halt.requests,
                               requestState=state)
 
-    async def _authenticate(self, headers):
-        """The principal `authenticate` returns; an `Error` it raises or returns
-        is raised."""
-        if _is_async(self.authenticate):
-            principal = await self.authenticate(headers)
+    async def _authenticate(self, headers, supplied=_NOT_SUPPLIED):
+        """The principal `authenticate` returns, or the one `prepare` was
+        given in its place; an `Error` it raises or returns, or that was
+        given, is raised."""
+        if supplied is not _NOT_SUPPLIED:
+            principal, source = supplied, "the supplied principal is"
+        elif _is_async(self.authenticate):
+            principal, source = await self.authenticate(headers), "authenticate returned"
         else:
-            principal = await self.offload(self.authenticate, headers, aux=True)
+            principal, source = (await self.offload(self.authenticate, headers, aux=True),
+                                 "authenticate returned")
         if isinstance(principal, Error):
             raise principal          # `return Unauthorized(...)` means raise, never "allow"
         if isinstance(principal, BaseException) or (
                 isinstance(principal, type) and issubclass(principal, BaseException)):
-            log.error("authenticate returned an exception %r; refusing", principal)
+            log.error("%s an exception %r; refusing", source, principal)
             raise Error(INTERNAL_ERROR, "Internal error", 500)
         return principal
 
@@ -2721,13 +2883,14 @@ class _Core:
                        {"_meta": sub, "notifications": {}})
         return {"_meta": sub}
 
-    async def handle(self, http_method, headers, raw, emit=None):
+    async def handle(self, http_method, headers, raw, emit=None, *, principal=_NOT_SUPPLIED):
         """Return (status_code, payload). The only entry point transports need.
 
         `emit(method, params)` is an async sink for notifications; None means
-        nothing is listening and Context silently drops them.
+        nothing is listening and Context silently drops them. `principal`, when
+        given, stands in for `authenticate`, as for `prepare`.
         """
-        early, req = await self.prepare(http_method, headers, raw)
+        early, req = await self.prepare(http_method, headers, raw, principal=principal)
         if early is not None:
             return early
         return await self.respond(req, emit, headers=headers)

@@ -910,6 +910,51 @@ check("start for a tool the runner does not hold: None (inline)",
       q.start(app, "ghost", {}, None, NOW), None)
 check("get of a non-str ID: None", [q.get(app, x, NOW) for x in (None, 5, b"x")], [None] * 3)
 
+print("wait=: a client that cannot take a task waits for the queue (django.md 10.3)")
+for bad, exc in ((True, TypeError), ("5", TypeError), (0, ValueError), (-1, ValueError),
+                 (float("nan"), ValueError), (float("inf"), ValueError)):
+    check(f"wait={bad!r} refused", raises(lambda b=bad: FakeQueue(secret=SECRET, wait=b), exc),
+          exc.__name__)
+check("wait is exposed, as a float", (FakeQueue(secret=SECRET, wait=2).wait,
+                                      FakeQueue(secret=SECRET).wait), (2.0, None))
+
+
+def finish_next(q, state):
+    """Play the worker: give the next job enqueued `state`."""
+    n = len(q.jobs)
+
+    def run():
+        end = time.monotonic() + 5
+        while len(q.jobs) <= n and time.monotonic() < end:
+            time.sleep(0.01)
+        with q.lock:
+            for j in list(q.jobs.values())[n:]:
+                j["state"] = state
+    threading.Thread(target=run, daemon=True).start()
+
+
+for label, Client, App in (("WSGI", WsgiClient, Server), ("ASGI", AsgiClient, ASGIServer)):
+    mcp, q = build(FakeQueue(secret=SECRET, wait=5))
+    c = Client(App(mcp))
+    finish_next(q, JobState("done", value={"sum": 5}))
+    r = call(c, "add", {"a": 2, "b": 3}, declare=False)
+    check(f"{label}: the queue's result, as an inline call answers it",
+          (r.get("structuredContent"), r.get("resultType"), r.get("isError", False)),
+          ({"sum": 5}, "complete", False))
+    check(f"{label}:   enqueued, not run inline", q.kinds()[:1], ["enqueue"])
+    finish_next(q, JobState("failed", error="KeyError"))
+    r = call(c, "add", {"a": 1}, declare=False)
+    check(f"{label}: a failed job is the isError a polling client reads",
+          (r.get("isError"), r["content"][0]["text"]), (True, "add failed: KeyError"))
+    r = call(c, "add", {"a": 1}, declare=True)
+    check(f"{label}: a declaring client still gets a task handle", r.get("resultType"), "task")
+    mcp, q = build(FakeQueue(secret=SECRET, wait=0.3))
+    r = call(Client(App(mcp)), "add", {"a": 1}, declare=False)
+    check(f"{label}: still running after wait: isError, and the job is not stopped",
+          (r.get("isError"), r["content"][0]["text"], "stop" in q.kinds()),
+          (True, "add is still running after 0.3 seconds; it was not stopped, and this "
+                 "client cannot collect its result later", False))
+
 logging.getLogger("micromcp").handlers.clear()
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

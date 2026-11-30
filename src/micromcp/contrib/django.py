@@ -136,6 +136,10 @@ class DjangoTasks(QueueRunner):
     max_age   seconds a task is reachable after it is created (its `ttlMs`)
     salt      separates these tokens from other uses of the secret; change it
               to invalidate every token issued
+    wait      None (the default): a client that cannot take a task gets the
+              function run inline, in the web process. A finite number of
+              seconds above 0: its call is enqueued anyway, and the web
+              process waits up to that long for the result (QueueRunner)
 
     Django Tasks cannot cancel, so `tasks/cancel` is acknowledged and the work
     goes on. A failed task completes with an `isError` result naming only the
@@ -144,8 +148,9 @@ class DjangoTasks(QueueRunner):
     instance serves one MCP.
     """
 
-    def __init__(self, *, secret=None, max_age: float = 86400.0, salt: str = "micromcp.tasks"):
-        super().__init__(secret=secret, salt=salt, max_age=max_age)
+    def __init__(self, *, secret=None, max_age: float = 86400.0, salt: str = "micromcp.tasks",
+                 wait: float | None = None):
+        super().__init__(secret=secret, salt=salt, max_age=max_age, wait=wait)
 
     def secrets(self):
         from django.conf import settings

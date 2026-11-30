@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Three small seams in the core for framework adapters (the contract is section
+10 of docs/design/django.md). With none of them used, every answer is
+unchanged.
+
+- `prepare()` and `handle()` take `principal=`: the caller as an adapter has
+  already identified it. `authenticate` is then not called for that request,
+  and the value is used exactly as if it had returned it: an `Error` such as
+  `Unauthorized(...)` is the answer, any other exception a logged 500, None an
+  anonymous caller, anything else the principal. It also answers first for a
+  refused protocol version, as `authenticate` does.
+- The server option `thread_scope=`: a callable returning a context manager,
+  entered and exited on the worker thread around every callable the server
+  runs on its pools (sync handlers, sync generators, a sync `authenticate`,
+  runner and blocking-store calls), also when the callable raises. For a
+  framework's per-thread resources, such as database connections. Not a
+  callable: `TypeError`.
+- `QueueRunner(wait=)`, passed on by `DjangoTasks` and `CeleryTasks`: a
+  client that cannot take a task (no Tasks extension declared, for a tool
+  that is not `required`, or a 2025-era call) no longer has to get the
+  function run in the web process. With `wait=` seconds its call is enqueued
+  and the request polls for the result, answering as an inline call would,
+  or with an `isError` result when the job is cancelled, lost, or still
+  running after `wait` seconds (it is not stopped). Any `TaskRunner` with a
+  `wait` attribute opts in. `wait=None`, the default, keeps today's inline
+  run.
+
 ## 0.4.0 — 2026-11-30
 
 Long-running tools and questions to the user, both experimental, and a round
