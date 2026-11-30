@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from ._constants import UNAUTHORIZED
+from ._constants import FORBIDDEN, UNAUTHORIZED
 
 _TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")   # RFC 9110 token
 _MAX_HEADER_VALUE = 1024
@@ -65,8 +65,12 @@ class Unauthorized(Error):
     A tool that streams (a `Context` tool answered over SSE) keeps the status
     and challenge when it raises at its start, before any notification (the
     response head waits up to a second for one); after that the error travels
-    in-band as a `-32001` frame without the challenge. Several guards that raise the
+    in-band as an error frame without the challenge. Several guards that raise the
     `insufficient_scope` form answer with one 403 naming all their scopes.
+
+    The JSON-RPC error code mirrors the status: 401, or 403 for
+    `insufficient_scope` (`UNAUTHORIZED` and `FORBIDDEN`). These are this
+    server's own codes, outside the range JSON-RPC and MCP reserve.
     """
 
     def __init__(self, message="Authentication required", *, resource_metadata=None,
@@ -109,6 +113,16 @@ class Unauthorized(Error):
 
     @status.setter
     def status(self, value):             # Error.__init__ assigns one; `error` decides
+        pass
+
+    @property
+    def code(self):
+        """401, or 403 for `insufficient_scope`: the status, as the JSON-RPC
+        code, so the two can never disagree either."""
+        return FORBIDDEN if self.error == "insufficient_scope" else UNAUTHORIZED
+
+    @code.setter
+    def code(self, value):
         pass
 
     def refresh(self):

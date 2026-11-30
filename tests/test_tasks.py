@@ -431,8 +431,8 @@ def suite(kind, make):
     check(T + "  statusMessage says why", r.get("statusMessage"), "custom failure")
     check(T + "GetTaskResult (failed) fits the schema", valid("GetTaskResult", r), [])
     r = wait_for(c, start(c, "unauth")["taskId"])
-    check(T + "Unauthorized in a task: failed -32001, no 401",
-          (r.get("status"), r.get("error", {}).get("code")), ("failed", -32001))
+    check(T + "Unauthorized in a task: failed, with 401 as the error code, not an HTTP 401",
+          (r.get("status"), r.get("error", {}).get("code")), ("failed", 401))
     h = start(c, "stubborn")
     tid = h["taskId"]
     r = result(get(c, tid))

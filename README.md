@@ -676,7 +676,7 @@ creation with a logged `500` rather than guessing. An unknown, expired, or
 another caller's task answers `-32602` "Task not found", alike in all three
 cases. Tool guards run when the task is created, not again on `tasks/get`, so
 `Unauthorized` raised inside a running task cannot become a `401`: it fails
-the task with `-32001`. Put scope checks in guards. Arguments are never
+the task with error code `401` (or `403`). Put scope checks in guards. Arguments are never
 stored, a stored result counts against `max_body` (a larger one fails the
 task with `-32603`), and task IDs and results never reach the log above
 debug.
@@ -961,7 +961,7 @@ format:
 | Skills | `SKILLS_EXT`, `DIRECTORY_MIME`, `SKILL_MAX_FILES`, `SKILL_MAX_BYTES` |
 | Tasks | `TASKS_EXT`, and the defaults `TASK_TIMEOUT`, `TASK_RESULT_TTL`, `TASK_POLL`, `TASK_WORKERS`, `MAX_TASKS` |
 | `_meta` keys | `META_VER`, `META_CAPS`, `META_CLIENT`, `META_SERVER`, `META_SUB`, `META_LOG` (and its `LOG_LEVELS`) |
-| Error codes | `PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `HEADER_MISMATCH`, `MISSING_CAPABILITY`, `UNSUPPORTED_VERSION`, `UNAUTHORIZED` |
+| Error codes | `PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `HEADER_MISMATCH`, `MISSING_CAPABILITY`, `UNSUPPORTED_VERSION`, `UNAUTHORIZED`, `FORBIDDEN` |
 | Methods and headers | `HANDSHAKE_METHODS`, `LIST_METHODS`, `ROUTING_HEADERS`, `SINGLETON_HEADERS`, `CORS_HEADERS` |
 | Tunable defaults | `MAX_BODY`, `MAX_URI`, `MAX_DEPTH`, `OFFLOAD_BYTES`, `QUEUE_SIZE`, `STREAM_BUDGET`, `KEEPALIVE`, `CANCEL_GRACE`, `WORKERS` |
 

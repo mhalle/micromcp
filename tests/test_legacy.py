@@ -195,7 +195,7 @@ def legacy_wsgi_section():
     s, j, h = wsgi(app, body, hdrs)
     check("... and -32602 for a modern one", (s, j["error"]["code"]), (400, -32602))
     s, j, h = wsgi(app, rpc("tools/call", {"name": "vault", "arguments": {}}), V)
-    check("a guard that raises the challenge still gets its 401", (s, j["error"]["code"]), (401, -32001))
+    check("a guard that raises the challenge still gets its 401", (s, j["error"]["code"]), (401, 401))
     body, hdrs = modern("tools/call", {"name": "nope", "arguments": {}}, name="nope")
     s, j, h = wsgi(app, body, hdrs)
     check("modern unknown tool is 400/-32602", (s, j["error"]["code"], h.get("mcp-protocol-version")),
@@ -340,7 +340,7 @@ def oauth_wsgi_section():
     body, hdrs = modern("tools/list")
     s, j, h = wsgi(app, body, hdrs, path="/mcp")
     check("no token is 401", s, 401)
-    check("JSON-RPC body carries -32001", j["error"]["code"], -32001)
+    check("JSON-RPC body carries the status as its code", j["error"]["code"], 401)
     check("challenge names the URL derived from resource_metadata['resource']", h.get("www-authenticate"),
           f'Bearer resource_metadata="https://example.test{WELL_KNOWN}/mcp", scope="read"')
     s, j, h2 = wsgi(app, body, {**hdrs, "Host": "evil.example:8443", "X-Forwarded-Proto": "javascript"}, path="/mcp")
@@ -470,7 +470,7 @@ async def oauth_asgi_section():
             ctype = rs.headers.get("content-type", "")
             frames = [json.loads(line[6:]) async for line in rs.aiter_lines() if line.startswith("data: ")]
         check("a challenge raised mid-stream is in-band (documented limitation)",
-              (ctype.split(";")[0], frames[-1].get("error", {}).get("code")), ("text/event-stream", -32001))
+              (ctype.split(";")[0], frames[-1].get("error", {}).get("code")), ("text/event-stream", 401))
         r = await c.get(base + WELL_KNOWN + "/mcp")
         check("ASGI serves the document at the derived path", (r.status_code, r.json()), (200, DOC))
         r = await c.head(base + WELL_KNOWN + "/mcp")
