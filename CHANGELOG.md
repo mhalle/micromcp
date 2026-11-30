@@ -146,7 +146,10 @@ pass on both transports.
   store. New `secret=`; by default it signs with `SECRET_KEY` and also
   verifies with `SECRET_KEY_FALLBACKS`, read when first needed. A backend
   that cannot read results back runs calls inline. A failed Django task
-  completes as `isError` naming only the exception class.
+  completes as `isError` naming only the exception class. It is a low-level
+  adapter, as the Django views are, and not a Django app: nothing goes in
+  `INSTALLED_APPS`, the caller comes from the server's `auth=` and not from
+  `request.user`, and a job receives nothing about the caller.
 - **`CeleryTasks`** (importable from `micromcp`; Celery imported lazily; the
   `celery` extra), a `QueueRunner`: `@jobs.tool(mcp)` above `@app.task` sends
   calls to Celery with `apply_async` and reads `AsyncResult` back by a signed

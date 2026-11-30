@@ -940,6 +940,16 @@ on first use (`DjangoTasks` answers with `SECRET_KEY`).
 `TaskResult` back, so the web process runs nothing, any worker can answer,
 and a task survives a restart.
 
+**An adapter, not a Django app.** `micromcp.contrib.django` (the views under
+[Mounting](#mounting) and `DjangoTasks`) is the low-level layer: there is
+nothing to add to `INSTALLED_APPS`, and no models, settings, URL include, or
+system checks. It connects a micromcp server to Django's request handling
+and task queue, and leaves the rest as micromcp does it. The caller is
+whoever the server's `auth=` says it is: Django's `request.user`, sessions,
+and permissions are not consulted. A queued job receives the tool's JSON
+arguments and nothing about the caller. And a call can still run in the web
+process, as described below.
+
 ```python
 from django.tasks import task
 from micromcp import MCP, DjangoTasks
@@ -1057,7 +1067,9 @@ combined = DispatcherMiddleware(flask_app, {"/mcp": Server(mcp)})
 from starlette.routing import Mount
 routes = [Mount("/mcp", app=ASGIServer(mcp))]
 
-# Django (adapters live in micromcp.contrib.django; also re-exported from micromcp)
+# Django (low-level adapters in micromcp.contrib.django, also re-exported from
+# micromcp; not a Django app: nothing goes in INSTALLED_APPS, and the caller
+# comes from the server's auth=, not from request.user)
 from micromcp.contrib.django import django_view, django_async_view
 urlpatterns = [path("mcp", django_async_view(ASGIServer(mcp)))]
 ```
