@@ -52,6 +52,15 @@ and needs Django 5.2 or later (`jobs` needs 6.0).
 - System checks `micromcp.E001`-`E004`, `W001` (`--deploy`), and `W002`.
 - The view is CSRF-exempt (the server's Origin rule protects browser
   sessions) and marked `login_not_required` for `LoginRequiredMiddleware`.
+- Checked with a real OAuth login: `tests/live/django_app.py` (opt-in,
+  `live`) runs the app under gunicorn and under uvicorn with a queue worker,
+  django-oauth-toolkit as the authorization server, and the `mcp` SDK's
+  OAuth client; the `live` dependency group gains
+  `django-oauth-toolkit>=3.4`. `examples/django_app_modal.py` deploys the
+  same site for a hosted client, and a Claude.ai connector was checked
+  against it by hand. The guide's OAuth section has the settings, and a
+  small fetcher django-oauth-toolkit 3.4 needs to accept Claude.ai's client
+  document.
 
 ## 0.4.0 — 2026-11-30
 

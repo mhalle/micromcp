@@ -15,7 +15,7 @@ network the first time. Each directory's README says what it needs.
 
     pytest -m official          # the official conformance suite (Node)
     pytest -m clients           # other implementations' clients (Node, uv, --group clients)
-    pytest -m live              # real queue workers (--group live)
+    pytest -m live              # real web servers, queue workers, OAuth (--group live)
 
 Asking for one of them means it should run, so a missing prerequisite is a
 failure there, not a skip that reads as green (MICROMCP_REQUIRE=0 restores
@@ -69,6 +69,7 @@ SUITES = [
     ("clients/ts_tasks.py", ["clients"], 600),
     ("live/celery_queue.py", ["live"], 300),
     ("live/django_queue.py", ["live"], 300),
+    ("live/django_app.py", ["live"], 600),
 ]
 
 OPT_IN = {"official", "clients", "live"}

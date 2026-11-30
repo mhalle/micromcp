@@ -12,3 +12,5 @@ tests/clients/.cache/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+# the test passwords examples/django_app_modal.py generates
+examples/.django_app_modal.*

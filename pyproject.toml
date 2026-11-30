@@ -63,6 +63,7 @@ live = [
   {include-group = "test"},
   "django>=6.0",               # django.tasks; needs Python 3.12 or later
   "django-tasks-db",
+  "django-oauth-toolkit>=3.4", # RFC 8414 metadata, dynamic registration, CIMD (tests/live/django_app.py)
 ]
 
 [project.urls]
