@@ -13,6 +13,8 @@ and task queue, and everything else stays micromcp's:
 - A queued job receives the tool's JSON arguments and nothing about the
   caller.
 
+The Django app built on these is `micromcp.django` (see docs/django.md).
+
 Django is imported lazily, when a view is built or a task is registered or
 read, so importing micromcp never imports Django."""
 

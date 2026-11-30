@@ -1,0 +1,1748 @@
+"""micromcp.django, the Django app: docs/design/django.md sections 4 to 9 and 11.
+
+Black-box: written from the design document (and the README's public
+behavior of the server it builds on), not from the implementation. Django is
+configured by this script: a SQLite file in a temporary directory, auth,
+contenttypes and sessions, `micromcp.django`, two tiny apps written to the
+temporary directory at run time (each with an `mcp.py`, to show
+autodiscovery and its order), and a URLconf that includes
+`micromcp.django.urls`. The view is driven through Django's own test tools,
+`django.test.Client` (the WSGI handler) and `django.test.AsyncClient` (the
+ASGI handler), and where real streaming matters through Django's
+`ASGIHandler` with a hand-built scope.
+
+Tasks use a queue backend defined here (a `DummyBackend` whose results live in
+one process-wide dict, readable from any thread, as a database queue's are)
+and a worker thread that plays `manage.py db_worker`: it runs a job only from
+what crossed the queue, its arguments round-tripped through JSON, and marks
+the thread so a job can report whether it ran there or in the web process.
+
+The app builds its server once per process, so a case that needs other
+settings runs in a child process (this file again, `--child <case>`); the
+children run in parallel and their PASS/FAIL lines count here.
+
+Skips: Django missing or older than 5.2; micromcp being the one-file bundle
+(no subpackages). Parts that need `django.tasks` skip on Django before 6.0.
+Where the design leaves room, the reading tested is marked ASSUMPTION.
+"""
+import asyncio
+import atexit
+import concurrent.futures
+import contextlib
+import importlib
+import inspect
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+import warnings
+
+try:
+    import django
+except ImportError:
+    print("  SKIP  django is not installed")
+    sys.exit(0)
+if django.VERSION < (5, 2):
+    print(f"  SKIP  micromcp.django needs Django 5.2+; found {django.get_version()}")
+    sys.exit(0)
+
+import micromcp
+
+if not hasattr(micromcp, "__path__"):
+    # The single-file bundle carries only the core: micromcp.django is not in it.
+    print("  SKIP  micromcp.django is not part of the single-file bundle")
+    sys.exit(0)
+
+from micromcp import (LEGACY_VERSIONS, MCP, META_CAPS, META_SERVER, META_VER, PROTOCOL,
+                      SERVER_CARD_MIME, TASKS_EXT, ASGIServer, Context, DjangoTasks,
+                      MemoryTaskStore, Principal, TaskTokens, Unauthorized)
+
+HAVE_TASKS = django.VERSION >= (6, 0)
+HERE = os.path.abspath(__file__)
+CHILD = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--child" else None
+TAG = f"[{CHILD}] " if CHILD else ""
+
+OK = FAIL = 0
+
+
+def check(label, got, want):
+    global OK, FAIL
+    good = got == want
+    OK, FAIL = OK + good, FAIL + (not good)
+    print(f"  {'PASS' if good else 'FAIL'}  {TAG}{label}")
+    if not good:
+        print(f"        got  {got!r}\n        want {want!r}")
+    return good
+
+
+def skip(label):
+    print(f"  SKIP  {TAG}{label}")
+
+
+def say(title):
+    print(f"{TAG}{title}")
+
+
+def raised(fn):
+    """The exception `fn()` raises, or None."""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001 - the caller judges the exception
+        return e
+    return None
+
+
+def kind(e):
+    return None if e is None else type(e).__name__
+
+
+def wait_until(pred, timeout=10.0, step=0.02):
+    """Poll `pred` until true or the deadline; returns its last value."""
+    deadline = time.monotonic() + timeout
+    while True:
+        got = pred()
+        if got or time.monotonic() > deadline:
+            return got
+        time.sleep(step)
+
+
+# ── temporary packages: two test apps, a broken app, the project URLconf ────
+TMP = tempfile.mkdtemp(prefix="mm-django-app-")
+atexit.register(shutil.rmtree, TMP, True)
+
+
+def write(rel, text):
+    path = os.path.join(TMP, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+write("mmtest_order.py", "ORDER = []\n")
+write("mmtest_app_a/__init__.py", "")
+write("mmtest_app_a/mcp.py", '''\
+from mmtest_order import ORDER
+ORDER.append("mmtest_app_a")
+
+from micromcp.django import mcp
+
+
+@mcp.tool
+def discovered_ping() -> dict:
+    """Registered by an autodiscovered mcp.py."""
+    return {"pong": True}
+''')
+write("mmtest_app_b/__init__.py", "")
+write("mmtest_app_b/mcp.py", 'from mmtest_order import ORDER\nORDER.append("mmtest_app_b")\n')
+write("mmtest_broken/__init__.py", "")
+write("mmtest_broken/mcp.py", "import mmtest_module_that_does_not_exist  # noqa: F401\n")
+write("mmtestsite/__init__.py", "")
+# The project's URLconf: the include, plus whatever this script adds to
+# EXTRA_URLS (the same list object) before the first URL is resolved.
+write("mmtestsite/urls.py", '''\
+import __main__
+from django.urls import include, path
+
+urlpatterns = getattr(__main__, "EXTRA_URLS", [])
+urlpatterns.insert(0, path("", include("micromcp.django.urls")))
+''')
+# A project that routes the app's view itself, without the include.
+write("mmtestown/__init__.py", "")
+write("mmtestown/urls.py", '''\
+from django.urls import path
+from micromcp.django import view
+
+urlpatterns = [path("api/mine", view)]
+''')
+sys.path.insert(0, TMP)
+EXTRA_URLS: list = []
+
+# ── settings, per case ───────────────────────────────────────────────────────
+LONG_KEY = "mmtest-django-app-secret-key-0123456789abcdef"
+SHORT_KEY = "too-short-key"
+JOB_SECRET = "mmtest-job-secret-of-forty-bytes-0123456"
+RM = {"resource": "http://testserver/tools/mcp",
+      "authorization_servers": ["https://auth.example"]}
+ALLOWED = "https://app.example"
+AUTH_MW = "django.contrib.auth.middleware.AuthenticationMiddleware"
+MW_FULL = ["django.contrib.sessions.middleware.SessionMiddleware",
+           "django.middleware.csrf.CsrfViewMiddleware", AUTH_MW]
+MW_NOAUTH = MW_FULL[:2]
+APPS_CORE = ["django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions",
+             "micromcp.django"]
+# b before a: autodiscovery must follow INSTALLED_APPS order.
+APPS_TEST = APPS_CORE + ["mmtest_app_b", "mmtest_app_a"]
+ABSENT = object()
+SECRET_MARK = "mm-secret-detail-" + uuid.uuid4().hex     # only ever inside an exception
+
+
+def header_user(request):
+    """AUTHENTICATE (sync): the user named by X-Test-User; 'deny' and 'boom' raise."""
+    AUTH_THREADS.append(threading.current_thread().name)
+    name = request.headers.get("X-Test-User")
+    if not name:
+        return None
+    if name == "deny":
+        raise Unauthorized()
+    if name == "boom":
+        raise RuntimeError(SECRET_MARK)
+    from django.contrib.auth import get_user_model
+    return get_user_model().objects.filter(username=name).first()
+
+
+async def header_user_async(request):
+    """AUTHENTICATE (async), as header_user."""
+    AUTH_THREADS.append(threading.current_thread().name)
+    name = request.headers.get("X-Test-User")
+    if not name:
+        return None
+    if name == "deny":
+        raise Unauthorized()
+    if name == "boom":
+        raise RuntimeError(SECRET_MARK)
+    from django.contrib.auth import get_user_model
+    return await get_user_model().objects.filter(username=name).afirst()
+
+
+AUTH_THREADS: list = []
+
+
+# Token middleware, the way django-oauth-toolkit's OAuth2TokenMiddleware (and
+# many like it) works: sync, it looks the token's user up and puts it on the
+# request as `request.user` and `request._cached_user`, which is not what
+# `request.auser()` reads. X-Test-Token names the user (or "nobody").
+def _token_user(request, header):
+    name = request.headers.get(header)
+    if not name:
+        return None
+    from django.contrib.auth import get_user_model
+    return get_user_model().objects.filter(username=name).first()
+
+
+def token_before_auth(get_response):
+    """Before AuthenticationMiddleware: sets `request._cached_user` (and
+    `request.user`, which AuthenticationMiddleware then replaces with its lazy
+    object), as OAuth2TokenMiddleware does when it comes first."""
+    def middleware(request):
+        user = _token_user(request, "X-Token-Before")
+        if user is not None:
+            request.user = request._cached_user = user
+        return get_response(request)
+    return middleware
+
+
+def token_after_auth(get_response):
+    """After AuthenticationMiddleware: reads `request.user` (evaluating the lazy
+    session user) and, when that is anonymous, replaces it, as
+    OAuth2TokenMiddleware does when it comes second."""
+    def middleware(request):
+        if request.headers.get("X-Token-After") and request.user.is_anonymous:
+            user = _token_user(request, "X-Token-After")
+            if user is not None:
+                request.user = request._cached_user = user
+        return get_response(request)
+    return middleware
+
+
+def lazy_user_no_auth(get_response):
+    """With no AuthenticationMiddleware (so no `request.auser`): a lazy
+    `request.user` whose loading queries the database, as a project's own
+    middleware might set it."""
+    from django.utils.functional import SimpleLazyObject
+
+    def middleware(request):
+        request.user = SimpleLazyObject(lambda: _token_user(request, "X-Token-Lazy"))
+        return get_response(request)
+    return middleware
+
+
+def token_user_only(get_response):
+    """After AuthenticationMiddleware: sets `request.user` alone, without
+    evaluating the session user first."""
+    def middleware(request):
+        user = _token_user(request, "X-Token-User")
+        if user is not None:
+            request.user = user
+        return get_response(request)
+    return middleware
+
+PARENT_MICROMCP = {
+    "MCP": {"name": "mmtest", "version": "1.2.0", "description": "The micromcp.django test app"},
+    "SERVER": {"allowed_origins": [ALLOWED],
+               "server_card": {"url": "http://testserver/mcp", "name": "com.example/mmtest"}},
+    "JOBS": {"max_age": 3600.0, "salt": "mmtest.salt", "secret": JOB_SECRET},
+}
+
+# name -> how the child process is configured. "run" names the case function.
+CASES = {
+    # sections 3 to 6
+    "bare": dict(run="case_bare"),
+    "defaults": dict(micromcp=ABSENT, apps=APPS_CORE, run="case_defaults"),
+    "own_route": dict(micromcp={}, apps=APPS_CORE, extra={"ROOT_URLCONF": "mmtestown.urls"},
+                      run="case_own_route"),
+    "import_error": dict(micromcp={}, apps=APPS_CORE + ["mmtest_broken"], run="case_import_error"),
+    "small_body": dict(micromcp={}, apps=APPS_CORE, extra={"DATA_UPLOAD_MAX_MEMORY_SIZE": 4096},
+                       run="case_small_body"),
+    # section 7
+    "login": dict(micromcp={"LOGIN_REQUIRED": True, "PATH": "tools/mcp",
+                            "SERVER": {"resource_metadata": RM, "allowed_origins": [ALLOWED]}},
+                  db=True, run="case_login"),
+    "auth_path": dict(micromcp={"LOGIN_REQUIRED": True, "AUTHENTICATE": "__main__.header_user"},
+                      mw=MW_NOAUTH, db=True, run="case_auth_path"),
+    "auth_async": dict(micromcp={"AUTHENTICATE": header_user_async}, db=True,
+                       run="case_auth_async"),
+    "token_mw": dict(micromcp={"LOGIN_REQUIRED": True}, db=True, run="case_token_mw",
+                     mw=[MW_FULL[0], "__main__.token_before_auth", *MW_FULL[1:],
+                         "__main__.token_after_auth", "__main__.token_user_only"]),
+    "lazy_mw": dict(micromcp={}, db=True, run="case_lazy_mw",
+                    mw=[*MW_NOAUTH, "__main__.lazy_user_no_auth"]),
+    # section 9
+    "legacy": dict(micromcp={"SERVER": {"legacy": "stateless"}}, apps=APPS_CORE, tasks=True,
+                   run="case_legacy"),
+    "wait_none": dict(micromcp={"JOBS": {"wait": None}}, apps=APPS_CORE, tasks=True,
+                      run="case_wait_none"),
+    "wait_small": dict(micromcp={"JOBS": {"wait": 0.5}}, apps=APPS_CORE, tasks=True,
+                       run="case_wait_small"),
+    "immediate": dict(micromcp={}, apps=APPS_CORE, tasks=True, backend="immediate",
+                      run="case_immediate"),
+    "store": dict(micromcp={"SERVER": {"tasks": MemoryTaskStore()}}, apps=APPS_CORE, db=True,
+                  run="case_store"),
+    # section 11
+    "e002": dict(micromcp={}, apps=APPS_CORE, run="case_e002"),
+    "e003_short": dict(micromcp={}, apps=APPS_CORE, key=SHORT_KEY, tasks=True,
+                       run="case_e003_short"),
+    "e003_secret": dict(micromcp={"JOBS": {"secret": JOB_SECRET}}, apps=APPS_CORE, key=SHORT_KEY,
+                        tasks=True, run="case_e003_secret"),
+    "e003_nojobs": dict(micromcp={}, apps=APPS_CORE, key=SHORT_KEY, mw=MW_NOAUTH,
+                        run="case_e003_nojobs"),
+    "e004": dict(micromcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE, mw=MW_NOAUTH,
+                 run="case_e004"),
+}
+# E001: each a setting the app must refuse, with no autodiscovered app (whose
+# mcp.py would read the setting at startup). (setting, check IDs accepted, a
+# word the message must contain).
+BAD_CONF = {
+    "conf_not_dict": (["LOGIN_REQUIRED", True], {"micromcp.E001"}, None),
+    "conf_unknown_key": ({"LOGIN_REQUIERD": True}, {"micromcp.E001"}, "LOGIN_REQUIERD"),
+    "conf_login_type": ({"LOGIN_REQUIRED": "yes"}, {"micromcp.E001"}, "LOGIN_REQUIRED"),
+    "conf_path_type": ({"PATH": 5}, {"micromcp.E001"}, "PATH"),
+    "conf_mcp_type": ({"MCP": "reports"}, {"micromcp.E001"}, "MCP"),
+    "conf_server_type": ({"SERVER": "stateless"}, {"micromcp.E001"}, "SERVER"),
+    "conf_jobs_type": ({"JOBS": ["wait", 1]}, {"micromcp.E001"}, "JOBS"),
+    "conf_auth_type": ({"AUTHENTICATE": 42}, {"micromcp.E001"}, "AUTHENTICATE"),
+    # ASSUMPTION: a SERVER key the app sets itself is refused as E001 (a bad
+    # MICROMCP value) or E002 (the server cannot be built); 4 does not say which.
+    "conf_server_authenticate": ({"SERVER": {"authenticate": print}},
+                                 {"micromcp.E001", "micromcp.E002"}, "authenticate"),
+    "conf_server_thread_scope": ({"SERVER": {"thread_scope": contextlib.nullcontext}},
+                                 {"micromcp.E001", "micromcp.E002"}, "thread_scope"),
+    "conf_server_path": ({"SERVER": {"path": "/elsewhere"}},
+                         {"micromcp.E001", "micromcp.E002"}, "path"),
+    "conf_server_fallback": ({"SERVER": {"fallback": print}},
+                             {"micromcp.E001", "micromcp.E002"}, "fallback"),
+}
+for _name, (_value, _ids, _word) in BAD_CONF.items():
+    CASES[_name] = dict(micromcp=_value, apps=APPS_CORE, run="case_bad_conf")
+
+
+def settings_for(case):
+    spec = CASES.get(case, {}) if case else {}
+    s = dict(DEBUG=False, SECRET_KEY=spec.get("key", LONG_KEY), ALLOWED_HOSTS=["*"],
+             USE_TZ=True, ROOT_URLCONF="mmtestsite.urls",
+             INSTALLED_APPS=spec.get("apps", APPS_TEST), MIDDLEWARE=spec.get("mw", MW_FULL),
+             DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                    "NAME": os.path.join(TMP, "db.sqlite3"),
+                                    "OPTIONS": {"timeout": 20}}},
+             DEFAULT_AUTO_FIELD="django.db.models.AutoField")
+    mm = spec.get("micromcp", PARENT_MICROMCP) if case else PARENT_MICROMCP
+    if mm is not ABSENT:
+        s["MICROMCP"] = mm
+    if HAVE_TASKS:
+        immediate = {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}
+        default = immediate if spec.get("backend") == "immediate" else \
+            {"BACKEND": "__main__.QueueBackend"}
+        s["TASKS"] = {"default": default, "immediate": immediate}
+    s.update(spec.get("extra", {}))
+    return s
+
+
+# ── configure (the "bare" child imports the package with no settings at all) ─
+if CHILD == "bare":
+    say("importing micromcp.django needs no configured settings")
+    e = raised(lambda: importlib.import_module("micromcp.django"))
+    check("import micromcp.django with Django unconfigured", kind(e), None)
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f"\n{OK} passed, {FAIL} failed")
+    sys.exit(1 if FAIL else 0)
+
+if CHILD is not None and CHILD not in CASES:
+    print(f"  FAIL  unknown child case {CHILD!r}")
+    sys.exit(1)
+if CHILD and CASES[CHILD].get("tasks") and not HAVE_TASKS:
+    skip(f"needs django.tasks (Django 6.0+); found {django.get_version()}")
+    shutil.rmtree(TMP, ignore_errors=True)
+    sys.exit(0)
+
+from django.conf import settings
+
+settings.configure(**settings_for(CHILD))
+
+# Section 8 says the thread scope calls django.db.close_old_connections(). It
+# is replaced here by a recording wrapper BEFORE django.setup() imports
+# micromcp.django, so the app gets the wrapper whether it looks the function
+# up at call time or binds it at import: the test observes the documented
+# call, not how the app is written. Django's own request_started/finished
+# receivers were bound to the original at import and are not counted.
+import django.db
+
+EVENTS: list = []
+EV_LOCK = threading.Lock()
+
+
+def record(what, thread=None):
+    with EV_LOCK:
+        EVENTS.append((what, thread or threading.current_thread().name))
+
+
+_real_close = django.db.close_old_connections
+
+
+def recording_close(**kw):
+    record("close")
+    return _real_close(**kw)
+
+
+django.db.close_old_connections = recording_close
+
+# Logged errors ("a logged 500") are collected here; nothing reaches stderr.
+LOGGED: list = []
+
+
+class _Collect(logging.Handler):
+    def emit(self, rec):
+        LOGGED.append(rec)
+
+
+logging.getLogger().addHandler(_Collect(level=logging.ERROR))
+
+if CHILD == "import_error":
+    say("an import error in an autodiscovered mcp.py propagates")
+    e = raised(django.setup)
+    check("django.setup() raises the mcp.py's ModuleNotFoundError", kind(e), "ModuleNotFoundError")
+    check("  naming the missing module", "mmtest_module_that_does_not_exist" in str(e), True)
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f"\n{OK} passed, {FAIL} failed")
+    sys.exit(1 if FAIL else 0)
+
+django.setup()
+
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.core.checks import ERROR, WARNING, run_checks
+from django.core.exceptions import ImproperlyConfigured
+from django.test import AsyncClient, Client
+from django.urls import path as route
+from django.urls import reverse
+
+# ── the queue backend and the worker (Django 6.0+) ───────────────────────────
+WORKER = threading.local()
+HOLD: set = set()          # task names the worker leaves queued
+
+
+def in_worker():
+    return getattr(WORKER, "active", False)
+
+
+if HAVE_TASKS:
+    from django.tasks import task
+    from django.tasks.backends.dummy import DummyBackend
+    from django.tasks.base import TaskError, TaskResultStatus
+    from django.tasks.exceptions import TaskResultDoesNotExist
+    from django.tasks.signals import task_enqueued
+    from django.utils import timezone
+    from django.utils.json import normalize_json
+
+    class QueueBackend(DummyBackend):
+        """Results in one process-wide dict, readable from any thread."""
+        supports_get_result = True
+        STORE: dict = {}
+        ENQUEUED: list = []
+        COND = threading.Condition()
+
+        def _store_result(self, result):
+            object.__setattr__(result, "enqueued_at", timezone.now())
+            with self.COND:
+                self.STORE[result.id] = result
+                self.ENQUEUED.append(result.id)
+                self.COND.notify_all()
+
+        def get_result(self, result_id):
+            with self.COND:
+                try:
+                    return self.STORE[result_id]
+                except KeyError:
+                    raise TaskResultDoesNotExist(result_id) from None
+
+    def run_job(res):
+        """Run one queued result from what crossed the queue: its stored
+        arguments through JSON, never the web process's objects."""
+        args = json.loads(json.dumps(res.args))
+        kwargs = json.loads(json.dumps(res.kwargs))
+        object.__setattr__(res, "status", TaskResultStatus.RUNNING)
+        object.__setattr__(res, "started_at", timezone.now())
+        try:
+            value = res.task.call(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - recorded as Django's worker would
+            object.__setattr__(res, "finished_at", timezone.now())
+            res.errors.append(TaskError(
+                exception_class_path=f"{type(e).__module__}.{type(e).__qualname__}",
+                traceback="".join(traceback.format_exception(e))))
+            object.__setattr__(res, "status", TaskResultStatus.FAILED)
+        else:
+            object.__setattr__(res, "_return_value", normalize_json(value))
+            object.__setattr__(res, "finished_at", timezone.now())
+            object.__setattr__(res, "status", TaskResultStatus.SUCCESSFUL)
+        finally:
+            _real_close()
+
+    def worker_loop():
+        WORKER.active = True
+        cond = QueueBackend.COND
+        while True:
+            with cond:
+                ready = [r for r in QueueBackend.STORE.values()
+                         if r.status == TaskResultStatus.READY and r.task.name not in HOLD]
+                if not ready:
+                    cond.wait(1.0)
+                    continue
+                for r in ready:
+                    object.__setattr__(r, "status", TaskResultStatus.RUNNING)
+            for r in ready:
+                run_job(r)
+
+    def start_worker():
+        threading.Thread(target=worker_loop, name="test-queue-worker", daemon=True).start()
+
+    def release(name):
+        with QueueBackend.COND:
+            HOLD.discard(name)
+            QueueBackend.COND.notify_all()
+
+    ENQUEUE_SIGNALS: list = []
+
+    def _on_enqueued(sender, task_result, **kw):
+        ENQUEUE_SIGNALS.append(task_result.task.name)
+
+    task_enqueued.connect(_on_enqueued, weak=False)
+
+# ── the tools (registered per process by the case that needs them) ───────────
+from micromcp.django import aget_user, get_user
+
+
+def describe(who, via):
+    return {"who": who, "is_dict": isinstance(who, dict), "type": type(who).__name__,
+            "has_user": hasattr(who, "user"),
+            "user_pk": getattr(getattr(who, "user", None), "pk", None),
+            "get_user_is_user": (via is who.user) if hasattr(who, "user") else via is None}
+
+
+def ident_sync(who: Principal) -> dict:
+    """Who the web process sees (sync)."""
+    return describe(who, get_user(who))
+
+
+async def ident_async(who: Principal) -> dict:
+    """Who the web process sees (async)."""
+    return describe(who, await aget_user(who))
+
+
+def orm_count() -> dict:
+    """A sync tool on the ORM."""
+    t = threading.current_thread().name
+    record("tool", t)
+    return {"users": get_user_model().objects.count(), "thread": t}
+
+
+async def orm_aget(username: str) -> dict:
+    """An async tool on the async ORM."""
+    u = await get_user_model().objects.aget(username=username)
+    return {"pk": u.pk}
+
+
+async def progress_count(n: int, ctx: Context, who: Principal) -> dict:
+    """Reports progress n times."""
+    for i in range(n):
+        await ctx.report_progress(i + 1, n)
+    return {"n": n, "sub": who["sub"] if who else None}
+
+
+def guarded() -> dict:
+    """Behind a guard."""
+    return {"ok": True}
+
+
+def staff_doc() -> str:
+    return "staff only"
+
+
+def open_doc() -> str:
+    return "open"
+
+
+def member_prompt() -> str:
+    """For members."""
+    return "hello member"
+
+
+def open_prompt() -> str:
+    """For anyone."""
+    return "hello"
+
+
+def local_task() -> dict:
+    """An in-process task tool."""
+    return {"done": True}
+
+
+if HAVE_TASKS:
+    @task
+    def job_where(x: int = 0) -> dict:
+        """Reports whether it ran in the queue worker."""
+        return {"x": x, "worker": in_worker()}
+
+    @task
+    def job_caller(who: Principal) -> dict:
+        """Reports the principal a queued job receives."""
+        user = get_user(who)
+        return {"type": type(who).__name__, "who": who, "has_user": hasattr(who, "user"),
+                "username": None if user is None else user.username, "worker": in_worker()}
+
+    @task(backend="immediate")
+    def job_instant(x: int = 0) -> dict:
+        """On Django's immediate backend."""
+        return {"x": x, "worker": in_worker()}
+
+    @task
+    def job_held(x: int = 0) -> dict:
+        """The worker leaves it queued until released."""
+        return {"x": x, "worker": in_worker()}
+
+    @task
+    def job_required(x: int = 0) -> dict:
+        """Registered with required=True."""
+        return {"x": x, "worker": in_worker()}
+
+
+GUARDS_ADMIT = {"g_login": {"plain", "staff", "super", "perm"}, "g_staff": {"staff", "super"},
+                "g_super": {"super"}, "g_perm": {"perm", "super"}, "g_perms2": {"super"}}
+
+
+def make_users():
+    User = get_user_model()
+    users = {"plain": User.objects.create_user("plain"),
+             "staff": User.objects.create_user("staff", is_staff=True),
+             "super": User.objects.create_superuser("super", email="s@example.test",
+                                                    password=None)}
+    perm = User.objects.create_user("perm")
+    perm.user_permissions.add(Permission.objects.get(content_type__app_label="auth",
+                                                     codename="view_group"))
+    users["perm"] = User.objects.get(pk=perm.pk)        # no stale permission cache
+    return users
+
+
+def migrate():
+    from django.core.management import call_command
+    call_command("migrate", verbosity=0, skip_checks=True)
+
+
+# ── clients ──────────────────────────────────────────────────────────────────
+ENDPOINT = "/mcp"
+
+
+class Reply:
+    def __init__(self, status, headers, raw, chunks=None):
+        self.status, self.headers, self.raw = status, headers, raw
+        self.chunks = chunks
+        self.frames = []
+        if headers.get("content-type", "").startswith("text/event-stream"):
+            for line in raw.decode().splitlines():
+                if line.startswith("data:"):
+                    self.frames.append(json.loads(line[5:].strip()))
+            finals = [f for f in self.frames if "id" in f and ("result" in f or "error" in f)]
+            self.body = finals[-1] if finals else None
+        else:
+            try:
+                self.body = json.loads(raw) if raw else None
+            except ValueError:
+                self.body = None
+
+    @property
+    def result(self):
+        return (self.body or {}).get("result") if isinstance(self.body, dict) else None
+
+    @property
+    def sc(self):
+        return (self.result or {}).get("structuredContent")
+
+    @property
+    def error(self):
+        e = (self.body or {}).get("error") or {} if isinstance(self.body, dict) else {}
+        return self.status, e.get("code"), e.get("message")
+
+    def text(self):
+        content = (self.result or {}).get("content") or [{}]
+        return content[0].get("text")
+
+    def __repr__(self):
+        return f"Reply({self.status}, {self.raw[:300]!r})"
+
+
+class Caller:
+    """One of Django's test clients, optionally logged in."""
+
+    def __init__(self, kind, user=None, csrf=False):
+        self.kind = kind
+        if kind == "WSGI":
+            self.c = Client(enforce_csrf_checks=csrf, raise_request_exception=False)
+            if user is not None:
+                self.c.force_login(user)
+        else:
+            self.c = AsyncClient(enforce_csrf_checks=csrf, raise_request_exception=False)
+            if user is not None:
+                asyncio.run(self.c.aforce_login(user))
+
+    def http(self, method, path, body=b"", headers=None):
+        headers = dict(headers or {})
+        ctype = headers.pop("Content-Type", "application/json")
+        if self.kind == "WSGI":
+            resp = self.c.generic(method, path, data=body, content_type=ctype, headers=headers)
+            if resp.streaming:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    data = b"".join(resp)
+            else:
+                data = resp.content
+        else:
+            async def go():
+                r = await self.c.generic(method, path, data=body, content_type=ctype,
+                                         headers=headers)
+                if not r.streaming:
+                    return r, r.content
+                if r.is_async:
+                    return r, b"".join([c async for c in r.streaming_content])
+                return r, b"".join(r.streaming_content)
+            resp, data = asyncio.run(go())
+        return Reply(resp.status_code, {k.lower(): v for k, v in resp.items()}, data)
+
+
+def envelope(method, params=None, *, declare=False, legacy=False, progress=None):
+    params = dict(params or {})
+    hdrs = {"Accept": "application/json, text/event-stream" if (progress or legacy)
+            else "application/json"}
+    if legacy:
+        hdrs["MCP-Protocol-Version"] = LEGACY_VERSIONS[0]
+    else:
+        meta = {META_VER: PROTOCOL,
+                META_CAPS: {"extensions": {TASKS_EXT: {}}} if declare else {}}
+        if progress is not None:
+            meta["progressToken"] = progress
+        params["_meta"] = meta
+        hdrs["MCP-Protocol-Version"] = PROTOCOL
+        hdrs["Mcp-Method"] = method
+        name = params.get("name") or params.get("taskId")
+        if name:
+            hdrs["Mcp-Name"] = name
+    raw = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    return hdrs, raw
+
+
+def rpc(caller, method, params=None, *, path=None, headers=None, **k):
+    hdrs, raw = envelope(method, params, **k)
+    hdrs.update(headers or {})
+    return caller.http("POST", path or ENDPOINT, raw, hdrs)
+
+
+def call(caller, tool, args=None, **k):
+    return rpc(caller, "tools/call", {"name": tool, "arguments": args or {}}, **k)
+
+
+def names(reply, key, field="name"):
+    return sorted(e[field] for e in (reply.result or {}).get(key, []))
+
+
+def poll_task(caller, tid, timeout=15.0, **k):
+    deadline = time.monotonic() + timeout
+    while True:
+        r = rpc(caller, "tasks/get", {"taskId": tid}, declare=True, **k)
+        st = (r.result or {}).get("status")
+        if st in ("completed", "failed", "cancelled") or r.result is None \
+                or time.monotonic() > deadline:
+            return r
+        time.sleep(0.05)
+
+
+def asgi_run(app, method, path, headers=None, body=b"", timeout=20.0):
+    """Drive an ASGI app (Django's ASGIHandler or a micromcp ASGIServer) with a
+    hand-built scope; the client never disconnects early."""
+    async def go():
+        hdrs = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        hdrs.append((b"host", b"testserver"))
+        if body:
+            hdrs.append((b"content-length", str(len(body)).encode()))
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                 "http_version": "1.1", "method": method, "scheme": "http", "path": path,
+                 "raw_path": path.encode(), "query_string": b"", "root_path": "",
+                 "headers": hdrs, "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+        given = False
+        msgs = []
+
+        async def receive():
+            nonlocal given
+            if not given:
+                given = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await asyncio.Event().wait()          # never disconnects; cancelled at the end
+
+        async def send(m):
+            msgs.append(m)
+        await asyncio.wait_for(app(scope, receive, send), timeout)
+        start = next(m for m in msgs if m["type"] == "http.response.start")
+        rh = {k.decode().lower(): v.decode() for k, v in start.get("headers", [])}
+        chunks = [m.get("body", b"") for m in msgs if m["type"] == "http.response.body"]
+        return Reply(start["status"], rh, b"".join(chunks), [c for c in chunks if c])
+    return asyncio.run(go())
+
+
+def asgi_rpc(app, method, params=None, *, path=ENDPOINT, headers=None, **k):
+    hdrs, raw = envelope(method, params, **k)
+    hdrs["Content-Type"] = "application/json"
+    hdrs.update(headers or {})
+    return asgi_run(app, "POST", path, hdrs, raw)
+
+
+def micromcp_checks(deploy=False):
+    """The app's check messages, or the exception run_checks raised."""
+    try:
+        msgs = run_checks(include_deployment_checks=deploy)
+    except Exception as e:  # noqa: BLE001 - a check run that raises is the finding
+        return e
+    return [m for m in msgs if str(m.id or "").startswith("micromcp.")]
+
+
+def check_ids(msgs):
+    if isinstance(msgs, Exception):
+        return f"run_checks raised {type(msgs).__name__}: {msgs}"
+    return sorted(m.id for m in msgs)
+
+
+def text_of(m):
+    return f"{m.msg} {m.hint or ''}"
+
+
+NOT_FOUND = (400, -32602, "Task not found")
+KINDS = ("WSGI", "ASGI")
+
+
+def section(title, fn):
+    """Run one group of checks; an exception in it is one FAIL, and the rest run."""
+    global FAIL
+    say(title)
+    try:
+        fn()
+    except Exception:  # noqa: BLE001 - reported, not hidden
+        FAIL += 1
+        print(f"  FAIL  {TAG}{title}: raised\n" +
+              "".join("        " + ln + "\n" for ln in traceback.format_exc().splitlines()))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# The parent process: PARENT_MICROMCP, every test app installed.
+# ═════════════════════════════════════════════════════════════════════════════
+def parent():
+    import micromcp.django as app
+    from micromcp.django import (get_server, login_required, make_view, permission_required,
+                                 staff_required, superuser_required)
+
+    migrate()
+    U = make_users()
+
+    # The app's mcp, as a project's mcp.py would fill it.
+    mcp = app.mcp
+    for fn in (ident_sync, ident_async, orm_count, orm_aget, progress_count):
+        mcp.tool(fn)
+    for name, guard in (("g_login", login_required), ("g_staff", staff_required),
+                        ("g_super", superuser_required),
+                        ("g_perm", permission_required("auth.view_group")),
+                        ("g_perms2", permission_required("auth.view_group", "auth.change_group"))):
+        mcp.tool(guarded, name=name, guards=[guard])
+    mcp.resource("mmtest://staff-only", guards=[staff_required])(staff_doc)
+    mcp.resource("mmtest://open")(open_doc)
+    mcp.prompt(member_prompt, guards=[login_required])
+    mcp.prompt(open_prompt)
+    if HAVE_TASKS:
+        for t in (job_where, job_caller, job_instant):
+            app.jobs.tool(mcp)(t)
+        start_worker()
+
+    # Views a project routes itself, with make_view (section 6), on another MCP.
+    xmcp = MCP("extra", "1")
+    xmcp.tool(ident_sync)
+    views = {"plain": make_view(xmcp), "sync": make_view(xmcp, authenticate=header_user),
+             "async": make_view(xmcp, authenticate=header_user_async),
+             "none": make_view(xmcp, authenticate=lambda request: None),
+             "login": make_view(xmcp, login_required=True)}
+    EXTRA_URLS.extend(route(f"x/{k}", v) for k, v in views.items())
+
+    callers = {}
+
+    def caller(kind, who=None, csrf=False):
+        key = (kind, who, csrf)
+        if key not in callers:
+            callers[key] = Caller(kind, U[who] if who else None, csrf)
+        return callers[key]
+
+    # -- section 5: the server is built once, thread-safely -------------------
+    def server_once():
+        barrier = threading.Barrier(16)
+        got = [None] * 16
+
+        def build(i):
+            barrier.wait()
+            got[i] = get_server()
+        threads = [threading.Thread(target=build, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        first = got[0]
+        check("get_server() from 16 threads at once: one object", all(s is first for s in got),
+              True)
+        check("  an ASGIServer", isinstance(first, ASGIServer), True)
+        check("  the same object on later calls", get_server() is first, True)
+        check("  built from the app's mcp", first.mcp is app.mcp, True)
+        check("  with path= the endpoint's URL, reverse('micromcp:endpoint')",
+              first.path, reverse("micromcp:endpoint"))
+    section("section 5: get_server()", server_once)
+
+    def package():
+        public = ["mcp", "jobs", "view", "make_view", "get_server", "get_user", "aget_user",
+                  "login_required", "staff_required", "superuser_required",
+                  "permission_required"]
+        check("the public names exist", [n for n in public if n != "jobs" and not hasattr(app, n)],
+              [])
+        from micromcp.django import mcp as m1
+        # The design allows a thin subclass (the app's records which entries
+        # have guards); what it rules out is a lazy proxy standing in for one.
+        check("mcp is a real micromcp.MCP, not a proxy",
+              (isinstance(m1, MCP), MCP in type(m1).__mro__), (True, True))
+        check("  the same object on every import",
+              (m1 is app.mcp, importlib.import_module("micromcp.django").mcp is m1), (True, True))
+        if HAVE_TASKS:
+            from micromcp.django import jobs as j1
+            check("jobs is a DjangoTasks",
+                  (isinstance(j1, DjangoTasks), DjangoTasks in type(j1).__mro__), (True, True))
+            check("  the same object on every import", j1 is app.jobs, True)
+        else:
+            e = raised(lambda: app.jobs)
+            check("jobs on Django before 6.0: ImproperlyConfigured", kind(e),
+                  "ImproperlyConfigured")
+            check("  saying it needs Django 6.0", "6.0" in str(e), True)
+        from django.apps import apps
+        cfg = apps.get_app_config("micromcp")
+        check("the app config: label micromcp, name micromcp.django",
+              (cfg.label, cfg.name, type(cfg).__name__),
+              ("micromcp", "micromcp.django", "MicromcpConfig"))
+        import mmtest_order
+        check("each app's mcp.py imported at startup, in INSTALLED_APPS order",
+              mmtest_order.ORDER, ["mmtest_app_b", "mmtest_app_a"])
+        for k in KINDS:
+            check(f"[{k}] the autodiscovered tool is in tools/list through the view",
+                  "discovered_ping" in names(rpc(caller(k), "tools/list"), "tools"), True)
+    section("sections 3 and 5: the package, the app, autodiscovery", package)
+
+    def settings_honored():
+        check("MCP: name and version from MICROMCP['MCP']", (app.mcp.name, app.mcp.version),
+              ("mmtest", "1.2.0"))
+        r = rpc(caller("WSGI"), "server/discover")
+        info = ((r.result or {}).get("_meta") or {}).get(META_SERVER) or {}
+        check("  serverInfo carries them", (info.get("name"), info.get("version")),
+              ("mmtest", "1.2.0"))
+        check("PATH: the default, /mcp", reverse("micromcp:endpoint"), "/mcp")
+        if HAVE_TASKS:
+            j = app.jobs
+            check("JOBS: given keys replace the defaults one by one (wait kept at 20.0)",
+                  (j.wait, j.max_age, j.salt), (20.0, 3600.0, "mmtest.salt"))
+        for k in KINDS:
+            r = rpc(caller(k), "tools/list", headers={"Origin": ALLOWED})
+            check(f"[{k}] SERVER allowed_origins: a listed Origin is served, with CORS",
+                  (r.status, r.headers.get("access-control-allow-origin")), (200, ALLOWED))
+    section("section 4: settings are honored", settings_honored)
+
+    def view_and_urls():
+        for k in KINDS:
+            r = rpc(caller(k), "server/discover")
+            check(f"[{k}] the endpoint answers at /mcp", (r.status, "supportedVersions" in
+                                                          (r.result or {})), (200, True))
+            r = caller(k).http("GET", "/mcp/server-card")
+            check(f"[{k}] the Server Card at the server's derived path, /mcp/server-card",
+                  (r.status, r.headers.get("content-type"), (r.body or {}).get("name")),
+                  (200, SERVER_CARD_MIME, "com.example/mmtest"))
+            r = rpc(caller(k, "plain"), "tools/call", {"name": "ident_sync", "arguments": {}},
+                    headers={"Origin": "https://evil.example"})
+            check(f"[{k}] a cross-origin POST with a valid session cookie: 403", r.status, 403)
+            r = call(caller(k, "plain", csrf=True), "ident_sync")
+            check(f"[{k}] no Origin, a session cookie, CSRF checks on: served as that user",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["plain"].pk)}))
+        for label, v in (("make_view(mcp)", views["plain"]), ("micromcp.django.view", app.view)):
+            check(f"{label} is an async view", inspect.iscoroutinefunction(v), True)
+            check(f"{label} is CSRF-exempt", getattr(v, "csrf_exempt", False), True)
+        for k in KINDS:
+            r = call(caller(k, "plain"), "ident_sync", path="/x/plain")
+            check(f"[{k}] a make_view view routed by the project serves its own MCP",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["plain"].pk)}))
+    section("section 6: the view and the URLs", view_and_urls)
+
+    def handlers():
+        from django.core.handlers.asgi import ASGIHandler
+        handler = ASGIHandler()
+        cookie = Client()
+        cookie.force_login(U["plain"])
+        sid = cookie.cookies[settings.SESSION_COOKIE_NAME].value
+        sess = {"Cookie": f"{settings.SESSION_COOKIE_NAME}={sid}"}
+        r = asgi_rpc(handler, "tools/call", {"name": "ident_sync", "arguments": {}},
+                     headers=sess)
+        check("[ASGIHandler] a plain call, as the session's user",
+              (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["plain"].pk)}))
+        r = asgi_rpc(handler, "tools/call", {"name": "progress_count", "arguments": {"n": 3}},
+                     progress="p1", headers=sess)
+        progress = [f for f in r.frames if f.get("method") == "notifications/progress"]
+        check("[ASGIHandler] a Context tool streams SSE",
+              (r.status, r.headers.get("content-type", "").split(";")[0]),
+              (200, "text/event-stream"))
+        check("  in several body messages, not one buffer", len(r.chunks or []) >= 2, True)
+        check("  three progress frames, then the result",
+              (len(progress), r.sc), (3, {"n": 3, "sub": str(U["plain"].pk)}))
+        r = call(caller("ASGI", "plain"), "progress_count", {"n": 2}, progress="p2")
+        check("[ASGI test client] a Context tool streams SSE frames",
+              (r.headers.get("content-type", "").split(";")[0],
+               len([f for f in r.frames if f.get("method") == "notifications/progress"]), r.sc),
+              ("text/event-stream", 2, {"n": 2, "sub": str(U["plain"].pk)}))
+        r = call(caller("WSGI", "plain"), "progress_count", {"n": 2}, progress="p3")
+        # ASSUMPTION: "one buffered response" may be SSE frames or plain JSON;
+        # either way it is one 200 holding the result.
+        check("[WSGI] a Context tool's stream arrives as one response holding the result",
+              (r.status, r.sc), (200, {"n": 2, "sub": str(U["plain"].pk)}))
+    section("section 6: both handlers, streaming", handlers)
+
+    def identity():
+        pk = str(U["plain"].pk)
+        for k in KINDS:
+            for tool in ("ident_sync", "ident_async"):
+                r = call(caller(k, "plain"), tool)
+                sc = r.sc or {}
+                check(f"[{k}] {tool}: a logged-in user's principal is {{'sub': str(pk)}}",
+                      sc.get("who"), {"sub": pk})
+                check(f"[{k}] {tool}:   a dict subclass with .user, that user",
+                      (sc.get("is_dict"), sc.get("type") != "dict", sc.get("has_user"),
+                       sc.get("user_pk")), (True, True, True, U["plain"].pk))
+                check(f"[{k}] {tool}:   get_user/aget_user give who.user itself",
+                      sc.get("get_user_is_user"), True)
+                r = call(caller(k), tool)
+                check(f"[{k}] {tool}: anonymous is None (and get_user(None) is None)",
+                      ((r.sc or {}).get("who"), (r.sc or {}).get("get_user_is_user")),
+                      (None, True))
+    section("section 7: the principal", identity)
+
+    def make_view_identity():
+        pk = str(U["plain"].pk)
+        main = threading.main_thread().name
+        for k in KINDS:
+            anon = caller(k)
+            for mode in ("sync", "async"):
+                p = f"/x/{mode}"
+                AUTH_THREADS.clear()
+                r = call(anon, "ident_sync", path=p, headers={"X-Test-User": "plain"})
+                check(f"[{k}] authenticate= {mode}: its user is the caller",
+                      (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+                if mode == "sync":
+                    # sync_to_async(thread_sensitive=True): under the WSGI
+                    # handler that is the request's own (here the main)
+                    # thread; under ASGI it is never the event loop's thread.
+                    on_main = bool(AUTH_THREADS) and AUTH_THREADS[-1] == main
+                    check(f"[{k}] authenticate= sync: run thread-sensitively",
+                          on_main, k == "WSGI")
+                r = call(anon, "ident_sync", path=p)
+                check(f"[{k}] authenticate= {mode} returning None: anonymous",
+                      (r.status, (r.sc or {}).get("who")), (200, None))
+                r = call(anon, "ident_sync", path=p, headers={"X-Test-User": "deny"})
+                check(f"[{k}] authenticate= {mode} raising Unauthorized: 401 with the challenge",
+                      (r.status, r.headers.get("www-authenticate", "").startswith("Bearer")),
+                      (401, True))
+                n = len(LOGGED)
+                r = call(anon, "ident_sync", path=p, headers={"X-Test-User": "boom"})
+                check(f"[{k}] authenticate= {mode} raising anything else: 500",
+                      r.status, 500)
+                check(f"[{k}]   logged", len(LOGGED) > n, True)
+                check(f"[{k}]   without the exception's text", SECRET_MARK in r.raw.decode(),
+                      False)
+            r = call(caller(k, "plain"), "ident_sync", path="/x/none")
+            check(f"[{k}] with authenticate= set, request.user is not consulted",
+                  (r.status, (r.sc or {}).get("who")), (200, None))
+            r = call(caller(k, "plain"), "ident_sync", path="/x/plain")
+            check(f"[{k}] make_view without authenticate=: request.user",
+                  (r.sc or {}).get("who"), {"sub": pk})
+            r = call(anon, "ident_sync", path="/x/login")
+            check(f"[{k}] make_view(login_required=True): anonymous gets 401 Bearer",
+                  (r.status, r.headers.get("www-authenticate", "")[:6]), (401, "Bearer"))
+            r = call(caller(k, "plain"), "ident_sync", path="/x/login")
+            check(f"[{k}] make_view(login_required=True): a logged-in user is served",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+    section("section 7: who the caller is (make_view)", make_view_identity)
+
+    def guards():
+        everyone = (None, "plain", "staff", "super", "perm")
+        for k in KINDS:
+            for who in everyone:
+                c = caller(k, who)
+                label = who or "anonymous"
+                listed = set(names(rpc(c, "tools/list"), "tools")) & set(GUARDS_ADMIT)
+                want = {g for g, admit in GUARDS_ADMIT.items() if who in admit}
+                check(f"[{k}] {label}: tools/list shows exactly the guards that admit it",
+                      sorted(listed), sorted(want))
+                for g, admit in GUARDS_ADMIT.items():
+                    r = call(c, g)
+                    if who in admit:
+                        check(f"[{k}] {label}: {g} callable", (r.status, r.sc), (200, {"ok": True}))
+                    else:
+                        check(f"[{k}] {label}: {g} is an unknown tool", r.error,
+                              (400, -32602, f"Unknown tool: {g}"))
+                uris = names(rpc(c, "resources/list"), "resources", "uri")
+                check(f"[{k}] {label}: a staff_required resource listed only for staff",
+                      "mmtest://staff-only" in uris, who in ("staff", "super"))
+                check(f"[{k}] {label}:   an unguarded one for everyone", "mmtest://open" in uris,
+                      True)
+                prompts = names(rpc(c, "prompts/list"), "prompts")
+                check(f"[{k}] {label}: a login_required prompt listed only when logged in",
+                      "member_prompt" in prompts, who is not None)
+        g = permission_required("auth.view_group")
+        check("permission_required(...) is an async guard",
+              inspect.iscoroutinefunction(g)
+              or inspect.iscoroutinefunction(type(g).__call__), True)
+        for label, args in (("no permission", ()), ("a non-string", (5,)),
+                            ("a string and a non-string", ("auth.view_group", None)),
+                            ("a list", (["auth.view_group"],))):
+            check(f"permission_required with {label}: TypeError at once",
+                  kind(raised(lambda a=args: permission_required(*a))), "TypeError")
+    section("section 7: guards", guards)
+
+    def users():
+        User = get_user_model()
+        check("get_user(None) is None", get_user(None), None)
+        check("aget_user(None) is None", asyncio.run(aget_user(None)), None)
+        plain = {"sub": str(U["plain"].pk)}
+        got = get_user(dict(plain))
+        check("get_user of a plain dict {'sub': pk}: that user (a query by pk)",
+              (type(got) is User, getattr(got, "pk", None)), (True, U["plain"].pk))
+        got = asyncio.run(aget_user(dict(plain)))
+        check("aget_user of a plain dict: that user", getattr(got, "pk", None), U["plain"].pk)
+        gone = User.objects.create_user("gone")
+        gone_pk = str(gone.pk)
+        gone.delete()
+        e = raised(lambda: get_user({"sub": gone_pk}))
+        check("get_user of a deleted user: the model's DoesNotExist",
+              isinstance(e, User.DoesNotExist), True)
+        e = raised(lambda: asyncio.run(aget_user({"sub": gone_pk})))
+        check("aget_user of a deleted user: DoesNotExist", isinstance(e, User.DoesNotExist), True)
+        inactive = User.objects.create_user("inactive", is_active=False)
+        check("neither checks is_active", get_user({"sub": str(inactive.pk)}).pk, inactive.pk)
+    section("section 7: get_user and aget_user", users)
+
+    def no_authenticate_call():
+        from django.contrib.auth import authenticate
+        from django.contrib.auth.signals import user_login_failed
+        fired = []
+
+        def receiver(sender, credentials, **kw):
+            fired.append(credentials)
+        user_login_failed.connect(receiver, weak=False)
+        try:
+            authenticate(username="nobody", password="wrong")
+            check("(control: a failed authenticate() does send user_login_failed)", len(fired), 1)
+            fired.clear()
+            for k in KINDS:
+                call(caller(k), "ident_sync")
+                rpc(caller(k), "tools/list")
+                call(caller(k), "ident_sync", path="/x/plain")
+                call(caller(k), "ident_sync", path="/x/login")
+            check("anonymous requests never send user_login_failed", fired, [])
+        finally:
+            user_login_failed.disconnect(receiver)
+    section("section 7: the app never calls django.contrib.auth.authenticate()",
+            no_authenticate_call)
+
+    def where_handlers_run():
+        main = threading.main_thread().name
+        n = get_user_model().objects.count()
+        for k in KINDS:
+            with EV_LOCK:
+                EVENTS.clear()
+            r = call(caller(k), "orm_count")
+            check(f"[{k}] a sync tool on the ORM works", (r.status, (r.sc or {}).get("users")),
+                  (200, n))
+            t = (r.sc or {}).get("thread")
+            check(f"[{k}]   on a worker thread, not the request's", t not in (None, main), True)
+
+            def around():
+                with EV_LOCK:
+                    seq = [w for w, th in EVENTS if th == t]
+                if "tool" not in seq:
+                    return None
+                i = seq.index("tool")
+                return (seq[i - 1] if i else None, seq[i + 1] if i + 1 < len(seq) else None)
+            got = wait_until(lambda: (around() or (None, None))[1] == "close") and around()
+            check(f"[{k}]   close_old_connections() on that thread just before and just after",
+                  got, ("close", "close"))
+            r = call(caller(k), "orm_aget", {"username": "staff"})
+            check(f"[{k}] an async tool on the async ORM works", (r.status, r.sc),
+                  (200, {"pk": U["staff"].pk}))
+    section("section 8: where handlers run", where_handlers_run)
+
+    def tasks():
+        if not HAVE_TASKS:
+            skip(f"section 9 needs django.tasks (Django 6.0+); found {django.get_version()}")
+            return
+        pk = str(U["plain"].pk)
+        tokens = TaskTokens(JOB_SECRET, salt="mmtest.salt")
+        for k in KINDS:
+            c = caller(k, "plain")
+            r = call(c, "job_where", {"x": 1}, declare=True)
+            h = r.result or {}
+            check(f"[{k}] declares the extension: a task handle",
+                  (r.status, h.get("resultType"), h.get("status")), (200, "task", "working"))
+            check(f"[{k}]   ttlMs is JOBS['max_age']", h.get("ttlMs"), 3600 * 1000)
+            check(f"[{k}]   the ID is signed with JOBS['secret'] under JOBS['salt']",
+                  tokens.read(h.get("taskId", ""), time.time()) is not None, True)
+            g = poll_task(c, h.get("taskId", ""))
+            check(f"[{k}]   polling reads the result the worker computed",
+                  ((g.result or {}).get("status"),
+                   ((g.result or {}).get("result") or {}).get("structuredContent")),
+                  ("completed", {"x": 1, "worker": True}))
+            check(f"[{k}]   another user: Task not found",
+                  rpc(caller(k, "staff"), "tasks/get", {"taskId": h.get("taskId")},
+                      declare=True).error, NOT_FOUND)
+            check(f"[{k}]   anonymous: Task not found",
+                  rpc(caller(k), "tasks/get", {"taskId": h.get("taskId")}, declare=True).error,
+                  NOT_FOUND)
+            n = len(QueueBackend.ENQUEUED)
+            r = call(c, "job_where", {"x": 2})
+            check(f"[{k}] does not declare it: the result, computed in the queue worker",
+                  (r.status, (r.result or {}).get("resultType"), r.sc),
+                  (200, "complete", {"x": 2, "worker": True}))
+            check(f"[{k}]   one job enqueued", len(QueueBackend.ENQUEUED), n + 1)
+            r = call(c, "job_caller")
+            check(f"[{k}] a queued job's Principal: a plain dict {{'sub': pk}}, no .user",
+                  r.sc, {"type": "dict", "who": {"sub": pk}, "has_user": False,
+                         "username": "plain", "worker": True})
+            stored = QueueBackend.STORE[QueueBackend.ENQUEUED[-1]].kwargs
+            check(f"[{k}]   what crossed the queue is exactly {{'sub': pk}}",
+                  (stored, type(next(iter(stored.values()), None)).__name__),
+                  ({"who": {"sub": pk}}, "dict"))
+            r = call(c, "job_caller", declare=True)
+            g = poll_task(c, (r.result or {}).get("taskId", ""))
+            check(f"[{k}]   the same through a task handle",
+                  ((g.result or {}).get("result") or {}).get("structuredContent"),
+                  {"type": "dict", "who": {"sub": pk}, "has_user": False,
+                   "username": "plain", "worker": True})
+            r = call(caller(k), "job_caller")
+            check(f"[{k}] an anonymous caller's job receives None", r.sc,
+                  {"type": "NoneType", "who": None, "has_user": False, "username": None,
+                   "worker": True})
+            sig = len(ENQUEUE_SIGNALS)
+            for declare in (True, False):
+                r = call(c, "job_instant", {"x": 3}, declare=declare)
+                check(f"[{k}] a backend that cannot read results (declare={declare}): inline",
+                      ((r.result or {}).get("resultType"), r.sc),
+                      ("complete", {"x": 3, "worker": False}))
+            check(f"[{k}]   and nothing enqueued on it", ENQUEUE_SIGNALS[sig:], [])
+    section("section 9: tasks", tasks)
+
+    def checks():
+        want = ["micromcp.W002"] if HAVE_TASKS else []
+        msgs = micromcp_checks()
+        check("checks: only W002 (a jobs tool on the immediate backend)", check_ids(msgs), want)
+        deploy = micromcp_checks(deploy=True)
+        check("checks --deploy: W001 too", check_ids(deploy), sorted(["micromcp.W001", *want]))
+        if isinstance(deploy, Exception):
+            return
+        w1 = [m for m in deploy if m.id == "micromcp.W001"]
+        if w1:
+            m = w1[0]
+            unguarded = [("ident_sync",), ("ident_async",), ("orm_count",), ("orm_aget",),
+                         ("progress_count",), ("discovered_ping",),
+                         ("open_doc", "mmtest://open"), ("open_prompt",)]
+            if HAVE_TASKS:
+                unguarded += [("job_where",), ("job_caller",), ("job_instant",)]
+            t = text_of(m)
+            named = [e[0] for e in unguarded if any(n in t for n in e)]
+            check("W001 is a warning", m.level, WARNING)
+            check(f"W001 names five of the {len(unguarded)} unguarded entries", len(named), 5)
+            check("W001 names no guarded entry",
+                  [n for n in ("g_login", "g_staff", "g_super", "g_perm", "member_prompt",
+                               "mmtest://staff-only") if n in t], [])
+        w2 = [m for m in msgs if m.id == "micromcp.W002"] if not isinstance(msgs, Exception) \
+            else []
+        if HAVE_TASKS and w2:
+            t = text_of(w2[0])
+            check("W002 is a warning", w2[0].level, WARNING)
+            check("W002 names the tool", "job_instant" in t, True)
+            check("W002 names the backend", any(s in t for s in ("immediate", "ImmediateBackend")),
+                  True)
+            check("W002 does not name a tool on a backend that can read results",
+                  any(n in t for n in ("job_where", "job_caller")), False)
+    section("section 11: checks on a working configuration", checks)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Child cases
+# ═════════════════════════════════════════════════════════════════════════════
+def case_defaults():
+    import micromcp.django as app
+    check("MICROMCP absent: MCP name is ROOT_URLCONF's first component", app.mcp.name,
+          "mmtestsite")
+    check("PATH default: the endpoint is /mcp", reverse("micromcp:endpoint"), "/mcp")
+    check("get_server() is built with path='/mcp'", app.get_server().path, "/mcp")
+    if HAVE_TASKS:
+        check("JOBS default: wait is 20.0", app.jobs.wait, 20.0)
+    for k in KINDS:
+        r = rpc(Caller(k), "server/discover")
+        info = ((r.result or {}).get("_meta") or {}).get(META_SERVER) or {}
+        check(f"[{k}] LOGIN_REQUIRED default false: anonymous is served",
+              (r.status, info.get("name")), (200, "mmtestsite"))
+    check("no check fires on an empty registry", check_ids(micromcp_checks()), [])
+    check("  nor with --deploy (nothing is unguarded)", check_ids(micromcp_checks(True)), [])
+
+
+def case_own_route():
+    import micromcp.django as app
+    from django.urls import NoReverseMatch
+    app.mcp.tool(ident_sync)
+    for k in KINDS:
+        r = call(Caller(k), "ident_sync", path="/api/mine")
+        check(f"[{k}] the app's view routed by the project itself serves the endpoint",
+              (r.status, (r.sc or {}).get("who", "missing")), (200, None))
+    check("without the include there is no micromcp:endpoint",
+          isinstance(raised(lambda: reverse("micromcp:endpoint")), NoReverseMatch), True)
+    check("  and the server is built with no path=", app.get_server().path, None)
+
+
+def case_small_body():
+    import micromcp.django as app
+    app.mcp.tool(open_prompt, name="small")
+    pad = {"name": "small", "arguments": {}, "pad": "x" * 10000}
+    hdrs, raw = envelope("tools/call", pad)
+    hdrs["Content-Type"] = "application/json"
+    ref = asgi_run(ASGIServer(MCP("ref", "1"), max_body=4096), "POST", "/mcp", hdrs, raw)
+    check("(the reference: a plain ASGIServer with max_body=4096 answers 413)", ref.status, 413)
+    for k in KINDS:
+        r = Caller(k).http("POST", "/mcp", raw, dict(hdrs))
+        check(f"[{k}] a body over DATA_UPLOAD_MAX_MEMORY_SIZE: answered as the server answers "
+              f"an oversized body", r.error[:2], ref.error[:2])
+        r = call(Caller(k), "small")
+        check(f"[{k}]   (a small body is served)", r.status, 200)
+
+
+def case_login():
+    from micromcp.django import get_server
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    ep = "/tools/mcp"
+    check("PATH honored: reverse('micromcp:endpoint')", reverse("micromcp:endpoint"), ep)
+    check("  and get_server()'s path=", get_server().path, ep)
+
+    def deny(headers):
+        raise Unauthorized()
+    ref = ASGIServer(MCP("ref", "1"), path=ep, resource_metadata=RM, authenticate=deny,
+                     allowed_origins=[ALLOWED])
+    want = asgi_rpc(ref, "tools/list", path=ep)
+    challenge = want.headers.get("www-authenticate")
+    check("(the reference challenge names the metadata document)",
+          "oauth-protected-resource/tools/mcp" in (challenge or ""), True)
+    bad_hdrs, _ = envelope("tools/list")
+    bad_hdrs["Content-Type"] = "application/json"
+    bad = asgi_run(ref, "POST", ep, bad_hdrs, b"{not json")
+    pre_h = {"Origin": ALLOWED, "Access-Control-Request-Method": "POST",
+             "Access-Control-Request-Headers": "content-type, mcp-protocol-version"}
+    pre = asgi_run(ref, "OPTIONS", ep, pre_h)
+    for k in KINDS:
+        anon = Caller(k)
+        r = rpc(anon, "tools/list", path=ep)
+        check(f"[{k}] LOGIN_REQUIRED, anonymous: 401 as when authenticate raises Unauthorized",
+              (r.status, r.error[1], r.headers.get("www-authenticate")),
+              (401, want.error[1], challenge))
+        r = call(Caller(k, U["plain"]), "ident_sync", path=ep)
+        check(f"[{k}] LOGIN_REQUIRED, logged in: served as that user",
+              (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["plain"].pk)}))
+        r = anon.http("POST", ep, b"{not json", dict(bad_hdrs))
+        check(f"[{k}] a malformed request is still answered as malformed",
+              r.error[:2], bad.error[:2])
+        check(f"[{k}]   (not 401)", r.status != 401, True)
+        r = anon.http("OPTIONS", ep, b"", dict(pre_h))
+        check(f"[{k}] an OPTIONS preflight needs no user", (r.status, pre.status != 401),
+              (pre.status, True))
+        r = anon.http("GET", "/.well-known/oauth-protected-resource/tools/mcp")
+        check(f"[{k}] the RFC 9728 document at the derived path, for anyone",
+              (r.status, r.body), (200, RM))
+        r = rpc(anon, "tools/list", path="/mcp")
+        check(f"[{k}] nothing at the default path when PATH is set", r.status, 404)
+    check("E004 silent: AuthenticationMiddleware is installed", check_ids(micromcp_checks()), [])
+    check("W001 silent with --deploy: LOGIN_REQUIRED is true",
+          check_ids(micromcp_checks(deploy=True)), [])
+
+
+def case_auth_path():
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    check("E004 silent: AUTHENTICATE is set (no AuthenticationMiddleware)",
+          check_ids(micromcp_checks()), [])
+    for k in KINDS:
+        c = Caller(k)
+        r = call(c, "ident_sync", headers={"X-Test-User": "staff"})
+        check(f"[{k}] AUTHENTICATE as a dotted path (sync): its user is the caller",
+              (r.status, (r.sc or {}).get("who"), (r.sc or {}).get("user_pk")),
+              (200, {"sub": str(U["staff"].pk)}, U["staff"].pk))
+        r = call(c, "ident_sync")
+        check(f"[{k}] it returns None, LOGIN_REQUIRED: 401 Bearer",
+              (r.status, r.headers.get("www-authenticate", "")[:6]), (401, "Bearer"))
+        r = call(c, "ident_sync", headers={"X-Test-User": "deny"})
+        check(f"[{k}] it raises Unauthorized: 401", r.status, 401)
+        r = call(c, "ident_sync", headers={"X-Test-User": "boom"})
+        check(f"[{k}] it raises anything else: 500", (r.status, SECRET_MARK in r.raw.decode()),
+              (500, False))
+
+
+def case_auth_async():
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    for k in KINDS:
+        c = Caller(k, U["plain"])
+        r = call(c, "ident_sync")
+        check(f"[{k}] AUTHENTICATE (an async callable) returning None, with a logged-in "
+              f"session: anonymous (request.user not consulted)", (r.status, (r.sc or {})
+                                                                    .get("who")), (200, None))
+        r = call(c, "ident_sync", headers={"X-Test-User": "staff"})
+        check(f"[{k}] its user is the caller", (r.sc or {}).get("who"),
+              {"sub": str(U["staff"].pk)})
+        r = call(c, "ident_sync", headers={"X-Test-User": "deny"})
+        check(f"[{k}] it raises Unauthorized: 401 Bearer",
+              (r.status, r.headers.get("www-authenticate", "")[:6]), (401, "Bearer"))
+        r = call(c, "ident_sync", headers={"X-Test-User": "boom"})
+        check(f"[{k}] it raises anything else: 500", r.status, 500)
+
+
+def case_token_mw():
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    app.mcp.tool(ident_async)
+    want = {"sub": str(U["staff"].pk)}
+    for k in KINDS:
+        anon = Caller(k)
+        for header, how in (("X-Token-After", "after AuthenticationMiddleware, request.user "
+                                              "and request._cached_user"),
+                            ("X-Token-Before", "before AuthenticationMiddleware, "
+                                               "request._cached_user"),
+                            ("X-Token-User", "after AuthenticationMiddleware, request.user "
+                                             "alone")):
+            for tool in ("ident_sync", "ident_async"):
+                r = call(anon, tool, headers={header: "staff"})
+                check(f"[{k}] a token middleware sets the user {how}: {tool} is served as "
+                      f"that user", (r.status, (r.sc or {}).get("who"),
+                                     (r.sc or {}).get("user_pk")), (200, want, U["staff"].pk))
+        r = call(anon, "ident_sync", headers={"X-Token-After": "nobody"})
+        check(f"[{k}] the middleware finds no user: anonymous, 401 Bearer",
+              (r.status, r.headers.get("www-authenticate", "")[:6]), (401, "Bearer"))
+        r = call(Caller(k, U["plain"]), "ident_sync", headers={"X-Token-After": "staff"})
+        check(f"[{k}] a logged-in session with the after-middleware: the session's user "
+              f"(the middleware leaves it)", (r.sc or {}).get("who"), {"sub": str(U["plain"].pk)})
+        # Nothing evaluated request.user: the app reads it with auser(), so under
+        # the ASGI handler no sync query runs on the event loop (Django would
+        # raise SynchronousOnlyOperation, a 500).
+        r = call(Caller(k, U["perm"]), "ident_async")
+        check(f"[{k}] a session user no middleware touched: served as that user",
+              (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["perm"].pk)}))
+
+
+def case_lazy_mw():
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    for k in KINDS:
+        # Loading it queries the database: under the ASGI handler that must
+        # happen off the event loop (Django would raise SynchronousOnlyOperation).
+        r = call(Caller(k), "ident_sync", headers={"X-Token-Lazy": "staff"})
+        check(f"[{k}] no AuthenticationMiddleware, a lazy request.user from another middleware: "
+              f"loaded off the event loop, served as that user",
+              (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["staff"].pk)}))
+        r = call(Caller(k), "ident_sync")
+        check(f"[{k}]   it loads as None: anonymous", (r.status, (r.sc or {}).get("who")),
+              (200, None))
+
+
+def case_legacy():
+    import micromcp.django as app
+    app.jobs.tool(app.mcp)(job_where)
+    app.jobs.tool(app.mcp, required=True)(job_required)
+    start_worker()
+    for k in KINDS:
+        n = len(QueueBackend.ENQUEUED)
+        r = call(Caller(k), "job_where", {"x": 4}, legacy=True)
+        check(f"[{k}] a 2025-era client: the result, computed in the queue worker",
+              (r.status, r.sc), (200, {"x": 4, "worker": True}))
+        check(f"[{k}]   one job enqueued", len(QueueBackend.ENQUEUED), n + 1)
+        r = call(Caller(k), "job_required", {"x": 5}, legacy=True)
+        check(f"[{k}] a 2025-era call to a required task tool is waited for too",
+              (r.status, r.sc), (200, {"x": 5, "worker": True}))
+        r = call(Caller(k), "job_required", {"x": 6})
+        check(f"[{k}] a 2026 client that did not declare: required still answers -32021",
+              r.error[:2], (400, -32021))
+
+
+def case_wait_none():
+    import micromcp.django as app
+    app.jobs.tool(app.mcp)(job_where)
+    start_worker()
+    check("JOBS['wait'] None: jobs.wait is None", app.jobs.wait, None)
+    for k in KINDS:
+        n = len(QueueBackend.ENQUEUED)
+        r = call(Caller(k), "job_where", {"x": 7})
+        check(f"[{k}] a client that cannot poll: run in the web process",
+              (r.status, r.sc), (200, {"x": 7, "worker": False}))
+        check(f"[{k}]   nothing enqueued", len(QueueBackend.ENQUEUED), n)
+        r = call(Caller(k), "job_where", {"x": 8}, declare=True)
+        check(f"[{k}] a declaring client still gets a task handle",
+              (r.result or {}).get("resultType"), "task")
+
+
+def case_wait_small():
+    import micromcp.django as app
+    app.jobs.tool(app.mcp)(job_where)
+    app.jobs.tool(app.mcp)(job_held)
+    HOLD.add("job_held")
+    start_worker()
+    check("JOBS['wait']: jobs.wait", app.jobs.wait, 0.5)
+    for k in KINDS:
+        r = call(Caller(k), "job_where", {"x": 9})
+        check(f"[{k}] a job that finishes within wait: its result", r.sc,
+              {"x": 9, "worker": True})
+        HOLD.add("job_held")
+        t0 = time.monotonic()
+        r = call(Caller(k), "job_held", {"x": 10})
+        took = time.monotonic() - t0
+        check(f"[{k}] a job that outlasts wait: isError, still running",
+              ((r.result or {}).get("isError"), r.text()),
+              (True, "job_held is still running after 0.5 seconds; it was not stopped, and "
+                     "this client cannot collect its result later"))
+        check(f"[{k}]   answered after about wait seconds", 0.45 <= took < 5, True)
+        res = QueueBackend.STORE[QueueBackend.ENQUEUED[-1]]
+        check(f"[{k}]   the job is not stopped: still queued", str(res.status), "READY")
+        release("job_held")
+        check(f"[{k}]   and a worker still runs it",
+              wait_until(lambda: str(res.status) == "SUCCESSFUL"), True)
+
+
+def case_immediate():
+    import micromcp.django as app
+    app.jobs.tool(app.mcp)(job_where)
+    for k in KINDS:
+        sig = len(ENQUEUE_SIGNALS)
+        for declare in (True, False):
+            r = call(Caller(k), "job_where", {"x": 11}, declare=declare)
+            check(f"[{k}] Django's default ImmediateBackend (declare={declare}): inline",
+                  (r.status, (r.result or {}).get("resultType"), r.sc),
+                  (200, "complete", {"x": 11, "worker": False}))
+        check(f"[{k}]   nothing enqueued", ENQUEUE_SIGNALS[sig:], [])
+    msgs = micromcp_checks()
+    check("W002 fires", check_ids(msgs), ["micromcp.W002"])
+    if not isinstance(msgs, Exception) and msgs:
+        t = text_of(msgs[0])
+        check("  naming the tool and the backend",
+              ("job_where" in t, any(s in t for s in ("default", "ImmediateBackend"))),
+              (True, True))
+
+
+def case_store():
+    import micromcp.django as app
+    from micromcp.django import login_required
+    migrate()
+    U = make_users()
+    app.mcp.tool(local_task, task=True, guards=[login_required])
+    check("SERVER['tasks'] given: no E002", check_ids(micromcp_checks()), [])
+    check("W001 silent with --deploy when everything is guarded",
+          check_ids(micromcp_checks(deploy=True)), [])
+    for k in KINDS:
+        c = Caller(k, U["plain"])
+        r = call(c, "local_task", declare=True)
+        check(f"[{k}] an in-process task tool gets a handle from the given store",
+              (r.result or {}).get("resultType"), "task")
+        if k == "WSGI":
+            # The design is silent here. An in-process task runs on the server's
+            # event loop, and under Django's WSGI handler that loop lasts one
+            # request (README, Tasks), so the task is cancelled with it.
+            skip("[WSGI]   completion of an in-process task under the WSGI handler: the "
+                 "request's loop ends with the request (design silent)")
+            continue
+        g = poll_task(c, (r.result or {}).get("taskId", ""))
+        check(f"[{k}]   and completes", ((g.result or {}).get("status"),
+                                          ((g.result or {}).get("result") or {})
+                                          .get("structuredContent")),
+              ("completed", {"done": True}))
+
+
+def case_e002():
+    import micromcp.django as app
+    app.mcp.tool(local_task, task=True)
+    msgs = micromcp_checks()
+    check("E002: an in-process task tool and no store", check_ids(msgs), ["micromcp.E002"])
+    e = raised(app.get_server)
+    check("  get_server() raises", e is not None, True)
+    if not isinstance(msgs, Exception) and msgs and e is not None:
+        check("  E002 is an error", msgs[0].level >= ERROR, True)
+        check("  its message is the exception's", msgs[0].msg, str(e))
+    r = rpc(Caller("WSGI"), "tools/list")
+    check("the first request fails as the check does (500)", r.status, 500)
+
+
+def case_e003_short():
+    import micromcp.django as app
+    app.jobs.tool(app.mcp)(job_where)
+    msgs = micromcp_checks()
+    check("E003: a jobs tool, no JOBS secret, a short SECRET_KEY", check_ids(msgs),
+          ["micromcp.E003"])
+    if not isinstance(msgs, Exception) and msgs:
+        check("  an error", msgs[0].level >= ERROR, True)
+
+
+def case_e003_secret():
+    import micromcp.django as app
+    from micromcp.django import login_required
+    app.jobs.tool(app.mcp, guards=[login_required])(job_where)
+    check("E003 silent with JOBS['secret'] set (W002 silent on a queue backend)",
+          check_ids(micromcp_checks()), [])
+    check("W001 silent with --deploy when everything is guarded",
+          check_ids(micromcp_checks(deploy=True)), [])
+
+
+def case_e003_nojobs():
+    import micromcp.django as app
+    app.mcp.tool(ident_sync)
+    check("E003 silent with no jobs tool; E004 silent with LOGIN_REQUIRED false",
+          check_ids(micromcp_checks()), [])
+    for k in KINDS:
+        r = call(Caller(k), "ident_sync")
+        check(f"[{k}] no AuthenticationMiddleware: the caller is anonymous",
+              (r.status, (r.sc or {}).get("who")), (200, None))
+
+
+def case_e004():
+    msgs = micromcp_checks()
+    check("E004: LOGIN_REQUIRED, no AUTHENTICATE, no AuthenticationMiddleware", check_ids(msgs),
+          ["micromcp.E004"])
+    if not isinstance(msgs, Exception) and msgs:
+        check("  an error", msgs[0].level >= ERROR, True)
+
+
+def case_bad_conf():
+    import micromcp.django as app
+    _value, ids, word = BAD_CONF[CHILD]
+    msgs = micromcp_checks()
+    got = check_ids(msgs)
+    errs = [] if isinstance(msgs, Exception) else [m for m in msgs if m.level >= ERROR]
+    check(f"MICROMCP = {_value!r}: an error check, {' or '.join(sorted(ids))}",
+          isinstance(got, list) and len(errs) == 1 and errs[0].id in ids, True)
+    if not isinstance(got, list) or len(got) != 1:
+        print(f"        checks: {got!r}")
+    e = raised(app.get_server)
+    check("  reading the setting raises ImproperlyConfigured" if ids == {"micromcp.E001"}
+          else "  get_server() refuses it",
+          kind(e) if ids == {"micromcp.E001"} else e is not None,
+          "ImproperlyConfigured" if ids == {"micromcp.E001"} else True)
+    if errs and e is not None:
+        if word:
+            check(f"  the message names {word}", (word in errs[0].msg, word in str(e)),
+                  (True, True))
+        if errs[0].id == "micromcp.E001" and isinstance(e, ImproperlyConfigured):
+            check("  the check's message is the exception's", errs[0].msg, str(e))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Dispatch
+# ═════════════════════════════════════════════════════════════════════════════
+def run_child(name):
+    try:
+        p = subprocess.run([sys.executable, HERE, "--child", name], capture_output=True,
+                           text=True, timeout=150, stdin=subprocess.DEVNULL, env=dict(os.environ))
+        return name, p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return name, None, out, "timed out after 150 s"
+
+
+def collect(name, code, out, err):
+    global OK, FAIL
+    passes = fails = skips = 0
+    for line in out.splitlines():
+        s = line.strip()
+        if re.fullmatch(r"\d+ passed, \d+ failed", s):
+            continue
+        if s.startswith("PASS "):
+            OK, passes = OK + 1, passes + 1
+        elif s.startswith("FAIL "):
+            FAIL, fails = FAIL + 1, fails + 1
+        elif s.startswith("SKIP "):
+            skips += 1
+        if s:
+            print(line if line.startswith(" ") or s.startswith("[") else f"[{name}] {line}")
+    if code not in (0, 1) or (code == 1 and not fails) or not (passes or fails or skips):
+        FAIL += 1
+        print(f"  FAIL  [{name}] the child process exited {code}")
+        for ln in (err or "").strip().splitlines()[-15:]:
+            print(f"        {ln}")
+
+
+if CHILD:
+    def _run_case():
+        globals()[CASES[CHILD]["run"]]()
+    section(f"child case {CHILD}", _run_case)
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f"\n{OK} passed, {FAIL} failed")
+    sys.exit(1 if FAIL else 0)
+
+# The children run in parallel while the parent runs its own checks.
+_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2))
+_futures = [_pool.submit(run_child, name) for name in CASES]
+try:
+    parent()
+finally:
+    say("child processes (settings that differ from the parent's)")
+    for f in _futures:
+        collect(*f.result())
+    _pool.shutdown()
+    shutil.rmtree(TMP, ignore_errors=True)
+print(f"\n{OK} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)

@@ -997,7 +997,9 @@ and task queue, and leaves the rest as micromcp does it. The caller is
 whoever the server's `auth=` says it is: Django's `request.user`, sessions,
 and permissions are not consulted. A queued job receives the tool's JSON
 arguments and nothing about the caller. And a call can still run in the web
-process, as described below.
+process, as described below. The Django app built on it, where the caller is
+`request.user` and task tools go through the queue for every client, is
+`micromcp.django` ([docs/django.md](docs/django.md), experimental).
 
 ```python
 from django.tasks import task
@@ -1126,6 +1128,10 @@ routes = [Mount("/mcp", app=ASGIServer(mcp))]
 from micromcp.contrib.django import django_view, django_async_view
 urlpatterns = [path("mcp", django_async_view(ASGIServer(mcp)))]
 ```
+
+The Django app `micromcp.django` (experimental) does the same with
+`INSTALLED_APPS`, one setting, and `include("micromcp.django.urls")`, the
+caller taken from `request.user`: see [docs/django.md](docs/django.md).
 
 **For adapter authors.** An adapter that has already identified the caller
 in its framework's own way passes that to `server.handle(http_method,

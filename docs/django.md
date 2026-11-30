@@ -1,0 +1,491 @@
+# The Django app: `micromcp.django` (experimental)
+
+`micromcp.django` serves a micromcp server from a Django project the way
+Django does things: the caller is Django's user, handlers run with Django's
+database hygiene, task tools go through Django's task queue, and system
+checks report a configuration that cannot work.
+
+It is built on `micromcp.contrib.django`, the low-level adapters (a view
+around a server, and `DjangoTasks`). Those leave identity, threads, and the
+queue as micromcp does them: the caller comes from the server's
+`authenticate=`, a client that cannot poll gets a task tool run in the web
+process, and nothing goes in `INSTALLED_APPS`. Use the adapters when you want
+micromcp's own model inside Django; use the app when you want Django's.
+
+Requires Django 5.2 or later. `jobs` (task tools) needs Django 6.0's
+`django.tasks`. The app is in the wheel, not in the one-file bundle. The
+design, with the reasons for each choice, is
+[design/django.md](design/django.md).
+
+## Quick start
+
+```python
+# settings.py
+INSTALLED_APPS = [
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "reports",
+    "micromcp.django",
+]
+MIDDLEWARE = [
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+]
+MICROMCP = {
+    "MCP": {"name": "reports", "version": "1.2.0"},
+    "LOGIN_REQUIRED": True,
+}
+```
+
+```python
+# urls.py
+from django.urls import include, path
+
+urlpatterns = [path("", include("micromcp.django.urls"))]    # serves /mcp
+```
+
+```python
+# reports/mcp.py: imported at startup, as admin.py is
+from django.contrib.auth import get_user_model
+
+from micromcp import Principal
+from micromcp.django import mcp, permission_required
+
+
+@mcp.tool(guards=[permission_required("auth.view_user")])
+def list_users(who: Principal) -> list[str]:
+    """Usernames this caller may see."""
+    users = get_user_model().objects.order_by("username")
+    if not who.user.is_staff:
+        users = users.filter(pk=who.user.pk)
+    return [u.username for u in users]
+```
+
+`mcp` is the app's one `MCP`, built on first use from `MICROMCP["MCP"]`;
+every installed app's `mcp.py` registers on it. It is a real `MCP`, so
+everything in the README applies: resources, prompts, `Context`, skills,
+`ctx.ask`.
+
+## Settings
+
+One dict, `settings.MICROMCP`. Every key is optional.
+
+| key | default | meaning |
+|---|---|---|
+| `"MCP"` | `{}` | keyword arguments for `MCP(...)`; `name` defaults to the first component of `ROOT_URLCONF` |
+| `"SERVER"` | `{}` | keyword arguments for the server: `allowed_origins`, `resource_metadata`, `server_card`, `legacy`, `max_body`, `secret`, `tasks`, ... The app sets `authenticate`, `thread_scope`, `path`, and `fallback` itself and refuses them here |
+| `"JOBS"` | `{"wait": 20.0}` | keyword arguments for `jobs` (`wait`, `max_age`, `secret`, `salt`); given keys replace the defaults one by one |
+| `"LOGIN_REQUIRED"` | `False` | answer a request with no authenticated user `401` |
+| `"AUTHENTICATE"` | `None` | a callable, or a dotted path to one, `(request) -> user or None`, used instead of `request.user` |
+| `"PATH"` | `"mcp"` | the endpoint's route, relative to the URL include |
+
+A setting that is not a dict, an unknown key, a value of the wrong type, or
+a refused `SERVER` key is system check `micromcp.E001`, and the same message
+is the `ImproperlyConfigured` raised when the setting is first used (`mcp`,
+`jobs`, `get_server()`, a request). Since each app's `mcp.py` uses `mcp` at
+startup, a bad setting usually stops `django.setup()` with that message.
+
+`mcp` and `jobs` are built once per process. The server and the view are
+too, and are rebuilt when a test changes `MICROMCP` or `ROOT_URLCONF` with
+`override_settings`; `PATH` is read when the URLconf is imported.
+
+## Identity
+
+**Who the caller is.** For each request the view resolves a user before the
+server sees the request:
+
+- With `AUTHENTICATE` set, the user it returns. A sync callable runs through
+  `sync_to_async`, an async one is awaited. Raising micromcp's `Unauthorized`
+  (or another micromcp `Error`) makes that the answer; any other exception
+  is a logged `500`.
+- Otherwise the user Django's middleware put on the request. When a
+  middleware has already set `request.user` to a user (a token middleware
+  such as django-oauth-toolkit's `OAuth2TokenMiddleware` does: it sets
+  `request.user` and `request._cached_user`, not what `request.auser()`
+  reads), that user; when it is `AuthenticationMiddleware`'s lazy object,
+  its value if already loaded, else `await request.auser()`. A sync database
+  query never runs on the event loop. Without `AuthenticationMiddleware` or
+  another middleware setting `request.user` there is none.
+
+A user counts when it is authenticated; anyone else is anonymous. The app
+never calls `django.contrib.auth.authenticate()`, so `user_login_failed` is
+not sent for every anonymous request. Bearer tokens belong in middleware
+(django-oauth-toolkit's `OAuth2TokenMiddleware` sets `request.user`; see
+[Logging in with OAuth](#logging-in-with-oauth-django-oauth-toolkit)) or in
+`AUTHENTICATE`:
+
+```python
+# reports/tokens.py
+from django.contrib.auth import get_user_model
+
+from micromcp import Unauthorized
+
+TOKENS = {"s3cret-token-for-alice": "alice"}      # a real project looks tokens up
+
+
+def from_token(request):
+    header = request.headers.get("Authorization", "")
+    if not header:
+        return None                                # anonymous
+    username = TOKENS.get(header.removeprefix("Bearer "))
+    if username is None:
+        raise Unauthorized.invalid()               # 401, error="invalid_token"
+    return get_user_model().objects.get(username=username)
+
+# settings.py: MICROMCP = {..., "AUTHENTICATE": "reports.tokens.from_token"}
+```
+
+**The principal.** Guards and `Principal` parameters receive, for a user,
+a `dict` subclass holding `{"sub": str(user.pk)}` with the user as `.user`,
+and `None` for an anonymous caller. Task binding reads `sub`, so a task is
+bound to the user who started it. In a queued job the principal is a plain
+dict without `.user` (see [Tasks](#tasks)).
+
+**`LOGIN_REQUIRED`.** An anonymous caller is answered `401` with a
+`WWW-Authenticate: Bearer` challenge, which names the RFC 9728 document when
+`SERVER["resource_metadata"]` is set. The refusal comes where the server
+would authenticate: a malformed request is still answered as malformed, and
+a CORS preflight needs no user. The view is marked `login_not_required`, so
+Django's `LoginRequiredMiddleware` lets it answer with that `401` instead of
+redirecting an MCP client to a login page; whether a caller may call is
+decided by `LOGIN_REQUIRED` and the guards.
+
+**Guards**, for `guards=[...]` on tools, resources, and prompts:
+
+| guard | allows |
+|---|---|
+| `login_required` | a logged-in caller |
+| `staff_required` | a logged-in caller with `is_staff` |
+| `superuser_required` | a logged-in caller with `is_superuser` |
+| `permission_required("app.codename", ...)` | a logged-in caller with every permission named (`user.ahas_perms`) |
+
+A guard that denies hides the entry from the caller, as everywhere in
+micromcp.
+
+**`get_user(who)`** returns the user behind a principal: `who.user` in the
+web process, a query by primary key in a queue worker, `None` for `None`.
+`aget_user` is the async form. A user deleted since raises the model's
+`DoesNotExist`. Neither checks `is_active`: the call was authorized when it
+was made.
+
+## Logging in with OAuth (django-oauth-toolkit)
+
+An MCP client signs a user in with OAuth. With django-oauth-toolkit as the
+project's own authorization server, the user signs in on the project's
+Django login page, in a browser, once, when the client first connects; the
+client then sends a bearer token with every request, and the app sees the
+token's user as the caller, exactly as for a session. The live suite
+`tests/live/django_app.py` runs this with the official `mcp` SDK as the
+client, under gunicorn and under uvicorn; its project,
+`tests/live/django_app_site/`, is the example below. It needs
+django-oauth-toolkit 3.4 or later (verified with 3.4.0 and 3.4.1).
+
+A project adds, in this order:
+
+**1. The app and its tables.** `pip install "django-oauth-toolkit>=3.4"`,
+then:
+
+```python
+# settings.py
+INSTALLED_APPS = [
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django_tasks_db",          # the queue, for jobs (see Tasks)
+    "oauth2_provider",
+    "reports",
+    "micromcp.django",
+]
+```
+
+and `python manage.py migrate`.
+
+**2. The token middleware**, after `AuthenticationMiddleware`, and its
+authentication backend beside the password one:
+
+```python
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "oauth2_provider.middleware.OAuth2TokenMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+AUTHENTICATION_BACKENDS = [
+    "oauth2_provider.backends.OAuth2Backend",       # bearer tokens
+    "django.contrib.auth.backends.ModelBackend",    # the login page's passwords
+]
+```
+
+**3. The authorization server's settings:**
+
+```python
+OAUTH2_PROVIDER = {
+    "SCOPES": {"mcp": "Use the MCP server's tools"},
+    "DEFAULT_SCOPES": ["mcp"],
+    "PKCE_REQUIRED": True,
+    "REFRESH_TOKEN_REUSE_PROTECTION": True,
+    # MCP clients register themselves: dynamic registration, open to anyone ...
+    "DCR_ENABLED": True,
+    "DCR_REGISTRATION_PERMISSION_CLASSES": ("oauth2_provider.dcr.AllowAllDCRPermission",),
+    # ... or a Client ID Metadata Document (an https URL as the client_id).
+    "CIMD_ENABLED": True,
+    # The project's copy of the test site's fetcher; see "Claude.ai" below.
+    "CIMD_METADATA_FETCHER": "mcpsite.cimd.OfferedGrantsFetcher",
+    "COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT": True,
+    "COMPLIANT_BCP_RFC9700_PASSWORD_GRANT": True,
+    "COMPLIANT_BCP_RFC9700_PKCE_METHOD": True,
+    "COMPLIANT_BCP_RFC9700_ACCESS_TOKEN_TRANSPORT": True,
+    "COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS": True,
+    "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
+    "OAUTH2_GRANT_TYPES_SUPPORTED": ["authorization_code", "refresh_token"],
+    "OAUTH2_RESPONSE_TYPES_SUPPORTED": ["code"],
+    "OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED": [
+        "none", "client_secret_basic", "client_secret_post"],
+}
+```
+
+**4. The URLs:** the MCP endpoint, the authorization server under `o/` (its
+issuer is then `https://<site>/o`), its RFC 8414 document at the root path
+clients look at first, and Django's login views:
+
+```python
+# urls.py
+from django.urls import include, path
+from oauth2_provider.views import OAuthServerMetadataView
+
+urlpatterns = [
+    path("", include("micromcp.django.urls")),
+    path("o/", include("oauth2_provider.urls")),
+    path(".well-known/oauth-authorization-server/o", OAuthServerMetadataView.as_view()),
+    path("accounts/", include("django.contrib.auth.urls")),
+]
+```
+
+Django ships no template for its login view: add
+`templates/registration/login.html` to one of the project's apps (the test
+site's is `reports/templates/registration/login.html`, a plain form with
+`{% csrf_token %}`, `{{ form.as_p }}`, and the `next` field). The consent
+page is django-oauth-toolkit's own.
+
+**5. The MCP server's settings:** a login is required, and the 401 points
+clients at the authorization server through the RFC 9728 document:
+
+```python
+BASE_URL = "https://mcp.example.com"          # the site's public origin
+
+MICROMCP = {
+    "MCP": {"name": "reports", "version": "1.0.0"},
+    "LOGIN_REQUIRED": True,
+    "SERVER": {
+        "resource_metadata": {
+            "resource": f"{BASE_URL}/mcp",
+            "authorization_servers": [f"{BASE_URL}/o"],
+            "scopes_supported": ["mcp"],
+            "bearer_methods_supported": ["header"],
+        },
+    },
+}
+```
+
+**What happens.** A client with no token is answered `401` with
+`WWW-Authenticate: Bearer resource_metadata="https://<site>/.well-known/oauth-protected-resource/mcp"`.
+The client reads that document, then the authorization server's metadata at
+`/.well-known/oauth-authorization-server/o`, registers (with a Client ID
+Metadata Document, by dynamic registration, or as a client created ahead
+with `manage.py createapplication`), and sends the user's browser to
+`/o/authorize/` with PKCE (S256), the resource, and the `mcp` scope. The
+user sees the login page (unless the browser is already signed in to the
+site), then the consent page, and the browser goes back to the client; the
+client exchanges the code for a token and a refresh token. From then on:
+
+- the user is the caller: `Principal` parameters, guards (a
+  `permission_required` tool is listed only for a user with the permission),
+  and jobs in `db_worker` (`{"sub": "<pk>"}`, `get_user` finds the user) all
+  see that user, and two users' calls never see each other's identity or
+  tasks;
+- further calls send nobody to the browser; when the access token expires,
+  the client refreshes it without the user, and the replaced token is
+  refused (`401`); a refresh token used a second time is refused and revokes
+  the token issued from it;
+- a revoked or garbage token is `401` with the same challenge; the `mcp` SDK
+  then signs the user in again (it does not try its refresh token after a
+  `401`).
+
+A browser signed in to the site also counts as the user for a request
+without an `Origin` header; the same session cookie on a cross-origin
+request is refused with `403` (see Deployment, CSRF and origins).
+
+**The test site's differences.** `tests/live/django_app_site/mcpsite/settings.py`
+is these settings, read from the environment (`DJANGO_SECRET_KEY`,
+`DJANGO_DB_PATH`, and `SITE_BASE_URL` for `BASE_URL`), plus a few lines
+marked LOOPBACK TEST that apply only when `SITE_BASE_URL` is plain http on a
+loopback address. None of them belongs in a production site, which serves
+https:
+
+- `OAUTHLIB_INSECURE_TRANSPORT=1`: without it oauthlib does not take a
+  plain-http URL as secure transport, and refuses the request;
+- `SESSION_COOKIE_SECURE` and `CSRF_COOKIE_SECURE` false (true in
+  production): a browser sends no secure cookie over http;
+- `OAUTH2_PROVIDER["CIMD_METADATA_FETCHER"]` set to a fetcher that accepts a
+  document on 127.0.0.1 with the run's own certificate.
+  django-oauth-toolkit's default fetcher refuses a document over http
+  ("client_id URL must use the https scheme") and one on a non-public
+  address ("client_id host resolves to a non-public address (127.0.0.1)"),
+  and the `mcp` SDK refuses a `client_metadata_url` that is not https. A
+  production site keeps a fetcher that fetches as the default one does, for
+  clients whose documents are at public https URLs.
+
+**Claude.ai.** django-oauth-toolkit 3.4 refuses a client document that
+lists more than one grant type besides `refresh_token`. Claude.ai's document
+(`https://claude.ai/oauth/mcp-oauth-client-metadata`) lists three, and its
+sign-in then stops, after the login page, with "Invalid client_id parameter
+value". The test site's `CIMD_METADATA_FETCHER`
+(`tests/live/django_app_site/mcpsite/cimd.py`, about ten lines) is the
+default fetcher with the document's `grant_types` narrowed to the grants the
+server offers, so such a client is registered for the authorization code
+grant alone. Fetching is unchanged: https only, public addresses only.
+django-oauth-toolkit has fixed this itself (issue 1855, merged 2026-10-02),
+but no release has the fix yet (3.4.1 is the newest as of 2026-11-30): copy
+the fetcher until one does. Dynamic registration has the same one-grant
+rule, there still unfixed, for a client that registers with a longer list.
+The live suite's own client document lists a third grant type for this
+reason, and the suite also passes on django-oauth-toolkit's main branch. The
+`oauth2_provider` logger at `INFO` says why a client was refused.
+
+Beyond the suite, a Claude.ai connector was checked once by hand, on
+2026-11-30, against the test site deployed with
+`examples/django_app_modal.py`: sign-in through the site's login and consent
+pages, tools as the signed-in user, and task tools completing in the queue
+worker.
+
+`manage.py check --deploy` on the test site reports no `micromcp` message.
+Among its warnings (the others are Django's https settings, which the
+loopback test turns off) is `oauth2_provider.W008`: `http` redirect URIs are
+allowed. A native client signs in through a loopback redirect
+(`http://127.0.0.1:<port>/...`, as the suite's `mcp` SDK client does), so
+keep `http` in django-oauth-toolkit's `ALLOWED_REDIRECT_URI_SCHEMES` (it is
+in the default) if such clients should connect.
+
+### Other ways to identify the caller (not covered by the live suite)
+
+- **An external identity provider.** When the tokens come from another
+  authorization server (Auth0, Keycloak, Entra ID, ...), validate them with
+  `micromcp.contrib.oauth` in an `AUTHENTICATE` callable that maps the
+  token's subject to a Django user, and point `resource_metadata` at that
+  server. See the README's "Auth".
+- **A personal token.** A token the project issues and stores itself, looked
+  up in an `AUTHENTICATE` callable, as in the `from_token` example under
+  [Identity](#identity).
+
+## Where handlers run
+
+- **Async handlers** run in the view's own task: use Django's async ORM
+  (`aget`, `acount`, `async for`) as in any async view.
+- **Sync handlers** run on the server's worker threads, with
+  `django.db.close_old_connections()` before and after each call, as Django
+  does around a request. A connection past `CONN_MAX_AGE`, or broken, is
+  never used for a call.
+
+Thread-local request state, such as the active language and time zone, is
+not copied to a worker thread: a handler that needs it activates it.
+
+## Tasks
+
+`jobs` is a `DjangoTasks` (see the README's "Django Tasks"): put
+`@jobs.tool(mcp)` above Django's `@task`.
+
+```python
+# reports/mcp.py
+from django.tasks import task
+
+from micromcp import Principal
+from micromcp.django import get_user, jobs, login_required, mcp
+
+
+@jobs.tool(mcp, guards=[login_required])
+@task
+def build_report(account: int, who: Principal) -> dict:
+    """Build a report; runs in a queue worker."""
+    user = get_user(who)                 # a query by primary key in the worker
+    return {"account": account, "for": user.username}
+```
+
+What happens to a call depends on the client:
+
+| client | what happens |
+|---|---|
+| declares the Tasks extension | the job is enqueued; the client gets a task handle and polls |
+| does not, or is a 2025-era client | the job is enqueued and the web process waits up to `JOBS["wait"]` seconds for its result, then answers as an inline call would |
+| either, `JOBS["wait"]` is `None` | a client that cannot poll gets the function run in the web process |
+
+A waiting call that runs out of time is answered with an `isError` result
+saying the job is still running; the job is not stopped. A backend that
+cannot read results back (Django's default `ImmediateBackend`) runs every
+call inline, in the web process; check `W002` names such tools. Use a
+backend that stores results, such as django-tasks-db's `DatabaseBackend`,
+with a worker (`manage.py db_worker`).
+
+**The caller in a job.** A job's `Principal` parameter is `{"sub": "42"}`
+in the worker, and the full principal with `.user` when the job runs inline.
+`get_user(who)` gives the user in both. The app hands the queue the plain
+dict, whatever the backend does with mappings.
+
+`SERVER["tasks"]` (an in-process `TaskStore`, for tools with `task=True`
+that are not on `jobs`) is passed to the server as given. Such tasks run on
+the request's event loop, so they need Django's ASGI handler: under the WSGI
+handler that loop ends with the request.
+
+## System checks
+
+| ID | level | when |
+|---|---|---|
+| `micromcp.E001` | error | `MICROMCP` is not a dict, has an unknown key, a value of the wrong type, a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
+| `micromcp.E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
+| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` is shorter than 32 bytes |
+| `micromcp.E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `AuthenticationMiddleware` is not in `MIDDLEWARE` |
+| `micromcp.W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and a tool, resource, or prompt has no guard; it names up to five |
+| `micromcp.W002` | warning | a tool on `jobs` uses a backend that cannot read results back, so it runs in the web process |
+
+`E002` builds the server through `get_server()`, so `manage.py check` and the
+first request fail the same way.
+
+## Deployment
+
+- **WSGI or ASGI.** One view serves both. Under WSGI (gunicorn, uWSGI)
+  Django runs the async view on a loop that lasts one request, and a
+  `Context` tool's progress arrives in one buffered response at the end.
+  Under ASGI (uvicorn, daphne, `get_asgi_application()`) it streams as
+  server-sent events.
+- **Request timeouts.** A client that cannot poll holds its request open for
+  up to `JOBS["wait"]` seconds. Keep it below the web server's own timeout
+  (gunicorn kills a sync worker after 30 s by default; the app's default
+  wait is 20 s) and below any proxy's read timeout.
+- **One `SECRET_KEY` everywhere.** Task IDs are signed with it (or with
+  `JOBS["secret"]`), so every web process must have the same one.
+- **CSRF and origins.** The view is CSRF-exempt: MCP clients are not
+  browsers posting forms. A logged-in browser is protected instead by the
+  server's Origin rule: a request carrying an `Origin` not in
+  `SERVER["allowed_origins"]` is refused with `403`, and none is allowed by
+  default. Add an origin only for a browser client you trust.
+- **Bodies.** Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` (2.5 MB by default)
+  applies before the server's `max_body` (4 MB); a larger body is answered
+  `413`.
+- **Behind a prefix.** The include routes the RFC 9728 document at
+  `/.well-known/oauth-protected-resource/...` relative to itself, which is
+  right only when the include is at the root. Under a prefix, also route
+  `micromcp.django.view` at that path in the root URLconf.
+
+## Limits
+
+- One MCP server per project. For another, build a view with
+  `make_view(other_mcp, login_required=..., authenticate=..., **server_options)`
+  and route it yourself; it has the same identity rules and thread scope.
+- No models, migrations, admin, token storage, or OAuth authorization server
+  of its own (django-oauth-toolkit can be one; see above).
+- A queued job cannot be cancelled (Django Tasks cannot), and is not stopped
+  when a waiting client gives up.
+- Experimental: names and behavior may change.

@@ -28,6 +28,31 @@ unchanged.
   `wait` attribute opts in. `wait=None`, the default, keeps today's inline
   run.
 
+### Django app: micromcp.django (experimental)
+`micromcp.django` is a Django app built on those seams and on
+`micromcp.contrib.django` (docs/django.md; the design is
+docs/design/django.md). It ships in the wheel, not in the one-file bundle,
+and needs Django 5.2 or later (`jobs` needs 6.0).
+- `INSTALLED_APPS = [..., "micromcp.django"]`, one `MICROMCP` setting, an
+  `mcp.py` per app imported at startup, and `include("micromcp.django.urls")`
+  for the endpoint (and the Server Card and RFC 9728 document when
+  configured).
+- The caller is Django's user (`request.user`, or a project's
+  `AUTHENTICATE` callable): guards and `Principal` parameters get
+  `{"sub": str(user.pk)}` with the user as `.user`. `LOGIN_REQUIRED`
+  answers `401` with the challenge. Guards `login_required`,
+  `staff_required`, `superuser_required`, `permission_required(...)`;
+  `get_user` and `aget_user` find the user in the web process and in a
+  queue worker.
+- Sync handlers run with Django's connection hygiene
+  (`close_old_connections()` around each call on a worker thread).
+- `jobs` is a `DjangoTasks` with `wait=20.0`, so a client that cannot poll
+  still gets a job run in a queue worker; the caller reaches the job as a
+  plain dict.
+- System checks `micromcp.E001`-`E004`, `W001` (`--deploy`), and `W002`.
+- The view is CSRF-exempt (the server's Origin rule protects browser
+  sessions) and marked `login_not_required` for `LoginRequiredMiddleware`.
+
 ## 0.4.0 — 2026-11-30
 
 Long-running tools and questions to the user, both experimental, and a round
