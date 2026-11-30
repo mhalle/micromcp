@@ -18,14 +18,19 @@ import hmac
 import json
 import math
 import re
+import secrets
 import threading
 from typing import Protocol, runtime_checkable
 
 from ._constants import log
 from .schema import _fname
 
-TASK_STATUSES = ("working", "completed", "failed", "cancelled")
+TASK_STATUSES = ("working", "input_required", "completed", "failed", "cancelled")
 TASK_TERMINAL = ("completed", "failed", "cancelled")
+# The statuses of a task that has not ended: it may still be cancelled, take
+# a status message, and say it is alive. `input_required` is a pause in the
+# run (the handler waits for answers), not an end.
+_TASK_RUNNING = ("working", "input_required")
 
 
 @dataclasses.dataclass
@@ -36,7 +41,8 @@ class TaskRecord:
     owner             the key of the principal that created it; None when the
                       server has no authentication
     tool              the tool's name (for logs; never used for dispatch)
-    status            one of TASK_STATUSES
+    status            one of TASK_STATUSES; `input_required` while the handler
+                      waits for the client to answer questions
     created           when it was created
     updated           when its status or message last changed; a heartbeat
                       does not change it
@@ -47,6 +53,9 @@ class TaskRecord:
     heartbeat         when the process running it last said it was alive
     result            completed: the CallToolResult. Treat as read-only.
     error             failed: {"code", "message"[, "data"]}. Treat as read-only.
+    input_requests    input_required: the outstanding questions, key to request
+                      (the wire `inputRequests`); None in every other status.
+                      Treat as read-only.
     """
 
     task_id: str
@@ -62,6 +71,7 @@ class TaskRecord:
     heartbeat: float = 0.0
     result: dict | None = None
     error: dict | None = None
+    input_requests: dict | None = None
 
 
 @runtime_checkable
@@ -89,30 +99,35 @@ class TaskStore(Protocol):
         """A copy of the record, or None when it is unknown or expired.
         Changing the returned record does not change the stored one."""
 
-    def transition(self, task_id: str, now: float, *, expect: str, status: str,
-                   message: str | None = None, result: dict | None = None,
-                   error: dict | None = None, expires: float | None = None) -> bool:
+    def transition(self, task_id: str, now: float, *, expect: str | tuple[str, ...],
+                   status: str, message: str | None = None, result: dict | None = None,
+                   error: dict | None = None, expires: float | None = None,
+                   input_requests: dict | None = None) -> bool:
         """Move a task from status `expect` to `status`, atomically.
 
-        If the record exists, is not expired, and its status equals `expect`:
-        set `status` and `updated = now`; set `message`, `result`, `error`,
-        and `expires` where the argument is not None; return True. Otherwise
-        change nothing and return False. Of two concurrent calls with the same
-        `expect`, exactly one returns True. `status` must be one of TASK_STATUSES
-        (ValueError otherwise)."""
+        `expect` is one status or a tuple of them. If the record exists, is
+        not expired, and its status is `expect` (or one of them): set `status`
+        and `updated = now`; set `message`, `result`, `error`, and `expires`
+        where the argument is not None; when `status` is `input_required`, set
+        `input_requests` where the argument is not None, and on any other
+        status clear it to None; return True. Otherwise change nothing and
+        return False. The check and the change are one atomic step: of
+        concurrent calls that each move the task out of every status the
+        others expect, exactly one returns True. `status` must be one of
+        TASK_STATUSES (ValueError otherwise)."""
 
     def set_message(self, task_id: str, message: str, now: float) -> bool:
-        """Set the status message of a `working` task and `updated = now`.
-        Returns False, changing nothing, for any other task."""
+        """Set the status message of a `working` or `input_required` task and
+        `updated = now`. Returns False, changing nothing, for any other task."""
 
     def request_cancel(self, task_id: str, now: float) -> bool:
         """Record that cancellation was asked for. Returns True when the task
-        is `working` (the flag is now set, whether or not it already was);
-        False, changing nothing, otherwise."""
+        is `working` or `input_required` (the flag is now set, whether or not
+        it already was); False, changing nothing, otherwise."""
 
     def heartbeat(self, task_id: str, now: float) -> bool:
-        """Set `heartbeat = now` on a `working` task. Returns the task's
-        `cancel_requested`; False for any task that is not `working`."""
+        """Set `heartbeat = now` on a `working` or `input_required` task.
+        Returns the task's `cancel_requested`; False for any other task."""
 
     def purge(self, now: float) -> int:
         """Delete every expired record. Returns how many were deleted."""
@@ -136,9 +151,9 @@ class MemoryTaskStore:
         rec = self._recs.get(task_id)
         return rec if rec is not None and rec.expires > now else None
 
-    def _working(self, task_id, now):
+    def _running(self, task_id, now):
         rec = self._live(task_id, now)
-        return rec if rec is not None and rec.status == "working" else None
+        return rec if rec is not None and rec.status in _TASK_RUNNING else None
 
     def create(self, rec):
         with self._lock:
@@ -154,14 +169,21 @@ class MemoryTaskStore:
             return None if rec is None else dataclasses.replace(rec)
 
     def transition(self, task_id, now, *, expect, status, message=None,
-                   result=None, error=None, expires=None):
+                   result=None, error=None, expires=None, input_requests=None):
         if status not in TASK_STATUSES:
             raise ValueError(f"unknown task status {status!r}")
+        expected = expect if isinstance(expect, tuple) else (expect,)
         with self._lock:
             rec = self._live(task_id, now)
-            if rec is None or rec.status != expect:
+            if rec is None or rec.status not in expected:
                 return False
             rec.status, rec.updated = status, now
+            # The questions belong to the pause: kept only while it lasts, so a
+            # task that resumed or ended never shows a stale one.
+            if status != "input_required":
+                rec.input_requests = None
+            elif input_requests is not None:
+                rec.input_requests = input_requests
             if message is not None:
                 rec.message = message
             if result is not None:
@@ -174,7 +196,7 @@ class MemoryTaskStore:
 
     def set_message(self, task_id, message, now):
         with self._lock:
-            rec = self._working(task_id, now)
+            rec = self._running(task_id, now)
             if rec is None:
                 return False
             rec.message, rec.updated = message, now
@@ -182,7 +204,7 @@ class MemoryTaskStore:
 
     def request_cancel(self, task_id, now):
         with self._lock:
-            rec = self._working(task_id, now)
+            rec = self._running(task_id, now)
             if rec is None:
                 return False
             rec.cancel_requested = True
@@ -190,7 +212,7 @@ class MemoryTaskStore:
 
     def heartbeat(self, task_id, now):
         with self._lock:
-            rec = self._working(task_id, now)
+            rec = self._running(task_id, now)
             if rec is None:
                 return False
             rec.heartbeat = now
@@ -297,8 +319,10 @@ def _tokens_secret(s) -> bytes:
             raise ValueError("a secret must be valid UTF-8 text or bytes") from None
     elif not isinstance(s, (bytes, bytearray)):
         raise ValueError(f"a secret must be a str or bytes, not {type(s).__name__}")
-    if len(s) < 16:
-        raise ValueError("a secret must be at least 16 bytes")
+    if len(s) < 32:
+        # 256 bits, the HMAC-SHA256 key size, as the official SDKs require.
+        raise ValueError("a secret must be at least 32 bytes; make one with "
+                         "`python -m micromcp secret`")
     return bytes(s)
 
 
@@ -323,13 +347,41 @@ def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def new_secret() -> str:
+    """A fresh random secret for `Server(secret=...)`, `CeleryTasks(secret=...)`,
+    or `TaskTokens`: 64 URL-safe characters holding 384 random bits.
+
+    Make one ONCE and keep it (an environment variable, a secret manager), so
+    every worker and every restart signs and verifies with the same value:
+
+        $ python -m micromcp secret
+
+    Calling this at startup instead gives each process its own secret, and
+    then a question's retry, or a queue task's poll, that reaches another
+    worker is refused. That is only right for a server that is one process,
+    where what was in flight is simply lost on restart.
+    """
+    return secrets.token_urlsafe(48)
+
+
+def _cli(argv) -> int:
+    """`python -m micromcp <command>`. One command so far: `secret`."""
+    if list(argv) == ["secret"]:
+        print(new_secret())
+        return 0
+    print("usage: python -m micromcp secret\n\n"
+          "  secret   print a fresh random secret for secret= (keep it; give every\n"
+          "           worker the same one)")
+    return 0 if list(argv) in (["-h"], ["--help"]) else 2
+
+
 class TaskTokens:
     """Signed task IDs: what lets a runner keep no store of its own. The ID a
     client holds carries what the runner needs (the queue's job ID, the owner
     key, the tool), signed with HMAC-SHA256 so it cannot be forged or altered.
     Signed, not encrypted: its holder can read it.
 
-    secret    a str or bytes of at least 16 bytes, or a list of them: the
+    secret    a str or bytes of at least 32 bytes, or a list of them: the
               first signs and all verify, so a secret can be rotated
     salt      separates uses of one secret; a token made under one salt never
               reads under another
@@ -341,6 +393,10 @@ class TaskTokens:
     the wire's timestamps), so `read` gives back `now` truncated to the
     millisecond. Any bad argument is a ValueError.
     """
+
+    # Tokens longer than this are not read at all (see _TOKEN_MAX). The tokens
+    # that carry a requestState's answers set their own, larger cap.
+    _limit = _TOKEN_MAX
 
     def __init__(self, secret, *, salt: str = "micromcp.tasks", max_age: float = 86400.0):
         given = list(secret) if isinstance(secret, (list, tuple)) else [secret]
@@ -383,7 +439,7 @@ class TaskTokens:
             return None
 
     def _read(self, token, now):
-        if not isinstance(token, str) or len(token) > _TOKEN_MAX or token.count(".") != 1:
+        if not isinstance(token, str) or len(token) > self._limit or token.count(".") != 1:
             return None
         body, sig = token.split(".")
         if not _TOKEN_PART.fullmatch(body) or not _TOKEN_PART.fullmatch(sig):
@@ -425,7 +481,7 @@ class QueueRunner:
                 s = job.status(job_id)                  # None if unknown
                 return None if s is None else JobState(...)
 
-        runner = MyQueue(secret="at least 16 bytes of secret")
+        runner = MyQueue(secret=os.environ["MCP_TASK_SECRET"])   # 32+ bytes
         runner.add(mcp, plain_function, the_job)
 
     Hooks (synchronous, may block; they run on the server's pool threads):

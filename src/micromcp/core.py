@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from ._constants import (
-    CANCEL_GRACE, CORS_HEADERS, HANDSHAKE_METHODS, HEADER_MISMATCH, INTERNAL_ERROR,
+    ASK_TTL, CANCEL_GRACE, CORS_HEADERS, HANDSHAKE_METHODS, HEADER_MISMATCH, INTERNAL_ERROR,
     INVALID_PARAMS, INVALID_REQUEST, KEEPALIVE, LIST_METHODS, LOG_LEVELS, MAX_BODY, MAX_URI,
     LEGACY_VERSIONS, MAX_TASKS, META_CAPS, META_CLIENT, META_LOG, META_SERVER, META_SUB, META_VER,
     METHOD_NOT_FOUND, MISSING_CAPABILITY, OFFLOAD_BYTES, PARSE_ERROR, PROTOCOL, QUEUE_SIZE,
@@ -35,9 +35,10 @@ from ._constants import (
     TASK_WORKERS, TASKS_EXT, UNSUPPORTED_VERSION, WELL_KNOWN, WORKERS, log,
 )
 from .errors import Error, Unauthorized, _Reply, _err
-from .markers import Context
+from .markers import _UNUSABLE, CannotAsk, Context, _AskStop, _ask_mode_ok, _ask_refusal
 from .skills import read_contents
-from .tasks import TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore
+from .tasks import (_TASK_RUNNING, TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore,
+                    TaskTokens)
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
 from .schema import _check, _from_json
 
@@ -497,6 +498,114 @@ class _BadArguments:
         return _error_result(self.message)
 
 
+# ---------------------------------------------------------------- asking the user
+# Questions in an ordinary call travel by Multi Round-Trip Requests: the
+# server answers input_required, the client sends the same request again with
+# the answers, and the handler runs again from the top. Nothing is kept here
+# between rounds: the answers so far ride in a signed requestState. Design:
+# docs/design/ask.md, section 2.
+_ASK_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
+_ASK_SALT = "micromcp.ask"
+_STATE_REFUSED = "Invalid or expired requestState"   # every refusal, whatever the reason
+
+
+class _InputRequired(dict):
+    """An InputRequiredResult. It names its own `resultType` and carries
+    exactly `inputRequests` and `requestState` (plus the server `_meta` every
+    result has), so `respond` must not give it a finished result's cache
+    defaults; nor is it ever an `isError` result or checked against an
+    `outputSchema`."""
+
+
+def _ask_target(method, params):
+    """What a requestState is bound to besides the method: the tool or
+    prompt name, or the resource URI."""
+    return params.get("uri") if method == "resources/read" else params.get("name")
+
+
+def _ask_digest(method, params) -> str:
+    """A digest of the request's arguments, so a requestState cannot be
+    replayed on the same tool with other arguments."""
+    args = {} if method == "resources/read" else (params.get("arguments") or {})
+    # ASCII-escaped: a lone surrogate the JSON parser let through must hash,
+    # not fail to encode.
+    text = json.dumps(args, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+class _NoAsk:
+    """The asker of a call that can ask nothing: a 2025-era request, whose
+    era asked over a session this server does not keep."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def can(self, mode):
+        return False
+
+    async def ask(self, qs):
+        raise CannotAsk(self.reason)
+
+    def ask_sync(self, qs):
+        raise CannotAsk(self.reason)
+
+
+class _InlineAsk:
+    """Questions in an ordinary call. It never waits: a question whose key
+    has a usable answer in `answers` (the requestState's, then the retry's
+    `inputResponses`) gets it; at the first one without, the handler stops
+    with `_AskStop` and the core answers input_required, with a requestState
+    carrying `kept`. One per request; nothing outlives it.
+
+    The default key is the question's position in the run plus a digest of
+    what it asks, so a replay that asks the same things in the same order
+    finds its answers, and one that asks something else at a position is
+    asked again rather than handed a stale answer."""
+
+    def __init__(self, caps, carry, answers):
+        self.caps, self.carry, self.answers = caps, carry, answers
+        self.pos = 0          # questions asked so far in this run
+        self.keys = set()
+        self.kept = {}        # key -> raw response: the answers this run used
+
+    def can(self, mode):
+        return self.carry and _ask_mode_ok(self.caps, mode)
+
+    async def ask(self, qs):
+        return self._ask(qs)
+
+    def ask_sync(self, qs):
+        return self._ask(qs)    # a sync handler too: an inline question never blocks
+
+    def _ask(self, qs):
+        for q in qs:
+            refusal = _ask_refusal(self.caps, q)
+            if refusal:
+                raise CannotAsk(*refusal)
+        if not self.carry:
+            raise _AskStop("carry")
+        keys = []
+        for q in qs:
+            self.pos += 1
+            k = q.key or f"q{self.pos}-{q.digest}"
+            if k in self.keys or k in keys:
+                raise ValueError(f"question key {k!r} is used twice in this call")
+            keys.append(k)
+        self.keys.update(keys)
+        out, missing = [], {}
+        for k, q in zip(keys, qs, strict=True):
+            raw = self.answers.get(k)
+            got = _UNUSABLE if raw is None else q.accept(raw)
+            if got is _UNUSABLE:
+                missing[k] = q.request()     # unanswered, or answered unusably: asked again
+            else:
+                self.kept[k] = raw
+                out.append(got)
+        if missing:
+            raise _AskStop("input", missing)
+        return out
+
+
 # ---------------------------------------------------------------- tasks (experimental)
 _TASK_METHODS = frozenset({"tasks/get", "tasks/cancel", "tasks/update"})
 _STATUS_EVERY = 1.0     # seconds between status-message writes for one task
@@ -516,6 +625,14 @@ def _declares_tasks(params) -> bool:
     caps = (params.get("_meta") or {}).get(META_CAPS)
     ext = caps.get("extensions") if isinstance(caps, dict) else None
     return isinstance(ext, dict) and isinstance(ext.get(TASKS_EXT), dict)
+
+
+def _needs_capability(exc: CannotAsk) -> Error:
+    """An uncaught `CannotAsk` in an ordinary 2026-07-28 call: the request
+    needed a capability its client did not declare, which the specification
+    answers with -32021 (400) naming it, not with a tool error or a 500."""
+    return Error(MISSING_CAPABILITY, "Missing required client capability",
+                 data={"requiredCapabilities": exc.required})
 
 
 def _needs_tasks() -> Error:
@@ -597,26 +714,218 @@ def _quietly(fn, *args, **kw):
         log.exception("task store write failed")
 
 
+def _wake_future(fut):
+    if not fut.done():
+        fut.set_result(None)
+
+
+class _Waiting:
+    """One `ask` waiting in a task: its questions still outstanding (key to
+    question), the answers so far, and what wakes the handler."""
+
+    __slots__ = ("order", "asked", "got", "wake", "fut")
+
+    def __init__(self, order, asked, fut):
+        self.order, self.asked, self.got = order, asked, {}
+        self.wake = threading.Event()        # a sync handler's thread waits on this
+        self.fut = fut                       # an async handler awaits this, on the run's loop
+
+
 class _TaskRun:
-    """One task running in this process: what stops it, and its status
-    messages on their way to the store.
+    """One task running in this process: what stops it, its status messages
+    on their way to the store, and the questions its handler asks.
 
     `status()` may be called from any thread, since a sync handler runs on a
     pool thread. Writes are spaced `_STATUS_EVERY` apart so a tight loop
     cannot flood the store; a message that arrives too soon waits on a timer
     on the loop, so the latest one always lands, at the latest when the run
     ends. A blocking store is never written on the event loop itself.
+
+    It is also the Context's asker in a task (section 3 of
+    docs/design/ask.md): an `ask` pauses the handler, the task shows
+    `input_required` with the outstanding questions, and `tasks/update`
+    (`deliver`) answers them. Questions and answers are kept under `_qlock`,
+    so any thread may ask or answer, and every store write of them goes
+    through `sync_store`, one at a time.
     """
 
-    def __init__(self, core, store, task_id, tool, loop):
+    def __init__(self, core, store, task_id, tool, loop, caps=None):
         self.core, self.store, self.task_id, self.tool, self.loop = core, store, task_id, tool, loop
-        self.stop = threading.Event()        # what `ctx.cancelled` reads
+        self.stop = threading.Event()        # what `ctx.cancelled` reads; set it with halt()
         self.handle = None                   # the asyncio.Task, once scheduled
         self._lock = threading.Lock()
         self._pending = None                 # the latest message not yet written
         self._last = float("-inf")           # time.monotonic() of the last write
         self._timer = False                  # a delayed write is scheduled
         self._ended = False
+        # Questions: the capabilities of the tools/call that created the task
+        # decide what may be asked, as the design says.
+        self.caps = caps if isinstance(caps, dict) else {}
+        self._qlock = threading.Lock()
+        self._waiting: list[_Waiting] = []   # asks in progress (several, if gathered)
+        self._keys: set[str] = set()         # every key used: unique over the task's life
+        self._count = 0
+        self._qwrite = asyncio.Lock()        # one store write of the questions at a time
+        self._resyncs: set = set()           # background rewrites, kept from the GC
+
+    def halt(self):
+        """Stop the run: `ctx.cancelled` turns true, and a sync handler that
+        waits for answers wakes and stops. Any thread; idempotent."""
+        self.stop.set()
+        with self._qlock:
+            waiting = list(self._waiting)
+        for w in waiting:
+            w.wake.set()
+
+    # -- the Context's asker ----------------------------------------------
+    def can(self, mode):
+        return _ask_mode_ok(self.caps, mode)    # nothing leaves the process: no secret needed
+
+    def _open(self, qs, fut):
+        for q in qs:
+            refusal = _ask_refusal(self.caps, q)
+            if refusal:
+                raise CannotAsk(*refusal)
+        with self._qlock:
+            keys = []
+            for q in qs:
+                if q.key is not None:
+                    k = q.key
+                    # The spec forbids reusing a key over a task's life, so a
+                    # client never pairs an answer with the wrong question.
+                    if k in self._keys or k in keys:
+                        raise ValueError(f"question key {k!r} was already used in this task; "
+                                         f"keys are unique over a task's life")
+                else:
+                    while True:
+                        self._count += 1
+                        k = f"q{self._count}"
+                        if k not in self._keys and k not in keys:
+                            break
+                keys.append(k)
+            self._keys.update(keys)
+            w = _Waiting(keys, dict(zip(keys, qs, strict=True)), fut)
+            self._waiting.append(w)
+        return w
+
+    def _close(self, w):
+        """Forget an ask that returned or was abandoned. True when it left
+        questions outstanding on a run that goes on (the handler gave up on
+        the ask itself), so the store must be told."""
+        with self._qlock:
+            if w in self._waiting:
+                self._waiting.remove(w)
+            return bool(w.asked) and not self.stop.is_set()
+
+    def _resync(self):
+        """Rewrite the questions from any thread, without waiting."""
+        def spawn():
+            t = self.loop.create_task(self.sync_store())
+            self._resyncs.add(t)
+            t.add_done_callback(self._resyncs.discard)
+        _call_on(self.loop, spawn)
+
+    async def sync_store(self):
+        """Write the questions now outstanding to the store: `input_required`
+        with them, or `working` when none is left. Writes go one at a time
+        and each takes the questions as they are when it starts, so the last
+        write always tells the latest state, however askers and answers
+        interleave. A task that has ended is never revived: `expect` names
+        only the running statuses."""
+        async with self._qwrite:
+            with self._qlock:
+                asked = {k: q.request() for w in self._waiting for k, q in w.asked.items()}
+            try:
+                await self.core._sc(self.store, "transition", self.task_id, time.time(),
+                                    expect=_TASK_RUNNING,
+                                    status="input_required" if asked else "working",
+                                    input_requests=asked or None, wait=True)
+            except Exception:
+                log.exception("could not record the questions of a task of tool %r", self.tool)
+
+    async def ask(self, qs):
+        """Pause an async handler until every question in `qs` is answered.
+        Cancellation (tasks/cancel, the timeout) arrives as CancelledError."""
+        if self.stop.is_set():
+            raise asyncio.CancelledError()
+        w = self._open(qs, self.loop.create_future())
+        try:
+            await self.sync_store()
+            await w.fut
+        finally:
+            if self._close(w):
+                self._resync()
+        return [w.got[k] for k in w.order]
+
+    def ask_sync(self, qs):
+        """Block a sync handler's pool thread until every question in `qs`
+        is answered, or the run is stopped (cancel, timeout, shutdown), which
+        raises `_AskStop` so the thread unwinds and returns to its pool."""
+        if _on_loop(self.loop):
+            raise RuntimeError("ask_sync would block the event loop: an async handler "
+                               "uses await ctx.ask(...)")
+        if self.stop.is_set():
+            raise _AskStop("halted")
+        w = self._open(qs, None)
+        try:
+            try:
+                written = asyncio.run_coroutine_threadsafe(self.sync_store(), self.loop)
+            except RuntimeError:                 # the loop is closed: the run is over
+                raise _AskStop("halted") from None
+            while True:
+                try:
+                    written.result(0.25)
+                    break
+                except TimeoutError:
+                    if self.stop.is_set():
+                        written.cancel()
+                        raise _AskStop("halted") from None
+            w.wake.wait()
+            if w.asked:                          # woken by halt(), not by the answers
+                raise _AskStop("halted")
+        finally:
+            if self._close(w):
+                self._resync()
+        return [w.got[k] for k in w.order]
+
+    def _offer(self, responses):
+        """Take the usable answers among `responses` (key to response).
+        Keys not outstanding are ignored, and an unusable response leaves its
+        question outstanding. Returns (anything taken, asks now complete)."""
+        taken, done = False, []
+        with self._qlock:
+            for w in self._waiting:
+                for k in [k for k in w.asked if k in responses]:
+                    got = w.asked[k].accept(responses[k])
+                    if got is _UNUSABLE:
+                        continue
+                    w.got[k] = got
+                    del w.asked[k]
+                    taken = True
+                    if not w.asked:
+                        done.append(w)
+        return taken, done
+
+    async def deliver(self, responses):
+        """`tasks/update`: answer outstanding questions. Returns once the
+        store shows the new state (the answered keys gone, or `working`), so
+        a `tasks/get` right after the acknowledgment sees it; then wakes each
+        handler whose questions are all answered."""
+        if not _on_loop(self.loop):
+            # The run's lock and futures belong to its loop.
+            try:
+                handed = asyncio.run_coroutine_threadsafe(self.deliver(responses), self.loop)
+            except RuntimeError:                 # its loop is closed: nothing waits any more
+                return
+            await asyncio.wrap_future(handed)
+            return
+        taken, done = self._offer(responses)
+        if taken:
+            await self.sync_store()
+        for w in done:
+            w.wake.set()
+            if w.fut is not None:
+                _wake_future(w.fut)
 
     def status(self, message):
         with self._lock:
@@ -729,6 +1038,17 @@ class _Core:
                       principal's `sub`, paired with `claims["iss"]` when
                       present. Without `authenticate=` tasks have no owner and
                       the unguessable task ID is the only credential.
+
+    Asking the user (`ctx.ask`; docs/design/ask.md):
+
+    secret            a str or bytes of at least 32 bytes, or a list of them
+                      (the first signs, all verify, for rotation): signs the
+                      `requestState` that carries the answers between rounds
+                      of an ordinary call. Required for questions outside a
+                      task; there is no generated default, since a
+                      per-process key fails whenever a retry reaches another
+                      worker. Use the same secret on every worker.
+    ask_ttl           seconds a `requestState` stays valid
     """
 
     def __init__(self, mcp: MCP, *, allowed_origins=(), allowed_hosts=(),
@@ -739,7 +1059,7 @@ class _Core:
                  legacy=None, resource_metadata=None, server_card=None, fallback=None,
                  tasks=None, task_timeout=TASK_TIMEOUT, task_result_ttl=TASK_RESULT_TTL,
                  task_poll=TASK_POLL, task_workers=TASK_WORKERS, max_tasks=MAX_TASKS,
-                 task_owner=None):
+                 task_owner=None, secret=None, ask_ttl=ASK_TTL):
         if legacy not in (None, "stateless"):
             raise ValueError('legacy must be None or "stateless"')
         if path and not str(path).startswith("/"):
@@ -806,6 +1126,21 @@ class _Core:
         self._aux = _Pool(max(2, workers // 4), "micromcp-aux")
         self._init_tasks(tasks, task_timeout, task_result_ttl, task_poll, task_workers,
                          max_tasks, task_owner)
+        self._init_ask(secret, ask_ttl)
+
+    def _init_ask(self, secret, ttl):
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
+                or not 0 < ttl < float("inf"):
+            raise ValueError("ask_ttl must be a finite number of seconds above 0")
+        self.ask_ttl = float(ttl)
+        self._ask_tokens = None
+        if secret is not None:
+            tok = TaskTokens(secret, salt=_ASK_SALT, max_age=self.ask_ttl)
+            # A requestState comes back inside a request body, beside the
+            # retry's own arguments and answers, so it may use at most half
+            # of `max_body`; one larger is neither issued nor read.
+            tok._limit = self.max_body // 2
+            self._ask_tokens = tok
 
     def _init_tasks(self, store, timeout, result_ttl, poll, workers, max_tasks, owner):
         if store is not None and not isinstance(store, TaskStore):
@@ -1374,6 +1709,12 @@ class _Core:
             value = await self._invoke(entry, kwargs, pool)
         except Error:
             raise                      # transport-level answers (503 busy) keep their status
+        except CannotAsk as exc:
+            # Inline (no task pool) and with a capability to name: -32021.
+            # In a task, or of the 2025 era, it is the handler's failure.
+            if pool is None and exc.required:
+                raise _needs_capability(exc) from None
+            return _error_result(str(exc))
         except Exception as exc:
             return _error_result(str(exc))
         return self._shape(entry, value)
@@ -1420,10 +1761,20 @@ class _Core:
         return self._complete(_error_result(text))
 
     async def _dispatch(self, method, params, principal, emit=None, stop=None, bound=None,
-                        era="modern"):
-        """Async so handlers may be `async def`. Sync handlers run on the pool."""
+                        era="modern", answers=None):
+        """Async so handlers may be `async def`. Sync handlers run on the pool.
+        `answers` are the ones a retry brought (see `_carried`)."""
         m = self.mcp
         run = self._invoke
+
+        def asker():
+            """What carries this call's questions: MRTR rounds."""
+            if era != "modern":
+                return _NoAsk("a 2025-era request cannot be asked a question: that era asked "
+                              "over a session this server does not keep")
+            caps = (params.get("_meta") or {}).get(META_CAPS)
+            return _InlineAsk(caps if isinstance(caps, dict) else {},
+                              self._ask_tokens is not None, answers or {})
 
         async def public(entries):
             out = []
@@ -1436,7 +1787,7 @@ class _Core:
                 out.append(item)
             return out
 
-        def inject(entry, kwargs, ctx=None):
+        def inject(entry, kwargs, ctx=None, ask=None):
             if entry["_principal"]:
                 kwargs[entry["_principal"]] = principal
             if entry["_context"]:
@@ -1445,7 +1796,7 @@ class _Core:
                 # level; a 2025-era request has no such field and gets them all.
                 level = meta.get(META_LOG) or (None if era == "modern" else LOG_LEVELS[0])
                 kwargs[entry["_context"]] = ctx or Context(emit, meta.get("progressToken"), stop,
-                                                           meta, log_level=level)
+                                                           meta, log_level=level, asker=ask)
 
         if method == "server/discover":
             # Era negotiation. A modern client probes this FIRST; answering it
@@ -1513,8 +1864,13 @@ class _Core:
                     # without the extension.
                 elif mode == "required":
                     raise _needs_tasks()
-            inject(entry, kwargs)
-            return await self._tool_result(entry, kwargs)
+            ask = asker()
+            inject(entry, kwargs, ask=ask)
+            try:
+                return await self._tool_result(entry, kwargs)
+            except _AskStop as halt:
+                return await self._input_required(halt, ask, method, params, principal,
+                                                  f"tool {name!r}")
 
         if method == "resources/read":
             uri = params.get("uri") or ""
@@ -1543,11 +1899,20 @@ class _Core:
                     await _allowed(first, principal, strict=True)
                 raise _ResourceNotFound(uri)
             kwargs = m.coerce_params(entry, uri, raw)   # after the guard: -32602 reveals it
-            inject(entry, kwargs)
+            ask = asker()
+            inject(entry, kwargs, ask=ask)
             try:
                 value = await run(entry, kwargs)
+            except _AskStop as halt:
+                return await self._input_required(halt, ask, method, params, principal,
+                                                  f"resource {uri!r}")
             except Error:
                 raise
+            except CannotAsk as exc:
+                if exc.required:
+                    raise _needs_capability(exc) from None
+                log.info("resource handler for %r could not ask: %s", uri, exc)
+                raise Error(INTERNAL_ERROR, "resource handler failed", 500) from None
             except Exception:
                 log.exception("resource handler for %r failed", uri)
                 raise Error(INTERNAL_ERROR, "resource handler failed", 500) from None
@@ -1578,7 +1943,8 @@ class _Core:
                 except ValueError as exc:
                     raise Error(INVALID_PARAMS,
                                 f"prompt {name!r}: argument {k!r}: {exc}") from None
-            inject(entry, args)
+            ask = asker()
+            inject(entry, args, ask=ask)
             try:
                 inspect.signature(entry["_fn"]).bind(**args)
             except TypeError as exc:
@@ -1586,8 +1952,16 @@ class _Core:
                             f"invalid arguments for prompt {name!r}: {exc}") from None
             try:
                 out = await run(entry, args)
+            except _AskStop as halt:
+                return await self._input_required(halt, ask, method, params, principal,
+                                                  f"prompt {name!r}")
             except Error:
                 raise
+            except CannotAsk as exc:
+                if exc.required:
+                    raise _needs_capability(exc) from None
+                log.info("prompt handler for %r could not ask: %s", name, exc)
+                raise Error(INTERNAL_ERROR, "prompt handler failed", 500) from None
             except Exception:
                 log.exception("prompt handler for %r failed", name)
                 raise Error(INTERNAL_ERROR, "prompt handler failed", 500) from None
@@ -1836,6 +2210,9 @@ class _Core:
             out["result"] = rec.result
         if detailed and rec.status == "failed" and rec.error is not None:
             out["error"] = rec.error
+        if rec.status == "input_required":
+            # Required of every input_required Task, poll or notification.
+            out["inputRequests"] = rec.input_requests or {}
         return out
 
     async def _creator(self, name, principal):
@@ -1876,9 +2253,10 @@ class _Core:
                              heartbeat=now)
             await self._sc(store, "create", rec)
             loop = asyncio.get_running_loop()
-            run = _TaskRun(self, store, rec.task_id, name, loop)
-            inject(entry, kwargs, Context(None, None, run.stop, params.get("_meta"),
-                                          task_id=rec.task_id, status=run.status))
+            meta = params.get("_meta") or {}
+            run = _TaskRun(self, store, rec.task_id, name, loop, meta.get(META_CAPS))
+            inject(entry, kwargs, Context(None, None, run.stop, meta, task_id=rec.task_id,
+                                          status=run.status, asker=run))
             with self._task_lock:
                 self._runs[rec.task_id] = run
             # The arguments live only in this coroutine, never in the store.
@@ -1905,6 +2283,10 @@ class _Core:
                 status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "task timed out")
             except asyncio.CancelledError:
                 status, fields["message"] = "cancelled", "Cancelled"
+            except _AskStop:
+                # A sync handler woken from ask_sync by a cancel that reached
+                # its thread before the loop: the same end, by another route.
+                status, fields["message"] = "cancelled", "Cancelled"
             except Error as e:
                 status, fields["error"] = "failed", _rpc_error(e.code, e.message, e.data)
             except Exception:
@@ -1928,7 +2310,7 @@ class _Core:
                         INTERNAL_ERROR, "task result is too large" if size else "Internal error")
                 else:
                     status, fields["result"] = "completed", result
-            run.stop.set()                   # an abandoned sync handler sees ctx.cancelled
+            run.halt()                       # an abandoned sync handler sees ctx.cancelled
             pending = run.end()
             if "error" in fields:
                 fields["message"] = fields["error"]["message"]
@@ -1936,14 +2318,14 @@ class _Core:
                 fields["message"] = pending
             now = time.time()
             try:
-                await self._sc(store, "transition", run.task_id, now, expect="working",
+                await self._sc(store, "transition", run.task_id, now, expect=_TASK_RUNNING,
                                status=status, expires=now + self.task_result_ttl, wait=True,
                                **fields)
             except Exception:
                 log.exception("could not record the end of a task for tool %r", name)
             log.debug("task %s ended %s", run.task_id, status)
         finally:
-            run.stop.set()
+            run.halt()
             run.end()
             with self._task_lock:
                 if self._runs.get(run.task_id) is run:
@@ -1969,7 +2351,7 @@ class _Core:
                 raise Error(INVALID_PARAMS, "Task not found")
             if method == "tasks/get":
                 return self._task_wire(rec, "complete", detailed=True)
-            if method == "tasks/cancel" and rec.status == "working":
+            if method == "tasks/cancel" and rec.status in _TASK_RUNNING:
                 try:
                     await self._runner_call(runner.cancel, self, rec, now)
                 except _RunnerFailed:
@@ -1988,8 +2370,15 @@ class _Core:
             return self._task_wire(rec, "complete", detailed=True)
         if method == "tasks/cancel" and await self._sc(store, "request_cancel", rec.task_id, now):
             self._cancel_run(rec.task_id)
-        # tasks/update: no task here ever asks for input, so no key is ever
-        # outstanding, and the spec says to ignore answers to such keys.
+        if method == "tasks/update":
+            # Only the process running the task can hand its handler the
+            # answers. A task that is not waiting, or not running here, has
+            # no outstanding key, and the spec says to ignore answers to such
+            # keys: acknowledged either way.
+            with self._task_lock:
+                run = self._runs.get(rec.task_id)
+            if run is not None:
+                await run.deliver(params["inputResponses"])
         return {}
 
     def _cancel_run(self, task_id):
@@ -1999,9 +2388,11 @@ class _Core:
         with self._task_lock:
             run = self._runs.get(task_id)
         if run is not None:
-            run.stop.set()
+            # The coroutine first, then the thread: a sync handler woken from
+            # ask_sync must find its task already being cancelled.
             if run.handle is not None:
                 _call_on(run.loop, run.handle.cancel)
+            run.halt()
 
     def _close_tasks(self):
         """Fail every task still running here (see `close`)."""
@@ -2015,7 +2406,7 @@ class _Core:
             run.stop.set()
             run.end()
             try:
-                run.store.transition(run.task_id, now, expect="working", status="failed",
+                run.store.transition(run.task_id, now, expect=_TASK_RUNNING, status="failed",
                                      message="server shut down",
                                      error=_rpc_error(INTERNAL_ERROR, "server shut down"),
                                      expires=now + self.task_result_ttl)
@@ -2023,6 +2414,7 @@ class _Core:
                 log.exception("could not fail a task for tool %r at shutdown", run.tool)
             if run.handle is not None:
                 _call_on(run.loop, run.handle.cancel)
+            run.halt()
 
     # -- one request, start to finish -------------------------------------
     async def prepare(self, http_method, headers, raw):
@@ -2091,6 +2483,11 @@ class _Core:
                     await self._authenticate(headers)
                 raise
             principal = await self._authenticate(headers) if self.authenticate else None
+            # A retry's answers are checked before anything else about the
+            # call, whether or not its target exists, so a bad requestState
+            # answers alike for a hidden, a missing, and a visible tool.
+            answers = (await self._carried(method, params, principal)
+                       if era == "modern" and method in _ASK_METHODS else None)
             bound = (await self._bind_call(params, principal, big)
                      if method == "tools/call" else None)
         except Error as e:            # an auth error names the era the request was served in
@@ -2099,7 +2496,95 @@ class _Core:
             log.exception("request preparation failed")
             return _err(200 if era == "legacy" else 500, rid, INTERNAL_ERROR,
                         "Internal error"), None
-        return None, (method, params, principal, rid, bound, era)
+        return None, (method, params, principal, rid, bound, era, answers)
+
+    async def _carried(self, method, params, principal):
+        """The answers a request brings, checked before its handler runs
+        (2.2 of docs/design/ask.md): `requestState` first, which must verify,
+        then `inputResponses`, which must be an object of objects. Returns
+        key -> raw response; the state's answers win over a resent one, as
+        they were already found usable. Whether a response answers its
+        question is judged only when the handler asks it."""
+        state = await self._read_state(method, params, principal) \
+            if "requestState" in params else {}
+        responses = params.get("inputResponses", {})
+        if not isinstance(responses, dict) or not all(isinstance(v, dict)
+                                                       for v in responses.values()):
+            raise Error(INVALID_PARAMS, "params.inputResponses must be an object of objects")
+        return {**responses, **state}
+
+    async def _read_state(self, method, params, principal) -> dict:
+        """The answers a `requestState` carries, or -32602 with the one fixed
+        message whatever is wrong: the reason goes to the debug log only (it
+        is about a token the caller holds, which is never logged)."""
+        def refused(why):
+            log.debug("requestState refused for %s: %s", method, why)
+            return Error(INVALID_PARAMS, _STATE_REFUSED)
+
+        token = params["requestState"]
+        if not isinstance(token, str):
+            raise refused("not a string")
+        if self._ask_tokens is None:
+            raise refused("this server has no secret=, so it issues none")
+        got = self._ask_tokens.read(token, time.time())
+        if got is None:
+            raise refused("not signed here, altered, too long, or expired")
+        p = got[0]
+        r = p.get("r")
+        if set(p) != {"m", "t", "a", "o", "r"} or not isinstance(r, dict) \
+                or not all(isinstance(v, dict) for v in r.values()):
+            raise refused("not the shape this server issues")
+        if p["m"] != method or p["t"] != _ask_target(method, params):
+            raise refused("issued for another method or target")
+        if p["a"] != _ask_digest(method, params):
+            raise refused("issued for other arguments")
+        if p["o"] != await self._ask_owner(principal, method):
+            raise refused("issued to another principal")
+        return r
+
+    async def _ask_owner(self, principal, what):
+        """The owner key a requestState is bound to, derived as for a task;
+        a principal with no derivable key is the same logged 500."""
+        try:
+            return await self._owner_of(principal)
+        except LookupError:
+            log.error("%s: cannot bind a requestState to this principal: it has no 'sub', or "
+                      "task_owner returned no key. Pass task_owner= to the server to say "
+                      "which key identifies a caller", what)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+        except Exception:
+            log.exception("%s: task_owner raised", what)
+            raise Error(INTERNAL_ERROR, "Internal error", 500) from None
+
+    async def _input_required(self, halt, ask, method, params, principal, what):
+        """What a handler that stopped at an unanswered question answers
+        (2.1 of docs/design/ask.md): the questions, and a requestState
+        carrying the answers this run used, bound to this request and caller.
+        A question on a server with no `secret=` is a configuration error: a
+        logged 500."""
+        if halt.reason != "input" or self._ask_tokens is None:
+            log.error("%s asked the user a question, but this server was built without "
+                      "secret=, so it cannot carry the answers between rounds: answered 500. "
+                      "Pass secret= (at least 32 bytes, the same on every worker) to the "
+                      "server; `python -m micromcp secret` prints one", what)
+            raise Error(INTERNAL_ERROR, "Internal error", 500)
+        payload = {"m": method, "t": _ask_target(method, params),
+                   "a": _ask_digest(method, params),
+                   "o": await self._ask_owner(principal, what), "r": ask.kept}
+        try:
+            state = self._ask_tokens.issue(payload, time.time())
+        except ValueError:
+            # Text UTF-8 cannot carry (a lone surrogate the JSON parser let
+            # through) in an answer: the client's answers, the client's error.
+            raise Error(INVALID_PARAMS, "The input responses cannot be carried") from None
+        if len(state) > self._ask_tokens._limit:
+            # The client's own answers are what is too large: its error.
+            log.warning("%s: the answers to carry make a requestState of %d characters, over "
+                        "the cap of %d (max_body // 2): refused", what, len(state),
+                        self._ask_tokens._limit)
+            raise Error(INVALID_PARAMS, "The input responses are too large to carry")
+        return _InputRequired(resultType="input_required", inputRequests=halt.requests,
+                              requestState=state)
 
     async def _authenticate(self, headers):
         """The principal `authenticate` returns; an `Error` it raises or returns
@@ -2158,6 +2643,7 @@ class _Core:
         """Dispatch a prepared request. Returns (status_code, payload)."""
         method, params, principal, rid, bound, *rest = req
         era = rest[0] if rest else "modern"
+        answers = rest[1] if len(rest) > 1 else None
         try:
             if era == "legacy":
                 if method in HANDSHAKE_METHODS:
@@ -2190,9 +2676,11 @@ class _Core:
                     raise _needs_tasks()     # the spec's MUST, tasks served here or not
                 result = await self._listen(rid, emit)
             else:
-                result = await self._dispatch(method, params, principal, emit, stop, bound)
-            if isinstance(result, _TaskShape):
-                # A task names its own resultType, and its ttlMs is its lifetime.
+                result = await self._dispatch(method, params, principal, emit, stop, bound,
+                                              answers=answers)
+            if isinstance(result, (_TaskShape, _InputRequired)):
+                # A task names its own resultType, and its ttlMs is its lifetime;
+                # an InputRequiredResult has exactly its own fields.
                 result = {**result, "_meta": {META_SERVER: self.mcp.server_info()}}
             else:
                 result = self._complete(result)

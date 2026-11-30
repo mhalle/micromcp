@@ -70,7 +70,7 @@ check("a fresh interpreter: CeleryTasks there, celery not imported", proc.stdout
       "CeleryTasks False")
 proc = subprocess.run([sys.executable, "-c", "import sys; sys.modules['celery'] = None; "
                        "from micromcp import CeleryTasks; "
-                       "print(CeleryTasks(secret='x' * 16).terminate)"],
+                       "print(CeleryTasks(secret='x' * 32).terminate)"],
                       capture_output=True, text=True, cwd=HERE, env={**os.environ})
 check("with Celery unimportable: CeleryTasks imports and constructs", proc.stdout.strip(),
       "False")
@@ -82,7 +82,7 @@ app.conf.task_track_started = True          # so a running job reads STARTED
 app.conf.broker_transport_options = {"polling_interval": 0.02}   # memory broker: poll fast
 nobackend = Celery("nobackend", broker="memory://")
 
-SECRET_KEY = "a-test-secret-that-is-long-enough"
+SECRET_KEY = "a-test-secret-that-is-long-enough-for-hmac"
 SECRET = "s3cr3t-detail-only-the-server-knows"
 GATE = threading.Event()                    # replaced per suite; hold() waits on it
 
@@ -209,11 +209,11 @@ _backend_cls.get_task_meta = flaky_meta
 print("CeleryTasks() options are checked")
 check("secret= is required", raises(lambda: CeleryTasks(), TypeError), "TypeError")
 check("secret=None refused", raises(lambda: CeleryTasks(secret=None), ValueError), "ValueError")
-for bad in ("short", b"", "", 12345):
+for bad in ("short", b"", "", 12345, "x" * 31):
     check(f"secret={bad!r} refused", refused(lambda b=bad: CeleryTasks(secret=b)), True)
 check("secret as bytes, and a list of secrets, accepted",
-      (refused(lambda: CeleryTasks(secret=b"b" * 16)),
-       refused(lambda: CeleryTasks(secret=["n" * 16, "o" * 16]))), (False, False))
+      (refused(lambda: CeleryTasks(secret=b"b" * 32)),
+       refused(lambda: CeleryTasks(secret=["n" * 32, "o" * 32]))), (False, False))
 check("terminate must be a bool", raises(lambda: CeleryTasks(secret=SECRET_KEY, terminate=1),
                                          TypeError), "TypeError")
 check("terminate defaults to False", CeleryTasks(secret=SECRET_KEY).terminate, False)
@@ -626,7 +626,7 @@ def suite(kind, make):
     tampered = tid[:i] + ("A" if tid[i] != "A" else "B") + tid[i + 1:]
     check(T + "tampered: not found", error(get(c, tampered)), NOT_FOUND)
     check(T + "garbage: not found", error(get(c, "x" * 43)), NOT_FOUND)
-    other = TaskTokens("another-secret-long-enough").issue(payload(tid), time.time())
+    other = TaskTokens("another-secret-long-enough-for-hmac-use").issue(payload(tid), time.time())
     check(T + "signed with another secret: not found", error(get(c, other)), NOT_FOUND)
     salted = TaskTokens(SECRET_KEY, salt="another.salt").issue(payload(tid), time.time())
     check(T + "signed under another salt: not found", error(get(c, salted)), NOT_FOUND)

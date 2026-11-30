@@ -54,8 +54,8 @@ INVALID_PARAMS, MISSING_CAPABILITY = -32602, -32021
 AUTO = object()
 TERMINAL = ("completed", "failed", "cancelled")
 MARKER = "SEKRIT-" + uuid.uuid4().hex          # must never reach a client
-SECRET = "s" * 16 + "-queues-wire"
-OTHER = "o" * 16 + "-queues-wire"
+SECRET = "s" * 32 + "-queues-wire"
+OTHER = "o" * 32 + "-queues-wire"
 DAY = 86400.0
 
 OK = FAIL = 0
@@ -458,7 +458,7 @@ def a_ctor(kind):
         ("a 15-byte bytes secret", (b"k" * 15,), {}),
         ("an empty str secret", ("",), {}),
         ("an empty list", ([],), {}),
-        ("a list holding one short secret", (["k" * 16, "short"],), {}),
+        ("a list holding one short secret", (["k" * 32, "short"],), {}),
         ("an int secret", (12345678901234567890,), {}),
         ("None as the secret", (None,), {}),
         ("a list holding an int", ([12345678901234567890],), {}),
@@ -474,18 +474,18 @@ def a_ctor(kind):
         e = raises(TaskTokens, SECRET, **kw)
         info(f"{label}: {'refused (' + type(e).__name__ + ')' if e else 'accepted'}"
              " (the design does not say)")
-    for label, s in [("a 16-byte str", "k" * 16), ("16 bytes", b"k" * 16),
-                     ("a list of str and bytes", ["k" * 16, b"j" * 16]),
-                     ("a tuple? no: a one-item list", ["k" * 16])]:
+    for label, s in [("a 32-byte str", "k" * 32), ("32 bytes", b"k" * 32),
+                     ("a list of str and bytes", ["k" * 32, b"j" * 32]),
+                     ("a tuple? no: a one-item list", ["k" * 32])]:
         e = raises(TaskTokens, s)
         check(f"accepted: {label}", e, None)
-    a, b = TaskTokens("k" * 16), TaskTokens(b"k" * 16)
+    a, b = TaskTokens("k" * 32), TaskTokens(b"k" * 32)
     p = {"j": "1"}
     check("str and bytes secrets both work", (a.read(a.issue(p, T0), T0), b.read(b.issue(p, T0), T0)),
           ((p, T0), (p, T0)))
     check("ASSUMPTION: a str secret is its UTF-8 bytes (str and bytes forms interoperate)",
           b.read(a.issue(p, T0), T0), (p, T0))
-    c = TaskTokens("k" * 16, salt="micromcp.tasks", max_age=DAY)
+    c = TaskTokens("k" * 32, salt="micromcp.tasks", max_age=DAY)
     check("the defaults are salt='micromcp.tasks', max_age=86400",
           (c.read(a.issue(p, T0), T0 + DAY - 1), a.read(c.issue(p, T0), T0 + DAY)),
           ((p, T0), None))
@@ -493,7 +493,7 @@ def a_ctor(kind):
 
 @section("A3. TaskTokens: rotation and salts", kinds=("unit",))
 def a_rotation(kind):
-    new, old = "n" * 16 + "-new", "o" * 16 + "-old"
+    new, old = "n" * 32 + "-new", "o" * 32 + "-old"
     p = {"j": "job", "o": None, "t": "x"}
     old_tok = TaskTokens(old).issue(p, T0)
     both = TaskTokens([new, old])
@@ -1214,7 +1214,7 @@ def b_secrets(kind):
     check("secret=None with no secrets() override fails clearly", where is not None, True)
     info(f"it fails at: {where}")
 
-    new, old = "n" * 16 + "-rotated", "o" * 16 + "-retired"
+    new, old = "n" * 32 + "-rotated", "o" * 32 + "-retired"
     jobs = {}
     m_old, r_old, _ = fake_mcp(runner=FakeQueue(secret=old, jobs=jobs))
     m_new, r_new, _ = fake_mcp(runner=SecretFake([new, old], jobs=jobs))
@@ -1250,7 +1250,7 @@ CEL = {}
 GATES = {}
 RAN = set()
 PUBLISHED = []                       # (task name, job id, kwargs) from after_task_publish
-CSECRET = "c" * 16 + "-celery-wire"
+CSECRET = "c" * 32 + "-celery-wire"
 
 
 def gate(k):

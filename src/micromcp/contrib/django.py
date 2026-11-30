@@ -116,7 +116,9 @@ class DjangoTasks(QueueRunner):
     secret    the signing secret(s), as for TaskTokens; None (the default)
               signs with Django's SECRET_KEY and also verifies with
               SECRET_KEY_FALLBACKS, read when first needed, so rotating the
-              key the Django way keeps issued tasks readable
+              key the Django way keeps issued tasks readable. Each must be at
+              least 32 bytes (Django's generated keys are 50): a shorter one
+              fails the first task request with a logged 500
     max_age   seconds a task is reachable after it is created (its `ttlMs`)
     salt      separates these tokens from other uses of the secret; change it
               to invalidate every token issued

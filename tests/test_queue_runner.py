@@ -94,13 +94,13 @@ def b64e(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-SECRET = "a-test-secret-of-plenty-bytes"
+SECRET = "a-test-secret-of-plenty-of-bytes-for-hmac"
 OLD = "the-old-secret-being-rotated-out"
 
 # ═════════════════════════════════════════════════════════════════════════════
 print("TaskTokens: arguments are checked")
-for bad in ("short", b"fifteen-bytes!!", "", [], (), ["x" * 16, "short"], 12345678901234567890,
-            None, ["x" * 16, None], "\udcff" * 20):
+for bad in ("short", b"fifteen-bytes!!", "x" * 31, b"y" * 31, "é" * 15, "", [], (),
+            ["x" * 32, "short"], 12345678901234567890, None, ["x" * 32, None], "\udcff" * 40):
     check(f"secret={bad!r:.40} refused", raises(lambda b=bad: TaskTokens(b), ValueError),
           "ValueError")
 for bad in ("", 3, None, b"salt", "\udcff"):
@@ -109,9 +109,9 @@ for bad in ("", 3, None, b"salt", "\udcff"):
 for bad in (0, -1, float("inf"), float("nan"), True, "60", None):
     check(f"max_age={bad!r} refused",
           raises(lambda b=bad: TaskTokens(SECRET, max_age=b), ValueError), "ValueError")
-check("16 bytes, bytes, a list, a tuple, and a 16-byte multibyte str are fine",
+check("32 bytes, bytes, a list, a tuple, and a 32-byte multibyte str are fine",
       [type(TaskTokens(s)).__name__ for s in
-       ("x" * 16, b"y" * 16, ["x" * 16, b"z" * 30], ("x" * 16,), "é" * 8)], ["TaskTokens"] * 5)
+       ("x" * 32, b"y" * 32, ["x" * 32, b"z" * 40], ("x" * 32,), "é" * 16)], ["TaskTokens"] * 5)
 t = TaskTokens(SECRET)
 check("defaults", (t.salt, t.max_age), ("micromcp.tasks", 86400.0))
 check("issue refuses a payload that is not a dict", raises(lambda: t.issue([1], 1.0), TypeError),
@@ -651,7 +651,7 @@ def suite(kind, make):
     q.calls[:] = []
     other_salt = TaskTokens(SECRET, salt="another.salt").issue(
         {"j": pay["j"], "o": None, "t": "add"}, time.time())
-    other_secret = TaskTokens("some-other-secret-entirely").issue(
+    other_secret = TaskTokens("some-other-secret-entirely-not-ours").issue(
         {"j": pay["j"], "o": None, "t": "add"}, time.time())
     ghost = q._tokens().issue({"j": pay["j"], "o": None, "t": "ghost"}, time.time())
     shapes = [q._tokens().issue(p, time.time()) for p in (

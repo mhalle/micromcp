@@ -37,6 +37,8 @@ SUITES = [
     ("test_queue_runner.py", ["unit"], 120),
     ("test_celery_tasks.py", ["unit"], 180),
     ("test_queues_wire.py", ["unit"], 180),
+    ("test_ask.py", ["unit"], 120),
+    ("test_ask_wire.py", ["unit"], 120),
     ("conform.py", ["conform"], 60),
     ("interop.py", ["interop", "server"], 120),
     ("test_asgi.py", ["interop", "server"], 180),

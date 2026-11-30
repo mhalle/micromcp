@@ -215,11 +215,11 @@ for bad in ("", 3, None, b"salt"):
 check("defaults", (DjangoTasks().max_age, DjangoTasks().salt), (86400.0, "micromcp.tasks"))
 check("a DjangoTasks is a TaskRunner", isinstance(DjangoTasks(), TaskRunner), True)
 check("  and a QueueRunner (13.4)", isinstance(DjangoTasks(), QueueRunner), True)
-for bad in ("short", b"", [], ["x" * 16, "short"], 1234567890123456789):
+for bad in ("short", b"", [], ["x" * 32, "short"], 1234567890123456789, "x" * 31):
     check(f"secret={bad!r} refused", raises(lambda b=bad: DjangoTasks(secret=b), ValueError),
           "ValueError")
-check("secret= of 16 bytes, or a list of them, is fine",
-      [type(DjangoTasks(secret=s)).__name__ for s in ("x" * 16, b"y" * 16, ["x" * 16, "y" * 20])],
+check("secret= of 32 bytes, or a list of them, is fine",
+      [type(DjangoTasks(secret=s)).__name__ for s in ("x" * 32, b"y" * 32, ["x" * 32, "y" * 40])],
       ["DjangoTasks"] * 3)
 
 
@@ -640,7 +640,7 @@ check("once the backend is back the same ID completes", (g["status"], g.get("sta
       ("completed", None))
 
 print("secret=: tokens signed with the given secret, not SECRET_KEY")
-SECRET2 = "another-secret-given-explicitly"
+SECRET2 = "another-secret-given-explicitly-here"
 sm, sj = MCP("explicit", "1"), DjangoTasks(secret=SECRET2)
 sj.tool(sm)(build_report)
 sc = WsgiClient(Server(sm))
@@ -651,7 +651,7 @@ check("  and not under SECRET_KEY", TOKENS.read(ht, time.time()), None)
 check("that server reads its own", result(get(sc, ht)).get("status"), "working")
 check("a SECRET_KEY-signed ID (the default server's) is not found there",
       error(get(sc, h["taskId"])), NOT_FOUND)
-listed = DjangoTasks(secret=["the-new-secret-sixteen", SECRET2])
+listed = DjangoTasks(secret=["the-new-secret-now-thirty-two-bytes", SECRET2])
 lm = MCP("listed", "1")
 listed.tool(lm)(build_report)
 lc = WsgiClient(Server(lm))
@@ -659,7 +659,7 @@ check("secret=[new, old]: an ID signed with the old one still reads",
       result(get(lc, ht)).get("status"), "working")
 hn = call(lc, "build_report", {"account": 22})["taskId"]
 check("  a new one is signed with the first",
-      (TaskTokens("the-new-secret-sixteen").read(hn, time.time()) is not None,
+      (TaskTokens("the-new-secret-now-thirty-two-bytes").read(hn, time.time()) is not None,
        TaskTokens(SECRET2).read(hn, time.time())), (True, None))
 
 print("secret=None: SECRET_KEY signs, SECRET_KEY_FALLBACKS verify, read on first use")

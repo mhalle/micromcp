@@ -135,9 +135,11 @@ pass on both transports.
   task states; a `lookup` that raises or answers an unknown state is logged
   and the task reads `working`, "status unavailable". The task ID is a
   `TaskTokens` token (HMAC-SHA256, `<body>.<signature>` in base64url) over
-  the job ID, owner key, and tool, so no store is kept: `secret` (16 bytes
-  or more, or a list for rotation), `salt=`, `max_age=`; read in constant
-  time, and never raising on a bad token.
+  the job ID, owner key, and tool, so no store is kept: `secret` (32 bytes
+  or more, matching the official SDKs, or a list for rotation; the same for
+  `DjangoTasks(secret=)`, whose default `SECRET_KEY` must be as long, and
+  `CeleryTasks(secret=)`), `salt=`, `max_age=`; read in constant time, and
+  never raising on a bad token.
 - **`DjangoTasks`** (importable from `micromcp`; Django imported lazily), a
   `QueueRunner`: `@jobs.tool(mcp)` above Django 6.0's `@task` enqueues calls
   on the task's backend and reads results back by a signed task ID, with no
@@ -152,6 +154,59 @@ pass on both transports.
   `ignore_result`, runs calls inline. `tasks/cancel` revokes the job
   (`terminate=True` to stop a running one). A failed job completes as
   `isError` naming only the exception class.
+
+### Asking the user (elicitation)
+Design: `docs/design/ask.md`.
+- **A secret generator:** `python -m micromcp secret` prints a fresh secret
+  for `Server(secret=...)` or `CeleryTasks(secret=...)`, and
+  `micromcp.new_secret()` returns one. Make it once and give every worker the
+  same one; a too-short secret's error names the command.
+- **`ctx.ask(message, fields)`**, `ctx.ask_url(message, url)`, and
+  `ctx.ask_all(*questions)` (with `ask_sync`, `ask_url_sync`, and
+  `ask_all_sync` for `def` handlers) put a question to the user and return an
+  `Answer` (`action`, `accepted`/`declined`/`cancelled`, `content`,
+  `answer["field"]`, `answer.get`). `fields` is a dict of field name to type,
+  a `TypedDict` or dataclass, or a ready JSON Schema, limited to the flat form
+  the specification allows; anything else is a `ValueError`. Accepted content
+  is converted to the declared types. New public names `question`,
+  `url_question`, `input_request` (raw `sampling/createMessage` and
+  `roots/list` requests, which the specification deprecates), `Answer`, and
+  `CannotAsk`.
+- **In an ordinary call** (`tools/call`, `prompts/get`, `resources/read`),
+  carried by Multi Round-Trip Requests: the server answers `resultType:
+  "input_required"` with `inputRequests` and a `requestState`, and the
+  handler runs again from the top when the client retries with
+  `inputResponses`. **Code before an `ask` must have no side effects.** The
+  server keeps nothing between rounds: `requestState` carries the answers,
+  signed with `TaskTokens` and bound to the method, the target, a digest of
+  the arguments, and the caller. Any state that fails is `-32602` "Invalid or
+  expired requestState" under `400` (the reason at debug only); unusable
+  answers are asked again. New server options `secret=` (required for
+  questions outside a task; no generated default) and `ask_ttl=` (600 s), and
+  constant `ASK_TTL`. A `requestState` is capped at `max_body // 2`.
+- **In a task**, the handler waits instead: the task is `input_required` with
+  its `inputRequests` on `tasks/get` until `tasks/update` answers them
+  (partial answers allowed), then `working` again. Keys are unique over the
+  task's life; `tasks/cancel` and `task_timeout` apply while it waits; a sync
+  handler's thread blocks until the answer, the cancel, or the timeout, and
+  is then returned to its pool.
+- `ctx.can_ask` / `ctx.can_ask_url` say whether a question can reach the
+  caller: a 2026-07-28 request whose client declared `elicitation` (URL mode,
+  `sampling`, `roots` as needed), on a server that can carry it. Otherwise
+  `ask` raises `CannotAsk`. Uncaught in an ordinary 2026-07-28 call it is
+  answered `-32021` (`400`) naming the missing capability, as the
+  specification requires; in a task or a 2025-era call it is the handler's
+  failure. In an ordinary call on a server without `secret=`, asking is a
+  logged `500`.
+- **Store interface change** (`TaskStore`): `TASK_STATUSES` gains
+  `input_required` (not terminal); `TaskRecord.input_requests`;
+  `transition(..., input_requests=)` stores the questions on entering
+  `input_required` and clears them on any other transition, and its `expect`
+  may be a tuple of statuses; `set_message`, `request_cancel`, and
+  `heartbeat` apply to `input_required` tasks too. The store conformance
+  suite checks all of it. **Behavior change** for a custom store.
+- **`TaskTokens` secrets must be at least 32 bytes** (they were 16).
+  **Behavior change.**
 
 ## 0.3.1 — 2026-11-17
 

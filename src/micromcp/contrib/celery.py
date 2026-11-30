@@ -34,14 +34,15 @@ class CeleryTasks(QueueRunner):
     runs nothing and any web worker can answer. Experimental; see section
     13.5 of docs/design/tasks.md.
 
-        jobs = CeleryTasks(secret="at least 16 bytes of secret")
+        jobs = CeleryTasks(secret=os.environ["MCP_TASK_SECRET"])   # 32+ bytes
 
         @jobs.tool(mcp)
         @app.task
         def build_report(account: int, fmt: str = "pdf") -> dict: ...
 
     secret     signs the task IDs (required: Celery has no secret of its own);
-               a str or bytes of at least 16 bytes, or a list to rotate
+               a str or bytes of at least 32 bytes, or a list to rotate;
+               the same on every web worker, so any of them can read an ID
     terminate  `tasks/cancel` revokes with terminate=True, so a job already
                running is killed, not only a queued one dropped
     salt, max_age  as for QueueRunner: the signing salt, and how long a task
