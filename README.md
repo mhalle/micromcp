@@ -666,8 +666,9 @@ OAuth authorization server. The initialize-handshake era is refused by
 default and served per request, without sessions, with `legacy="stateless"`.
 
 Requests without an `id` (JSON-RPC notifications) pass the Origin, Host, and
-Content-Type checks, are acknowledged with `202`, and are never dispatched. Bodies that are not a single JSON-RPC object, including
-batch arrays, are `400` / `-32600`; a repeated `Mcp-*` routing header is
+Content-Type checks, are acknowledged with `202`, and are never dispatched. Bodies that are not a single JSON-RPC 2.0 object, including
+batch arrays, `{}`, and a message whose `jsonrpc` is not `"2.0"`, are `400` / `-32600` (an empty body is `-32700`). An error whose
+request `id` could not be read carries no `id` member, since the schema has no null id. Origin and Host refusals are `403` / `-32600`. A repeated `Mcp-*` routing header is
 `-32020` (`Mcp-Method` is compared verbatim; only `Mcp-Name` carries the
 base64 sentinel, decoded exactly as the SDK does), and on WSGI, which folds
 duplicates into one comma-joined value, a comma in `MCP-Protocol-Version`,
@@ -715,9 +716,14 @@ requested `2025-11-25` or `2025-06-18`; anything else, including
 `2025-03-26`, whose batch arrays this server refuses, gets `2025-11-25`), the
 initialized notification is `202`, `ping` is `{}`, results carry no
 `resultType`/`ttlMs`/`cacheScope`, every response (results, errors, and
-SSE streams) names the era served in `MCP-Protocol-Version`, a `-32601`
-travels under `200` because the 2025-era SDK clients read `404` as a
-terminated session, a missing resource is that era's `-32002` (unknown tools
+SSE streams) names the era served in `MCP-Protocol-Version`, an error that
+answers the request itself (an unknown tool or method, a missing resource, a
+handler's own `Error`, an internal error) travels under `200`, because a
+2025-era client reads a JSON-RPC error only from a `200` (the 1.x Python
+client drops its session on any `4xx`/`5xx`) and the reference servers answer
+that era the same way; a refused envelope keeps its `400`, an authorization
+challenge its `401`/`403`, and a busy server its `503`. `logging/setLevel` is
+acknowledged (there is no session to keep a level in). A missing resource is that era's `-32002` (unknown tools
 and prompts are `-32602` in both eras), and GET and DELETE stay `405`. The envelope and the
 `Mcp-Method`/`Mcp-Name` routing headers are not required of such requests,
 but when a legacy request does send them they must agree with the body. Note
@@ -726,8 +732,9 @@ such header at all, so a gateway must deny claim-less POSTs if it relies on
 the header rather than the body. A `Context` tool still streams SSE with its
 progress notifications, but only to a client whose `Accept` names
 `text/event-stream` explicitly. A request that names `2026-07-28` in its
-header or envelope (even with a null value) always takes the modern ladder,
-and `server/discover` then advertises both eras. Verified with the
+header or envelope (even with a null value) always takes the modern ladder;
+`server/discover` lists only `2026-07-28`, the one version an envelope may
+name. Verified with the
 Python `mcp` 2.x client in both `mode="legacy"` and `mode="auto"` (which
 still picks the modern era), the TypeScript SDK 2.0.0 client in its default
 legacy mode, and the Go SDK 1.7.0 client. The default stays refuse: turning

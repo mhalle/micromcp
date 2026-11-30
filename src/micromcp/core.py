@@ -460,6 +460,9 @@ def _loads(raw):
 
 
 _LEGACY_RESOURCE_NOT_FOUND = -32002      # the 2025-11-25 code
+# Errors about the envelope, not the request's own answer: these keep their
+# 4xx for a 2025-era client too (see `_error_reply`).
+_LEGACY_HTTP_CODES = (PARSE_ERROR, INVALID_REQUEST, UNSUPPORTED_VERSION, HEADER_MISMATCH)
 
 
 class _ResourceNotFound(Error):
@@ -689,7 +692,7 @@ class _Core:
         if hosts > 1:
             return _err(400, None, INVALID_REQUEST, "repeated Host header")
         if not self._host_ok(headers):
-            return _err(403, None, HEADER_MISMATCH, "Host not allowed")
+            return _err(403, None, INVALID_REQUEST, "Host not allowed")
         return None
 
     def well_known(self, http_method, path, headers):
@@ -699,7 +702,7 @@ class _Core:
         if self.resource_metadata is None or _norm_path(path) != self.well_known_path:
             return None
         if not self._host_ok(headers):            # DNS-rebinding guard applies here too
-            return _err(403, None, HEADER_MISMATCH, "Host not allowed")
+            return _err(403, None, INVALID_REQUEST, "Host not allowed")
         # Readable from any origin: RFC 9728 clients fetch it cross-site, with
         # no credentials. These win over the endpoint's own CORS answers.
         cors = [("Access-Control-Allow-Origin", "*"),
@@ -781,7 +784,7 @@ class _Core:
         if self.server_card is None or _norm_path(path) != self.card_path:
             return None
         if not self._host_ok(headers):            # DNS-rebinding guard applies here too
-            return _err(403, None, HEADER_MISMATCH, "Host not allowed")
+            return _err(403, None, INVALID_REQUEST, "Host not allowed")
         cors = [("Access-Control-Allow-Origin", "*"),
                 ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
                 ("Access-Control-Allow-Headers", "Content-Type, If-None-Match"),
@@ -852,9 +855,9 @@ class _Core:
     def _validate_http(self, headers):
         """Transport-level rungs that apply to every POST, notifications included."""
         if not self._origin_ok(headers):
-            raise Error(HEADER_MISMATCH, "Origin not allowed", status=403)
+            raise Error(INVALID_REQUEST, "Origin not allowed", status=403)
         if not self._host_ok(headers):
-            raise Error(HEADER_MISMATCH, "Host not allowed", status=403)
+            raise Error(INVALID_REQUEST, "Host not allowed", status=403)
         ctype = headers.get("content-type")
         if ctype and ctype.split(";", 1)[0].strip().lower() != "application/json":
             raise Error(INVALID_REQUEST, "Content-Type must be application/json")
@@ -953,8 +956,12 @@ class _Core:
         return method, params, era
 
     def _validate_modern(self, ver, method, headers, meta):
-        if method in HANDSHAKE_METHODS:
-            # A handshake-era client on the modern ladder. Answer with -32022
+        if method in HANDSHAKE_METHODS and not (meta is not None and META_VER in meta):
+            # A handshake-era client on the modern ladder: it sent no modern
+            # envelope. (A request that does carry the envelope is a modern
+            # one asking for a method this revision does not have; it climbs
+            # the ladder below and is answered 404/-32601 like any other
+            # unknown method, as the transport requires.) Answer with -32022
             # and our version list rather than a header complaint: -32022 is
             # the code a dual-era client reads as "modern peer, renegotiate",
             # which turns a confusing failure into an accurate "no mutually
@@ -974,6 +981,11 @@ class _Core:
         if meta is None:
             raise Error(INVALID_PARAMS,
                         f"params._meta missing {META_VER} and {META_CAPS}")
+        if not isinstance(meta.get(META_VER), str):
+            # A required field is missing (or is not a version at all): the
+            # request is malformed, -32602. With no body value there is
+            # nothing for the header to disagree with, so this is not -32020.
+            raise Error(INVALID_PARAMS, f"request _meta missing {META_VER} (a string)")
         if not ver:
             raise Error(HEADER_MISMATCH, "missing MCP-Protocol-Version header")
         if ver != meta.get(META_VER):
@@ -1101,7 +1113,10 @@ class _Core:
         if method == "server/discover":
             # Era negotiation. A modern client probes this FIRST; answering it
             # is what stops the client falling back to the legacy handshake.
-            out = {"supportedVersions": self._supported(),
+            # Only what an enveloped request may name: a client picks from
+            # this list, and a 2025 version inside the envelope is refused
+            # (that era is reached by dropping the envelope, not by naming it).
+            out = {"supportedVersions": [PROTOCOL],
                    "capabilities": self._capabilities()}
             if m.instructions:
                 out["instructions"] = m.instructions
@@ -1231,6 +1246,18 @@ class _Core:
                 out = [out]
             msgs = out if isinstance(out, list) else [
                 {"role": "user", "content": {"type": "text", "text": str(out)}}]
+            # A handler's messages are checked as a tool's content is: a shape
+            # the schema does not allow is the handler's bug, answered as a
+            # server error, never sent for the client to choke on.
+            for i, msg in enumerate(msgs):
+                problem = (f"messages[{i}] must be a dict with role and content"
+                           if not isinstance(msg, dict)
+                           else f"messages[{i}].role must be 'user' or 'assistant'"
+                           if msg.get("role") not in ("user", "assistant")
+                           else _block_problem(msg.get("content"), f"messages[{i}].content"))
+                if problem:
+                    log.error("prompt %r returned a bad message: %s", name, problem)
+                    raise Error(INTERNAL_ERROR, "prompt handler failed", 500)
             return {"messages": msgs}
 
         if m.skills and method in ("skills/list", "skills/get", "resources/directory/read"):
@@ -1283,7 +1310,7 @@ class _Core:
         """
         if http_method == "OPTIONS":                       # CORS preflight
             if not self._origin_ok(headers) or not self._host_ok(headers):
-                return _err(403, None, HEADER_MISMATCH, "Origin or Host not allowed"), None
+                return _err(403, None, INVALID_REQUEST, "Origin or Host not allowed"), None
             return (204, None), None
         if http_method != "POST":
             # Legacy GET/DELETE session mechanics are gone in this revision.
@@ -1299,7 +1326,7 @@ class _Core:
         try:
             try:
                 body = (await self.offload(_loads, raw, aux=True) if big
-                        else _loads(raw or b"{}"))
+                        else _loads(raw))        # an empty body is a parse error
             except Error:
                 raise
             except Exception:
@@ -1307,11 +1334,19 @@ class _Core:
             if not isinstance(body, dict):
                 return _err(400, None, INVALID_REQUEST,
                             "Invalid Request: body must be a single JSON-RPC object"), None
+            if body.get("jsonrpc") != "2.0":
+                # Not a JSON-RPC 2.0 message at all ({} or {"foo": 1} included):
+                # there is nothing here to accept, so it is not a 202.
+                return _err(400, None, INVALID_REQUEST,
+                            'Invalid Request: jsonrpc must be "2.0"'), None
             if "method" not in body and ("result" in body or "error" in body):
                 # A posted JSON-RPC response. This server never sends requests,
                 # so there is nothing it can answer; the transport spec says 202.
                 return (202, None), None
             if "id" not in body:
+                if not isinstance(body.get("method"), str):
+                    return _err(400, None, INVALID_REQUEST,
+                                "Invalid Request: method must be a string"), None
                 # A notification. Acknowledge it and do NOT dispatch: notifications
                 # get no response, and a side-effecting tool must not run without
                 # an id to correlate its result to.
@@ -1337,7 +1372,8 @@ class _Core:
             return self._error_reply(e, rid, headers, era), None
         except Exception:
             log.exception("request preparation failed")
-            return _err(500, rid, INTERNAL_ERROR, "Internal error"), None
+            return _err(200 if era == "legacy" else 500, rid, INTERNAL_ERROR,
+                        "Internal error"), None
         return None, (method, params, principal, rid, bound, era)
 
     async def _authenticate(self, headers):
@@ -1369,7 +1405,15 @@ class _Core:
             if not any(k.lower() == "mcp-protocol-version" for k, _ in hdrs):
                 hdrs.append(("MCP-Protocol-Version",
                              self._served((headers or {}).get("mcp-protocol-version"))))
-            if status == 404:
+            # A 2025-era client reads a JSON-RPC error only out of a 200: the
+            # 1.x Python client raises on any 4xx/5xx and takes its session
+            # down with it, and the 1.x TypeScript one keeps the session but
+            # loses the error's code. So an error that answers the request
+            # itself travels under 200, as the reference servers send it to
+            # that era. What keeps its status is what the era's transport and
+            # HTTP themselves define: a refused envelope (400), an
+            # authorization challenge (401, 403), and a busy server (503).
+            if status not in (401, 403, 503) and e.code not in _LEGACY_HTTP_CODES:
                 status = 200
         if isinstance(e, Unauthorized):
             if not (e.resource_metadata or self.metadata_url) and not self._warned_bare:
@@ -1393,6 +1437,15 @@ class _Core:
             if era == "legacy":
                 if method in HANDSHAKE_METHODS:
                     result = self._legacy_open(method, params)
+                elif method == "logging/setLevel":
+                    # The 2025-era `logging` capability this server advertises
+                    # includes this method. There is no session to keep a
+                    # level in, and a 2025-era request gets every message
+                    # anyway, so a valid level is acknowledged and that is all.
+                    if params.get("level") not in LOG_LEVELS:
+                        raise Error(INVALID_PARAMS,
+                                    f"level must be one of {', '.join(LOG_LEVELS)}")
+                    result = {}
                 elif method in ("server/discover", "subscriptions/listen"):
                     # Modern methods without the envelope: not a 2025 method.
                     raise Error(METHOD_NOT_FOUND, f"unknown method {method!r}", 404)
@@ -1423,7 +1476,7 @@ class _Core:
             return self._error_reply(e, rid, headers or {}, era)
         except Exception:
             log.exception("dispatch of %r failed", method)
-            return _err(500, rid, INTERNAL_ERROR, "Internal error")
+            return _err(200 if era == "legacy" else 500, rid, INTERNAL_ERROR, "Internal error")
 
     async def _listen(self, rid, emit):
         """`subscriptions/listen`, answered by graceful closure.
@@ -1434,9 +1487,10 @@ class _Core:
         open for nothing — or 404 the method, which some SDK clients treat as
         a failed connection — it does what the spec describes for a server
         ending a subscription: acknowledge with the honored subset (empty),
-        then answer the request with a completion result and close. On a
-        transport without a stream (WSGI, or a client not accepting SSE) the
-        acknowledgment cannot be sent and only the result goes out.
+        then answer the request with a completion result and close. WSGI
+        sends the same two messages as one finished event-stream body (see
+        `wsgi.Server._answer`); only a client that does not accept SSE gets
+        the result alone, since there is no stream to carry the acknowledgment.
         """
         sub = {META_SUB: rid}
         if emit is not None:

@@ -133,4 +133,9 @@ def _err(status, rid, code, message, data=None, headers=None):
     err = {"code": code, "message": message}
     if data:
         err["data"] = data
-    return _Reply(status, {"jsonrpc": "2.0", "id": rid, "error": err}, headers or ())
+    # An id that could not be read is left out, not sent as null: the schema's
+    # RequestId is a string or an integer, and a strict client (the TypeScript
+    # SDK) does not take a null id for an error response at all.
+    body = {"jsonrpc": "2.0", "error": err} if rid is None else \
+        {"jsonrpc": "2.0", "id": rid, "error": err}
+    return _Reply(status, body, headers or ())

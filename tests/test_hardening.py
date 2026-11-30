@@ -273,8 +273,11 @@ def main():
           "secret://vault" in [r["uri"] for r in rpc("resources/list")[1]["result"]["resources"]], False)
 
     print("— C3 -32022 carries data.requested —")
-    s, r = rpc("initialize")
-    check("handshake refusal has requested", r["error"]["data"], {"supported": [PROTOCOL], "requested": PROTOCOL})
+    s, r = rpc("initialize", hdrs={"MCP-PROTOCOL-VERSION": "2025-11-25"},
+               raw=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                               "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                          "clientInfo": {"name": "c", "version": "1"}}}).encode())
+    check("handshake refusal has requested", r["error"]["data"], {"supported": [PROTOCOL], "requested": "2025-11-25"})
     s, r = rpc("tools/list", hdrs={"MCP-PROTOCOL-VERSION": "2025-11-25"},
                raw=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
                                "params": {"_meta": {META_VER: "2025-11-25", META_CAPS: {}}}}).encode())
@@ -303,7 +306,7 @@ def main():
     _out = b"".join(wsgi_app({"REQUEST_METHOD": "POST", "CONTENT_LENGTH": "abc", "wsgi.input": io.BytesIO(b""),
                               "HTTP_MCP_PROTOCOL_VERSION": PROTOCOL, "HTTP_MCP_METHOD": "tools/list"},
                              lambda st, h: _box.update(s=st)))
-    check("Content-Length=abc -> no crash (empty body is a notification -> 202)", _box["s"], "202 Accepted")
+    check("Content-Length=abc -> no crash (an empty body is a parse error)", _box["s"], "400 Bad Request")
     s, r = rpc("resources/read", {"uri": "boom://res"})
     check("resource exception -> 500 with constant message", (s, r["error"]["message"]), (500, "resource handler failed"))
 
@@ -921,7 +924,12 @@ def round2():
 
     print("— E12/E13 strictness —")
     check("True does not satisfy Literal[1,2,3]", micromcp._check(True, {"enum": [1, 2, 3]}), "value must be one of [1, 2, 3]")
-    check("1.0 does not satisfy Literal[1]", micromcp._check(1.0, {"enum": [1]}), "value must be one of [1]")
+    # JSON Schema compares numbers by value: 1.0 is the integer 1 (both SDKs
+    # accept it too). A boolean is still never a number.
+    check("1.0 satisfies Literal[1], as JSON Schema says", micromcp._check(1.0, {"enum": [1]}), None)
+    check("1.5 does not", micromcp._check(1.5, {"enum": [1]}), "value must be one of [1]")
+    check("True does not satisfy const 1", micromcp._check(True, {"const": 1}), "value must be 1")
+    check("1 does not satisfy const True", micromcp._check(1, {"const": True}), "value must be True")
     for bad in ("nan", "inf", "1e400", "1_0", "١٢", " 3.5 "):
         try:
             micromcp._coerce(bad, float); got = "accepted"
@@ -1472,11 +1480,267 @@ def apps():
     check("ctx.request_meta carries the envelope keys", META_VER in cc["structuredContent"]["keys"], True)
 
 
+def conformance():
+    """What the 2026-11-30 spec review and the official conformance suite found."""
+    import http.client, threading, wsgiref.simple_server
+    from _helpers import free_port
+    print("— conformance review —")
+    m = MCP("conf", "1")
+
+    @m.tool
+    def add(a: int, b: int = 1) -> int:
+        return a + b
+
+    @m.prompt
+    def good() -> list:
+        return [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+
+    @m.prompt
+    def strings() -> list:
+        return ["just a string"]
+
+    @m.prompt
+    def badrole() -> list:
+        return [{"role": "system", "content": {"type": "text", "text": "hi"}}]
+
+    @m.prompt
+    def badblock() -> list:
+        return [{"role": "user", "content": {"type": "text"}}]
+
+    app = Server(m, allowed_origins={"https://ok.example"}, allowed_hosts={"ok.example"})
+    old = Server(m, legacy="stateless")
+
+    def send(a, raw, hdrs=None, method="POST"):
+        env = {"REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw),
+               "CONTENT_TYPE": "application/json", "HTTP_HOST": "ok.example"}
+        for k, v in (hdrs or {}).items():
+            env["HTTP_" + k.upper().replace("-", "_")] = v
+        box = {}
+        out = b"".join(a(env, lambda st, h: box.update(s=st, h=h)))
+        return int(box["s"].split()[0]), (json.loads(out) if out else None), box["h"]
+
+    def modern(method, params=None, name=None):
+        p = {**(params or {}), "_meta": {META_VER: PROTOCOL, META_CAPS: {}}}
+        h = {"MCP-Protocol-Version": PROTOCOL, "Mcp-Method": method}
+        if name:
+            h["Mcp-Name"] = name
+        return json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": p}).encode(), h
+
+    # An id that could not be read is left out: the schema has no null id.
+    for label, raw, hdrs, meth in [("parse error", b"{nope", {}, "POST"), ("a batch", b"[]", {}, "POST"),
+                                   ("an empty body", b"", {}, "POST"), ("GET", b"", {}, "GET"),
+                                   ("a bad Origin", b"{}", {"Origin": "https://evil.example"}, "POST")]:
+        st, j, _ = send(app, raw, hdrs, meth)
+        check(f"{label}: an error with no id member", (st >= 400, "error" in j, "id" in j), (True, True, False))
+    raw, h = modern("tools/call", {"name": "nope", "arguments": {}}, "nope")
+    check("a request whose id was read still gets it back", send(app, raw, h)[1].get("id"), 1)
+
+    # Origin and Host refusals are 403s, so they cannot carry -32020, which is defined as a 400.
+    raw, h = modern("tools/list")
+    st, j, _ = send(app, raw, {**h, "Origin": "https://evil.example"})
+    check("bad Origin: 403 with -32600, not -32020", (st, j["error"]["code"]), (403, -32600))
+    st, j, _ = send(app, raw, {**h, "Host": "evil.example"})
+    check("bad Host: 403 with -32600, not -32020", (st, j["error"]["code"]), (403, -32600))
+    st, j, _ = send(app, b"", {"Origin": "https://evil.example"}, "OPTIONS")
+    check("bad Origin on OPTIONS: 403 with -32600", (st, j["error"]["code"]), (403, -32600))
+
+    # Only a JSON-RPC 2.0 message can be a notification or a request.
+    for label, raw in [("{}", b"{}"), ('{"foo": 1}', b'{"foo": 1}'),
+                       ("no jsonrpc member", b'{"id": 1, "method": "tools/list"}'),
+                       ('jsonrpc "1.0"', b'{"jsonrpc": "1.0", "id": 1, "method": "tools/list"}'),
+                       ("a notification whose method is not a string", b'{"jsonrpc": "2.0", "method": 7}')]:
+        st, j, _ = send(app, raw)
+        check(f"{label}: 400/-32600", (st, j["error"]["code"]), (400, -32600))
+    st, j, _ = send(app, b"")
+    check("an empty body: 400/-32700", (st, j["error"]["code"]), (400, -32700))
+    check("a real notification is still 202",
+          send(app, b'{"jsonrpc": "2.0", "method": "notifications/cancelled"}')[0], 202)
+    check("a posted response is still 202", send(app, b'{"jsonrpc": "2.0", "id": 1, "result": {}}')[0], 202)
+
+    # prompts/get checks what the handler returned, as tools/call does.
+    raw, h = modern("prompts/get", {"name": "good"}, "good")
+    check("a well-formed prompt is served", send(app, raw, h)[0], 200)
+    for name in ("strings", "badrole", "badblock"):
+        raw, h = modern("prompts/get", {"name": name}, name)
+        st, j, _ = send(app, raw, h)
+        check(f"prompt {name!r} returning a bad message: 500, constant text",
+              (st, j["error"]["code"], j["error"]["message"]), (500, -32603, "prompt handler failed"))
+
+    # The 2025-era logging capability includes logging/setLevel.
+    def legacy(method, params):
+        return send(old, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+                    {"MCP-Protocol-Version": "2025-11-25"})
+    st, j, _ = legacy("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                     "clientInfo": {"name": "c", "version": "1"}})
+    check("legacy initialize advertises logging", "logging" in j["result"]["capabilities"], True)
+    st, j, _ = legacy("logging/setLevel", {"level": "warning"})
+    check("legacy logging/setLevel is acknowledged", (st, j.get("result")), (200, {}))
+    st, j, _ = legacy("logging/setLevel", {"level": "loud"})
+    check("  a bad level is -32602", j["error"]["code"], -32602)
+    raw, h = modern("logging/setLevel", {"level": "warning"})
+    check("  and it is still not a 2026-07-28 method", send(app, raw, h)[0], 404)
+
+    # An output schema with a rule this server cannot check is refused, not ignored.
+    from micromcp import parse_frontmatter, FrontmatterError
+    for kw, sub in [("not", {"not": {"const": 0}}), ("minProperties", {"minProperties": 1}),
+                    ("propertyNames", {"propertyNames": {"maxLength": 1}}),
+                    ("contains", {"contains": {"type": "string"}}),
+                    ("dependentRequired", {"dependentRequired": {"a": ["b"]}}),
+                    ("if", {"if": {"type": "object"}})]:
+        m2 = MCP("s", "1")
+        try:
+            m2.tool(lambda: {}, name="t", output_schema={"type": "object", **sub})
+            got = "accepted"
+        except ValueError as e:
+            got = repr(kw) in str(e)
+        check(f"output_schema with {kw!r}: refused at registration, naming it", got, True)
+    m2 = MCP("s", "1")
+    try:
+        m2.tool(lambda: {}, name="t", output_schema={
+            "type": "object", "properties": {"n": {"anyOf": [{"type": "integer", "not": {"const": 0}}]}}})
+        got = "accepted"
+    except ValueError as e:
+        got = "properties.n.anyOf[0]" in str(e)
+    check("  found inside nested schemas too, with its path", got, True)
+    m2 = MCP("s", "1")
+    m2.tool(lambda: {"n": 1}, name="ok", output_schema={
+        "type": "object", "title": "T", "description": "d", "x-note": 1,
+        "properties": {"n": {"type": "integer", "default": 0, "examples": [1]}}, "required": ["n"]})
+    check("annotations and checked keywords are still accepted", "ok" in m2.tools, True)
+    from micromcp import _check
+    check("a keyword beside anyOf applies too",
+          _check({}, {"anyOf": [{"type": "object"}], "required": ["x"]}) is not None, True)
+    check("  and a value that satisfies both passes",
+          _check({"x": 1}, {"anyOf": [{"type": "object"}], "required": ["x"]}), None)
+
+    # An integral float is an integer, and the handler gets an int.
+    got = {}
+    m3 = MCP("n", "1")
+
+    @m3.tool
+    def take(a: int, lit: typing.Literal[1, 2] = 1, many: list[int] = (), either: int | str = 0) -> str:
+        got.update(a=a, lit=lit, many=list(many), either=either)
+        return "ok"
+    raw, h = modern("tools/call", {"name": "take", "arguments": {"a": 5.0, "lit": 2.0, "many": [1.0, 2], "either": 7.0}}, "take")
+    st, j, _ = send(Server(m3), raw, h)
+    check("5.0 for an int parameter is accepted", (st, j["result"].get("isError", False)), (200, False))
+    check("  and arrives as int everywhere", {k: (v, type(v).__name__) if not isinstance(v, list) else [type(x).__name__ for x in v] for k, v in got.items()},
+          {"a": (5, "int"), "lit": (2, "int"), "many": ["int", "int"], "either": (7, "int")})
+    raw, h = modern("tools/call", {"name": "take", "arguments": {"a": 5.5}}, "take")
+    check("5.5 is still refused, in-band", send(Server(m3), raw, h)[1]["result"].get("isError"), True)
+    raw, h = modern("tools/call", {"name": "take", "arguments": {"a": True}}, "take")
+    check("True is still not an integer", send(Server(m3), raw, h)[1]["result"].get("isError"), True)
+
+    # A published x-mcp-header annotation would oblige this server to check a header it never reads.
+    try:
+        import pydantic
+
+        class Reg(pydantic.BaseModel):
+            region: str = pydantic.Field(json_schema_extra={"x-mcp-header": "Region"})
+        m4 = MCP("x", "1")
+        try:
+            m4.tool(lambda r: "ok", name="t")          # untyped: nothing to refuse
+            def routed(r: Reg) -> str:
+                return "ok"
+            m4.tool(routed)
+            got = "accepted"
+        except TypeError as e:
+            got = "x-mcp-header" in str(e)
+        check("a schema carrying x-mcp-header is refused at registration", got, True)
+
+        def fielded(x: int = pydantic.Field(default=3, ge=0)) -> int:
+            return x
+        try:
+            MCP("f", "1").tool(fielded)
+            got = "accepted"
+        except TypeError as e:
+            got = "Field()" in str(e)
+        check("a pydantic Field() default is refused at registration", got, True)
+    except ImportError:
+        print("  skip  (pydantic not installed)")
+
+    # A 2025-era client reads a JSON-RPC error only out of a 200.
+    m5 = MCP("l", "1")
+
+    @m5.tool
+    def boom() -> str:
+        raise micromcp.Error(-32099, "conflict", status=409)
+
+    @m5.resource("r://{n}")
+    def res(n: int) -> str:
+        return str(n)
+    leg = Server(m5, legacy="stateless", allowed_origins={"https://ok.example"})
+
+    def old_call(method, params, hdrs=None):
+        return send(leg, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+                    {"MCP-Protocol-Version": "2025-11-25", **(hdrs or {})})
+    for label, method, params, code in [
+            ("an unknown tool", "tools/call", {"name": "nope", "arguments": {}}, -32602),
+            ("a missing resource", "resources/read", {"uri": "nope://x"}, -32002),
+            ("a handler's own Error with a 409", "tools/call", {"name": "boom", "arguments": {}}, -32099),
+            ("an unknown method", "no/such", {}, -32601)]:
+        st, j, _ = old_call(method, params)
+        check(f"legacy: {label} is a JSON-RPC error under 200", (st, j["error"]["code"]), (200, code))
+    st, j, _ = old_call("tools/list", {}, {"MCP-Protocol-Version": "2024-01-01"})
+    check("legacy: an unsupported version header keeps its 400", (st, j["error"]["code"]), (400, -32022))
+    st, j, _ = old_call("tools/list", {}, {"Origin": "https://evil.example"})
+    check("legacy: a bad Origin keeps its 403", st, 403)
+    raw, h = modern("tools/call", {"name": "boom", "arguments": {}}, "boom")
+    check("a modern client still gets the handler's status", send(leg, raw, h)[0], 409)
+    raw, h = modern("server/discover")
+    check("discover lists only the versions an envelope may name, legacy on or off",
+          send(leg, raw, h)[1]["result"]["supportedVersions"], [PROTOCOL])
+
+    # Skills frontmatter: plain values PyYAML refuses are refused here too.
+    for label, text in [("<<", "name: a\ndescription: <<\n"), ("=", "name: a\ndescription: =\n"),
+                        ("a tab inside", "name: a\ndescription: tab\tseparated\n")]:
+        try:
+            parse_frontmatter(f"---\n{text}---\nbody\n")
+            got = "accepted"
+        except FrontmatterError:
+            got = "refused"
+        check(f"frontmatter plain value {label!r}: refused", got, "refused")
+    check("  quoted, the same values are fine",
+          parse_frontmatter('---\nname: a\ndescription: "<<"\n---\nb\n')[0]["description"], "<<")
+
+    # An oversized body under real WSGI servers, which refuse a hop-by-hop header from an app.
+    big = Server(m, max_body=1024)
+    st, j, hdrs = send(big, b"x" * 2048)
+    check("oversized, in-process: 413 with no Connection header",
+          (st, any(k.lower() == "connection" for k, _ in hdrs)), (413, False))
+
+    def over(port):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("POST", "/", body=b"x" * 2048, headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, json.loads(r.read())["error"]["code"]
+    port = free_port()
+
+    class Quiet(wsgiref.simple_server.WSGIRequestHandler):
+        def log_message(self, *a):
+            pass
+    ws = wsgiref.simple_server.make_server("127.0.0.1", port, big, handler_class=Quiet)
+    threading.Thread(target=ws.serve_forever, daemon=True).start()
+    check("oversized under wsgiref: 413 with the JSON-RPC error", over(port), (413, -32600))
+    ws.shutdown()
+    try:
+        from waitress.server import create_server
+    except ImportError:
+        print("  skip  (waitress not installed)")
+    else:
+        port = free_port()
+        wt = create_server(big, host="127.0.0.1", port=port)
+        threading.Thread(target=wt.run, daemon=True).start()
+        check("oversized under waitress: 413 with the JSON-RPC error", over(port), (413, -32600))
+        wt.close()
+
+
 if __name__ == "__main__":
     main()
     medium()
     round2()
     round3()
     apps()
+    conformance()
     print(f"\n{OK} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)
