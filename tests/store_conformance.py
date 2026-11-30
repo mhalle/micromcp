@@ -188,6 +188,86 @@ def case_set_message(s, r):
     r.eq("set_message: an unknown id returns False", s.set_message("nope", "x", T0), False)
 
 
+QS = {"q1": {"method": "elicitation/create",
+             "params": {"mode": "form", "message": "Go on?",
+                        "requestedSchema": {"type": "object", "properties": {}}}}}
+QS2 = {"q2": {"method": "roots/list", "params": {}}}
+
+
+def case_input_required(s, r):
+    s.create(rec())
+    r.eq("input_required: working -> input_required returns True",
+         s.transition("t1", T0 + 1, expect="working", status="input_required",
+                      input_requests=QS), True)
+    back = s.get("t1", T0 + 1)
+    r.eq("input_required: stores status, updated, and input_requests",
+         (back.status, back.updated, back.input_requests), ("input_required", T0 + 1, QS))
+    r.eq("input_required: input_required -> input_required replaces the questions",
+         (s.transition("t1", T0 + 2, expect="input_required", status="input_required",
+                       input_requests=QS2), s.get("t1", T0 + 2).input_requests), (True, QS2))
+    s.transition("t1", T0 + 3, expect="input_required", status="input_required")
+    r.eq("input_required: a None input_requests leaves the questions alone",
+         s.get("t1", T0 + 3).input_requests, QS2)
+    r.eq("input_required: input_required -> working returns True",
+         s.transition("t1", T0 + 4, expect="input_required", status="working"), True)
+    back = s.get("t1", T0 + 4)
+    r.eq("input_required: input_requests is cleared on leaving input_required",
+         (back.status, back.input_requests), ("working", None))
+    s.transition("t1", T0 + 5, expect="working", status="input_required", input_requests=QS)
+    s.transition("t1", T0 + 6, expect="input_required", status="cancelled", message="Cancelled")
+    back = s.get("t1", T0 + 6)
+    r.eq("input_required: input_requests is cleared when the task ends",
+         (back.status, back.input_requests, back.message), ("cancelled", None, "Cancelled"))
+
+
+def case_input_requests_only_when_input_required(s, r):
+    s.create(rec())
+    s.transition("t1", T0 + 1, expect="working", status="working", input_requests=QS)
+    r.eq("input_required: input_requests given with another status is not stored",
+         s.get("t1", T0 + 1).input_requests, None)
+
+
+def case_expect_tuple(s, r):
+    s.create(rec())
+    both = ("working", "input_required")
+    r.eq("expect tuple: matches working",
+         s.transition("t1", T0 + 1, expect=both, status="input_required", input_requests=QS),
+         True)
+    r.eq("expect tuple: matches input_required",
+         s.transition("t1", T0 + 2, expect=both, status="completed",
+                      result={"content": []}), True)
+    r.eq("expect tuple: a status in none of them returns False",
+         s.transition("t1", T0 + 3, expect=both, status="failed"), False)
+    back = s.get("t1", T0 + 3)
+    r.eq("expect tuple: a refused transition changes nothing",
+         (back.status, back.updated, back.input_requests), ("completed", T0 + 2, None))
+    s.create(rec("t2"))
+    r.eq("expect tuple: a one-status tuple works",
+         s.transition("t2", T0 + 1, expect=("working",), status="failed"), True)
+
+
+def case_input_required_running(s, r):
+    s.create(rec())
+    s.transition("t1", T0 + 1, expect="working", status="input_required", input_requests=QS)
+    r.eq("set_message: an input_required task returns True",
+         s.set_message("t1", "waiting", T0 + 2), True)
+    back = s.get("t1", T0 + 2)
+    r.eq("set_message: an input_required task keeps its status and questions",
+         (back.message, back.updated, back.status, back.input_requests),
+         ("waiting", T0 + 2, "input_required", QS))
+    r.eq("heartbeat: an input_required task returns False before a cancel",
+         s.heartbeat("t1", T0 + 3), False)
+    r.eq("heartbeat: sets heartbeat on an input_required task", s.get("t1", T0 + 3).heartbeat,
+         T0 + 3)
+    r.eq("request_cancel: an input_required task returns True",
+         s.request_cancel("t1", T0 + 4), True)
+    back = s.get("t1", T0 + 4)
+    r.eq("request_cancel: an input_required task gets the flag and keeps its status",
+         (back.cancel_requested, back.status, back.input_requests), (True, "input_required", QS))
+    r.eq("heartbeat: an input_required task returns True after a cancel",
+         s.heartbeat("t1", T0 + 5), True)
+
+
 def case_set_message_expired(s, r):
     s.create(rec(expires=T0 + 10))
     r.eq("set_message: an expired task returns False", s.set_message("t1", "x", T0 + 10), False)
@@ -310,6 +390,27 @@ def case_concurrent_create(s, r, *, threads=16, rounds=10):
         elif s.get(tid, T0).message != f"m{ok[0]}":
             bad.append((k, "stored record is not the one that was accepted"))
     r.eq(f"concurrency: of {threads} creates with one id, exactly one succeeds", bad, [])
+
+
+def case_concurrent_transition_tuple(s, r, *, threads=16, rounds=20):
+    bad = []
+    for k in range(rounds):
+        tid = f"tup{k}"
+        s.create(rec(tid))
+        s.transition(tid, T0, expect="working", status="input_required", input_requests=QS)
+        # Each ends the task, out of either running status: one wins.
+        targets = ["completed", "cancelled", "failed"]
+        out = _race(threads, lambda i, tid=tid: s.transition(
+            tid, T0 + 1, expect=("working", "input_required"), status=targets[i % 3],
+            message=f"m{i}"))
+        wins = [i for i, v in enumerate(out) if v is True]
+        back = s.get(tid, T0 + 1)
+        if len(wins) != 1 or out.count(False) != threads - 1:
+            bad.append((k, out))
+        elif (back.status, back.message) != (targets[wins[0] % 3], f"m{wins[0]}"):
+            bad.append((k, "stored record is not the winner's", back))
+    r.eq(f"concurrency: of {threads} transitions with one tuple expect, exactly one wins "
+         f"({rounds} rounds)", bad, [])
 
 
 CASES = [v for k, v in sorted(globals().items()) if k.startswith("case_")]

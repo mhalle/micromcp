@@ -85,4 +85,5 @@ TASK_RESULT_TTL = 3600.0     # seconds a finished task is kept after it ends
 TASK_POLL = 2.0              # seconds, sent to clients as pollIntervalMs
 TASK_WORKERS = 8             # thread-pool size for sync task handlers
 MAX_TASKS = 64               # tasks running at once; one more is refused with 503
+ASK_TTL = 600.0              # seconds a requestState (the answers carried between rounds) is valid
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # the LLM-side tool-name grammar

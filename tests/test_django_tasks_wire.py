@@ -1071,7 +1071,7 @@ def s_ids(kind):
                   not_found_shape(cancel(drv, UNKNOWN), UNKNOWN))
 
         p = peek(tid) or {}
-        other_key = mint(p, key="a-different-secret-key-entirely")
+        other_key = mint(p, key="a-different-secret-key-entirely-32b")
         check("same payload signed with another SECRET_KEY: not found",
               not_found_shape(get(drv, other_key), other_key), unknown)
         resigned = mint(p)

@@ -8,6 +8,8 @@ import time
 import store_conformance
 from micromcp import TASK_STATUSES, MemoryTaskStore
 
+RUNNING = ("working", "input_required")
+
 OK = FAIL = 0
 
 
@@ -72,7 +74,7 @@ class TransitionIgnoresExpect(MemoryTaskStore):
 
 class TransitionClearsUnsetFields(MemoryTaskStore):
     def transition(self, task_id, now, *, expect, status, message=None, result=None,
-                   error=None, expires=None):
+                   error=None, expires=None, input_requests=None):
         with self._lock:
             rec = self._live(task_id, now)
             if rec is None or rec.status != expect:
@@ -123,7 +125,7 @@ class SetMessageSeesExpired(MemoryTaskStore):
     def set_message(self, task_id, message, now):
         with self._lock:
             rec = self._recs.get(task_id)
-            if rec is None or rec.status != "working":
+            if rec is None or rec.status not in RUNNING:
                 return False
             rec.message, rec.updated = message, now
             return True
@@ -143,7 +145,7 @@ class CancelSeesExpired(MemoryTaskStore):
     def request_cancel(self, task_id, now):
         with self._lock:
             rec = self._recs.get(task_id)
-            if rec is None or rec.status != "working":
+            if rec is None or rec.status not in RUNNING:
                 return False
             rec.cancel_requested = True
             return True
@@ -163,7 +165,7 @@ class HeartbeatSeesExpired(MemoryTaskStore):
     def heartbeat(self, task_id, now):
         with self._lock:
             rec = self._recs.get(task_id)
-            if rec is None or rec.status != "working":
+            if rec is None or rec.status not in RUNNING:
                 return False
             rec.heartbeat = now
             return rec.cancel_requested
@@ -172,7 +174,7 @@ class HeartbeatSeesExpired(MemoryTaskStore):
 class HeartbeatBumpsUpdated(MemoryTaskStore):
     def heartbeat(self, task_id, now):
         with self._lock:
-            rec = self._working(task_id, now)
+            rec = self._running(task_id, now)
             if rec is None:
                 return False
             rec.heartbeat = rec.updated = now
@@ -234,6 +236,79 @@ class BlockingNotBool(MemoryTaskStore):
     blocking = "no"
 
 
+# The input_required rules (docs/design/ask.md, section 3).
+
+class InputRequestsKeptOnLeave(MemoryTaskStore):
+    def transition(self, task_id, now, *, expect, status, input_requests=None, **kw):
+        with self._lock:
+            rec = self._live(task_id, now)
+            kept = rec.input_requests if rec is not None else None
+        ok = super().transition(task_id, now, expect=expect, status=status,
+                                input_requests=input_requests, **kw)
+        if ok and status != "input_required":
+            with self._lock:
+                self._recs[task_id].input_requests = kept
+        return ok
+
+
+class InputRequestsNotStored(MemoryTaskStore):
+    def transition(self, task_id, now, *, input_requests=None, **kw):
+        return super().transition(task_id, now, **kw)
+
+
+class InputRequestsOnAnyStatus(MemoryTaskStore):
+    def transition(self, task_id, now, *, status, input_requests=None, **kw):
+        ok = super().transition(task_id, now, status=status, input_requests=input_requests, **kw)
+        if ok and input_requests is not None:
+            with self._lock:
+                self._recs[task_id].input_requests = input_requests
+        return ok
+
+
+class TupleExpectIgnored(MemoryTaskStore):
+    def transition(self, task_id, now, *, expect, status, **kw):
+        if isinstance(expect, tuple):        # compared as one value: never equal
+            return False
+        return super().transition(task_id, now, expect=expect, status=status, **kw)
+
+
+class CancelRefusesInputRequired(MemoryTaskStore):
+    def request_cancel(self, task_id, now):
+        with self._lock:
+            rec = self._live(task_id, now)
+            if rec is None or rec.status != "working":
+                return False
+            rec.cancel_requested = True
+            return True
+
+
+class SetMessageWorkingOnly(MemoryTaskStore):
+    def set_message(self, task_id, message, now):
+        with self._lock:
+            rec = self._live(task_id, now)
+            if rec is None or rec.status != "working":
+                return False
+            rec.message, rec.updated = message, now
+            return True
+
+
+class HeartbeatWorkingOnly(MemoryTaskStore):
+    def heartbeat(self, task_id, now):
+        with self._lock:
+            rec = self._live(task_id, now)
+            if rec is None or rec.status != "working":
+                return False
+            rec.heartbeat = now
+            return rec.cancel_requested
+
+
+class StatusesWithoutInputRequired(MemoryTaskStore):
+    def transition(self, task_id, now, *, status, **kw):
+        if status == "input_required":       # an old store's list of statuses
+            raise ValueError(f"unknown task status {status!r}")
+        return super().transition(task_id, now, status=status, **kw)
+
+
 # (store, a phrase that must appear in at least one failing label)
 BROKEN = [
     (GetReturnsStored, "get: changing the returned record"),
@@ -259,6 +334,14 @@ BROKEN = [
     (PurgeMiscounts, "purge: counts records"),
     (CloseNotIdempotent, "close: is idempotent"),
     (BlockingNotBool, "blocking is a bool"),
+    (InputRequestsKeptOnLeave, "input_requests is cleared on leaving input_required"),
+    (InputRequestsNotStored, "stores status, updated, and input_requests"),
+    (InputRequestsOnAnyStatus, "input_requests given with another status is not stored"),
+    (TupleExpectIgnored, "expect tuple: matches working"),
+    (CancelRefusesInputRequired, "request_cancel: an input_required task returns True"),
+    (SetMessageWorkingOnly, "set_message: an input_required task returns True"),
+    (HeartbeatWorkingOnly, "heartbeat: sets heartbeat on an input_required task"),
+    (StatusesWithoutInputRequired, "case_input_required"),   # it raises: the case fails whole
 ]
 
 print("\nthe suite rejects broken stores")

@@ -63,6 +63,10 @@ def build() -> str:
         src = _strip(src, docstring=True, relative_imports=True, all_=True)
         out.append(f"\n# {'=' * 76}\n# {name}.py\n# {'=' * 76}\n")
         out.append(src.strip("\n") + "\n")
+    # The one-file module answers `python -m micromcp secret` (or
+    # `python micromcp.py secret`) as the package's __main__ does.
+    out.append('\n\nif __name__ == "__main__":\n    import sys\n'
+               '    raise SystemExit(_cli(sys.argv[1:]))\n')
     text = "".join(out)
     tree = ast.parse(text)
     # A relative import that survived would only fail at call time; refuse now.

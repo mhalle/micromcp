@@ -42,7 +42,8 @@ In scope for the first version:
 Out of scope:
 
 - `input_required`. It needs elicitation and multi-round-trip requests, which
-  the README excludes. A task never enters that status.
+  the README excludes. A task never enters that status. (Superseded: tasks
+  ask through `input_required` since `docs/design/ask.md`.)
 - `notifications/tasks`. The spec makes them optional; polling is enough, and
   micromcp sends no other subscription notifications either.
 - Resuming a task after its process dies. A handler is ordinary Python, not a
@@ -211,7 +212,8 @@ Two consequences worth documenting for users:
   machinery `finish()` uses for a dropped stream. If the handler finishes
   first, `completed` stands. A sync handler that never polls `ctx.cancelled`
   runs to its end; its result is discarded and the task ends `cancelled`.
-- `tasks/update`: no task ever asks for input, so no key is ever outstanding.
+- `tasks/update` (superseded by `docs/design/ask.md`, section 3, which
+  delivers answers): no task ever asks for input, so no key is ever outstanding.
   The spec says to ignore answers to keys that are not outstanding. So this
   validates the shape, checks the task exists and belongs to the caller, and
   answers with an empty result.
@@ -621,7 +623,8 @@ tokens.read(token, now)          # -> (payload, issued) or None
 ```
 
 - HMAC-SHA256 from the standard library, compared in constant time.
-- `secret` is a `str` or `bytes` of at least 16 bytes, or a list of them: the
+- `secret` is a `str` or `bytes` of at least 32 bytes (16 when this was
+  written; raised with `docs/design/ask.md`), or a list of them: the
   first signs, all verify, so a secret can be rotated.
 - `salt` separates uses of one secret: a token made under one salt never
   reads under another.
@@ -721,7 +724,7 @@ from micromcp import MCP, CeleryTasks
 
 app = Celery("reports", broker="redis://...", backend="redis://...")
 mcp = MCP("reports")
-jobs = CeleryTasks(secret="at least 16 bytes of secret")   # also max_age=, salt=, terminate=False
+jobs = CeleryTasks(secret="at least 32 bytes of secret ....")   # also max_age=, salt=, terminate=False
 
 @jobs.tool(mcp)                 # mcp.tool()'s options, plus required=False
 @app.task

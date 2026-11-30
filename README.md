@@ -429,6 +429,157 @@ Behaviors worth knowing:
   spec's cancellation rule; shipping a stream that keeps computing after the
   client is gone would be worse than not streaming.
 
+## Asking the user
+
+A handler can stop partway through and ask the person at the other end a
+question (the 2026-07-28 revision's *elicitation*):
+
+```python
+import os
+from micromcp import MCP, Context, Server
+
+@mcp.tool(destructive=True)
+async def cleanup(folder: str, ctx: Context) -> dict:
+    stale = find_stale(folder)                       # no side effects before the ask
+    answer = await ctx.ask(f"Delete {len(stale)} files in {folder}?",
+                           {"confirm": bool, "keep_logs": bool})
+    if not answer.accepted or not answer["confirm"]:
+        return {"deleted": 0}
+    return {"deleted": delete(stale, keep_logs=answer["keep_logs"])}
+
+app = Server(mcp, secret=os.environ["MCP_ASK_SECRET"])   # 32+ bytes, the same on every worker
+```
+
+> **The replay rule.** In an ordinary call the server answers the first
+> unanswered `ask` with `resultType: "input_required"`, and the client sends
+> the *same request again* with the answers (Multi Round-Trip Requests). The
+> handler then **runs again from the top**, and this time `ask` returns the
+> answer. So everything before the last `ask` runs once per round: it must
+> have **no side effects**, and it must ask the **same questions in the same
+> order** given the same answers. Do the work after the questions, as above.
+
+| On `Context` | |
+| --- | --- |
+| `await ctx.ask(message, fields, *, key=None)` | A form; returns an `Answer` |
+| `await ctx.ask_url(message, url, *, key=None)` | URL mode: the user is sent to `url` (for what must not pass through the client: a credential, a payment); an `Answer` with no content |
+| `await ctx.ask_all(*questions)` | Several questions in one round; their answers in order |
+| `ctx.ask_sync`, `ctx.ask_url_sync`, `ctx.ask_all_sync` | The same, for a `def` handler |
+| `ctx.can_ask`, `ctx.can_ask_url` | Whether such a question can reach this caller |
+
+`ask_all` takes `question(message, fields, *, key=None)`,
+`url_question(message, url, *, key=None)`, and
+`input_request(method, params, *, key=None)`, a raw `sampling/createMessage`
+or `roots/list` request (both deprecated by the specification; possible, not
+recommended), whose answer is the client's raw response, a dict, once it has
+the shape its result must have (a `role`, `model`, and `content`; a `roots`
+list of entries with a `uri`); anything else is asked again.
+
+An `Answer` has `.action` (`"accept"`, `"decline"`, or `"cancel"`),
+`.accepted` / `.declined` / `.cancelled`, and `.content`: on accept in form
+mode, the submitted fields, each converted to the type it was declared with
+(a `date`, an `Enum` member), else `None`. `answer["name"]` reads a field
+(`KeyError` when not accepted); `answer.get("name", default)` does not raise.
+
+`fields` is a dict of field name to type (`{"confirm": bool, "note": str |
+None}`), a `TypedDict` or dataclass, or a ready JSON Schema (`"type":
+"object"` with `"properties"`). The specification allows only a flat form:
+`str`, `int`, `float`, `bool`, `datetime.date`, `datetime.datetime`, a string
+`Enum`, a `Literal` of strings, a `list` of those enums (multi-select), and
+`X | None` (then the field is optional). Anything else, a nested object
+included, raises `ValueError` from the ask. A response that is not usable
+(an unknown action, content that does not fit the form) counts as no answer:
+the question is asked again, never answered with an error. Never ask for a
+password or a key in a form; send the user to a page of yours with
+`ask_url` instead.
+
+Each question has a key pairing it with its answer: by default its position
+in the call plus a digest of what is asked (`q1-3fa9c2d1`), so a handler that
+asks something different at the same position on a later round is asked
+again. An explicit `key=` must match `[A-Za-z0-9_.-]{1,64}` and be unique in
+the call. To ask again after checking an answer yourself (a loop until the
+input is acceptable), use the default keys: each pass gets a new one.
+
+**When a question cannot be asked.** `ctx.can_ask` is true when the request
+is of the 2026-07-28 era, its client declared `elicitation` (`{}` or
+`{"form": {}}`; URL mode needs `{"url": {}}`; `input_request` needs
+`sampling` or `roots`), and the server can carry the question: in a task
+always, in an ordinary call only with `secret=`. Asking a client that did not
+declare the capability, or a 2025-era request, raises `CannotAsk`. Check
+`can_ask` first, or catch it, to fall back. Uncaught in an ordinary
+2026-07-28 call, it is answered as the specification requires of a request
+that needs a capability its client did not declare: `-32021` (`400`) with
+`data.requiredCapabilities` naming it, for tools, prompts, and resources
+alike. Uncaught in a task or a 2025-era call, where that answer does not
+exist, it is the handler's failure like any other. Asking in an ordinary call
+on a server built without `secret=` is a configuration error: a logged `500`.
+A tool with `runner=` takes no `Context`, so it cannot ask.
+
+**In an ordinary call** (`tools/call`, `prompts/get`, `resources/read`) the
+server keeps nothing between rounds: the answers gathered so far travel in
+`requestState`, signed with HMAC-SHA256 (`TaskTokens`, salt `micromcp.ask`)
+and bound to the method and its target (tool or prompt name, resource URI),
+a digest of the arguments, and the caller's owner key (derived as for tasks:
+`task_owner`, or the principal's `iss` and `sub`). It is signed, not
+encrypted: the client can read the user's own earlier answers in it. A state
+that is tampered with, expired (`ask_ttl`, 600 seconds), another tool's or
+another caller's, or one sent with other arguments is refused with `-32602`
+(`400`) and the one message "Invalid or expired requestState"; the reason
+goes to the debug log only. `inputResponses` must be an object of objects
+(`-32602` otherwise), and is accepted without a state. A `requestState` is
+at most `max_body // 2` characters, so its retry always fits in a request:
+answers too large to carry are refused with `-32602`. The `input_required`
+result has exactly `resultType`, `inputRequests`, and `requestState` (and
+the server `_meta`); it is never an `isError` result, `outputSchema` does not
+apply to it, and on a streaming call it is the final frame.
+
+The handler stops at an `ask` by an internal exception that derives from
+`BaseException`, so an `except Exception:` around it does not swallow it;
+`finally` blocks run as usual. `ask_sync` in an ordinary call never blocks:
+it returns the answer or stops the handler.
+
+```python
+Server(mcp,
+       secret=None,      # str or bytes of 32+ bytes, or a list (first signs, all verify)
+       ask_ttl=600.0)    # seconds a requestState stays valid
+```
+
+Make the secret once and keep it:
+
+```
+$ python -m micromcp secret
+GReLB35Mmqs9iQsZLwjaZTYrrjAS5yDmFUSXxCMYHNcqnfV03IVTvSDHKb6VVLFO
+```
+
+Put it in an environment variable or a secret manager, and give every worker
+the same one (`micromcp.new_secret()` is the same generator, for code). There
+is no generated default: a secret made at startup is a different one in each
+process, and a retry that reached another worker would be refused. A server
+that is a single process can pass `secret=new_secret()` itself; questions in
+flight are then lost when it restarts. The same goes for
+`CeleryTasks(secret=...)`.
+
+**In a task** (see Tasks) the handler does not replay: it waits. The task
+shows `input_required` with its `inputRequests` on `tasks/get`, the client
+answers with `tasks/update`, and once every question of that `ask` is
+answered the task is `working` again and the handler resumes. A partial
+answer leaves the rest outstanding; an unusable one leaves its question
+outstanding; answers to keys that are not outstanding, or to a task that is
+not waiting here, are acknowledged and ignored. Keys are `q1`, `q2`, ...,
+unique over the task's life (a question asked again gets a new key; an
+explicit key may be used once per task). What may be asked is decided by the
+capabilities of the `tools/call` that created the task, and no `secret=` is
+needed: nothing leaves the process. `task_timeout` keeps running while a task
+waits, and `tasks/cancel` works on it as on a working one. A `def` handler's
+`ask_sync` blocks its pool thread until the answer, the cancel, or the
+timeout, and then returns the thread (a cancelled or timed-out wait ends the
+handler; its `finally` blocks run). An `async def` handler uses `await
+ctx.ask`; its `ask_sync` is refused rather than block the event loop.
+
+Not included: asking *before* a call becomes a task (a task tool called by a
+declaring client asks through the task), questions from queue-runner tools,
+elicitation for 2025-era clients, and `notifications/elicitation/complete`
+for URL mode. Design: [docs/design/ask.md](docs/design/ask.md).
+
 ## Auth
 
 ```python
@@ -684,9 +835,10 @@ debug.
 Limits of this first version: `MemoryTaskStore` lives in one process, so under several workers a `tasks/get` must reach the worker that
 created the task (route `tasks/*` by `Mcp-Name`; a forked worker logs a
 warning once). A finished task is kept `task_result_ttl` seconds, and an
-expired one is "not found". No task ever enters `input_required`, so
-`tasks/update` validates, checks the task is yours, and acknowledges;
-`notifications/tasks` are not sent (a `subscriptions/listen` naming `taskIds`
+expired one is "not found". A task enters `input_required` while its handler
+waits for answers (see Asking the user); `tasks/update` delivers them, and is
+acknowledged whether or not the task is waiting. `notifications/tasks` are
+not sent (a `subscriptions/listen` naming `taskIds`
 is acknowledged without them, which tells the client to poll). A 2025-era
 request never gets a task: its tools run inline, `task="required"` ones
 included, since that era cannot declare the extension, and `tasks/*` are
@@ -747,7 +899,7 @@ class MyQueue(QueueRunner):
     def stop(self, tool, job, job_id):           # optional; the default does nothing
         job.revoke(job_id)
 
-runner = MyQueue(secret="at least 16 bytes of secret")   # also salt=, max_age=86400.0
+runner = MyQueue(secret=os.environ["MCP_TASK_SECRET"])  # 32+ bytes; also salt=, max_age=86400.0
 runner.add(mcp, build_report, the_job)                   # mcp.tool()'s options, plus required=False
 ```
 
@@ -773,7 +925,7 @@ never its message or traceback. `updated`, when the queue knows it, becomes
 The task ID is a `TaskTokens` token, so a runner keeps no store: HMAC-SHA256
 (standard library) over the job ID, the owner key, the tool, and the issue
 time, as `<body>.<signature>` in base64url. It is signed, not encrypted: its
-holder can read those. `secret` is a `str` or `bytes` of at least 16 bytes,
+holder can read those. `secret` is a `str` or `bytes` of at least 32 bytes,
 or a list of them (the first signs, all verify, so a secret can be rotated);
 `salt` separates uses of one secret; a token reads for `max_age` seconds,
 which is also the task's `ttlMs`. A forged, altered, or expired ID, or one
@@ -821,8 +973,9 @@ the `django-tasks-db` package.
 holding the result ID, the owner key, and the tool, and there is no store.
 With the default `secret=None` it is signed with Django's `SECRET_KEY` and
 also verified with `SECRET_KEY_FALLBACKS`, both read when first needed, so
-rotating the key the Django way keeps issued tasks readable; pass `secret=`
-to sign with a secret of your own instead. It is signed, not encrypted: its
+rotating the key the Django way keeps issued tasks readable (each must be at
+least 32 bytes; Django's generated keys are 50); pass `secret=` to sign with
+a secret of your own instead. It is signed, not encrypted: its
 holder can read those. A token is good for `max_age` seconds, which is also
 the task's `ttlMs`. Django Tasks cannot cancel, so `tasks/cancel` is acknowledged and the work
 goes on; progress messages go no further than queued and running. Arguments
@@ -847,7 +1000,7 @@ from micromcp import MCP, CeleryTasks
 
 app = Celery("reports", broker="redis://...", backend="redis://...")
 mcp = MCP("reports")
-jobs = CeleryTasks(secret="at least 16 bytes of secret")   # also max_age=, salt=, terminate=False
+jobs = CeleryTasks(secret=os.environ["MCP_TASK_SECRET"])  # 32+ bytes; max_age=, salt=, terminate=False
 
 @jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
 @app.task
@@ -960,6 +1113,7 @@ format:
 | Protocol | `PROTOCOL` (`"2026-07-28"`), `LEGACY_VERSIONS`, `WELL_KNOWN`, `SERVER_CARD`, `SERVER_CARD_MIME`, `SERVER_CARD_SCHEMA` |
 | Skills | `SKILLS_EXT`, `DIRECTORY_MIME`, `SKILL_MAX_FILES`, `SKILL_MAX_BYTES` |
 | Tasks | `TASKS_EXT`, and the defaults `TASK_TIMEOUT`, `TASK_RESULT_TTL`, `TASK_POLL`, `TASK_WORKERS`, `MAX_TASKS` |
+| Asking the user | the default `ASK_TTL` (600 seconds a `requestState` is valid) |
 | `_meta` keys | `META_VER`, `META_CAPS`, `META_CLIENT`, `META_SERVER`, `META_SUB`, `META_LOG` (and its `LOG_LEVELS`) |
 | Error codes | `PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `HEADER_MISMATCH`, `MISSING_CAPABILITY`, `UNSUPPORTED_VERSION`, `UNAUTHORIZED`, `FORBIDDEN` |
 | Methods and headers | `HANDSHAKE_METHODS`, `LIST_METHODS`, `ROUTING_HEADERS`, `SINGLETON_HEADERS`, `CORS_HEADERS` |
@@ -976,12 +1130,16 @@ Implemented: `server/discover`, `tools/list`, `tools/call`, `resources/list`,
 plus progress and logging notifications; with a skill registered, `skills/list`,
 `skills/get`, and `resources/directory/read`; with a tool registered with
 `task=` (experimental), `tasks/get`, `tasks/cancel`, and `tasks/update`, in one
-process (see Tasks).
+process (see Tasks); and asking the user (`ctx.ask`): elicitation in form and
+URL mode, plus raw `sampling/createMessage` and `roots/list` requests, carried
+by Multi Round-Trip Requests (`input_required` and `requestState`) on
+`tools/call`, `prompts/get`, and `resources/read`, and by `input_required`
+inside a task (see Asking the user).
 
 Deliberately not implemented: sessions, resumable streams, change
 notifications (`subscriptions/listen` is accepted and closed gracefully),
-`completion/complete`, MRTR/elicitation, pagination cursors, and being an
-OAuth authorization server. The initialize-handshake era is refused by
+`completion/complete`, elicitation for 2025-era clients (over a session),
+pagination cursors, and being an OAuth authorization server. The initialize-handshake era is refused by
 default and served per request, without sessions, with `legacy="stateless"`.
 
 Requests without an `id` (JSON-RPC notifications) pass the Origin, Host, and
