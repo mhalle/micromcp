@@ -577,6 +577,322 @@ keeps working that long. For development and tests,
 `OAuth.static({"dev-token": {"sub": "me", "scope": "todos:write"}})` stands in
 for a provider and yields the same principal.
 
+## Tasks (experimental)
+
+A tool that may run longer than one HTTP request can answer with a task: a
+handle the client polls with `tasks/get` until the result is there. This is
+the Tasks extension (`io.modelcontextprotocol/tasks`, ext-tasks v0.2.3), and
+it is experimental here until the extension settles.
+
+```python
+from micromcp import ASGIServer, Context, MemoryTaskStore
+
+@mcp.tool(task=True)
+async def render(scene: str, ctx: Context) -> dict:
+    for i, frame in enumerate(frames(scene), 1):
+        if ctx.cancelled:
+            break
+        await ctx.report_progress(i, 90, f"frame {i} of 90")
+    return {"url": "..."}
+
+app = ASGIServer(mcp, tasks=MemoryTaskStore())   # the store is never implicit
+```
+
+Tasks that run in this process need a store, and you choose it: building a
+server with no `tasks=` over a tool that has `task=` and no `runner=` raises
+`ValueError`, naming the tool. `MemoryTaskStore()` keeps tasks in this
+process's memory, right for one process (see Limits below); the choice is
+explicit so that nobody ends up on per-process memory under several workers
+without having said so. Tools with a `runner=` (below) need no store.
+
+| `task=` | Client declared the extension | Client did not |
+|---|---|---|
+| `False` (default) | inline result | inline result |
+| `True` | task | inline result |
+| `"required"` | task | `-32021` (`400`), naming the extension |
+
+A client declares the extension per request, in
+`_meta["io.modelcontextprotocol/clientCapabilities"].extensions`; the server
+advertises it in `server/discover` only when a task can actually be made: a
+store was given and a tool has `task=` without a runner, or a tool has a
+runner. A tool given `task=` after the server was built, when no store was,
+cannot have tasks: a `task=True` one runs inline (one error is logged for the
+tool), and a `task="required"` one answers a declaring client with a logged
+`500` (`-32021` still for one that did not declare). A bad call never
+becomes a task: an unknown or hidden tool, bad arguments, a failed sign-in,
+and a guard's refusal are answered at once, as for any call. Otherwise the
+record is written, then the handler is scheduled, and the answer is the
+handle (`resultType: "task"`, `taskId`, `status: "working"`, `ttlMs`,
+`pollIntervalMs`). `tasks/get` returns the task with its result inlined once
+`completed` (exactly the result an inline call would have answered), or its
+JSON-RPC error once `failed`.
+
+| The handler | Task status |
+|---|---|
+| returns | `completed`, after the same content and `outputSchema` checks as inline |
+| raises an ordinary exception | `completed`, an `isError` result with the exception text |
+| raises `micromcp.Error` | `failed`, with `{code, message, data}` |
+| is cancelled (`tasks/cancel`) and unwinds | `cancelled` |
+| runs past `task_timeout` | `failed`, `-32603` "task timed out" |
+
+The handler needs no second code path. `Context` keeps working: a
+`report_progress` message becomes the task's `statusMessage` (the numbers are
+dropped), log messages are dropped, `streaming` is false, and `cancelled`
+turns true on `tasks/cancel` or at the timeout. `ctx.task_id` is the task's ID
+(`None` inline), and `ctx.set_status(message)`, a plain method a sync handler
+may call from its thread, sets the status message directly. Status messages
+reach the store at most once a second; the latest always lands. A sync
+handler cannot be interrupted: one that never polls `ctx.cancelled` runs to
+its end, and its result is discarded.
+
+Options, on `Server` and `ASGIServer` alike:
+
+```python
+ASGIServer(mcp,
+           tasks=MemoryTaskStore(), # a TaskStore; required for task= tools with no runner
+           task_timeout=3600.0,     # seconds a task may run
+           task_result_ttl=3600.0,  # seconds a finished task is kept
+           task_poll=2.0,           # sent as pollIntervalMs
+           task_workers=8,          # threads for sync task handlers
+           max_tasks=64,            # running tasks; one more is refused with 503
+           task_owner=None)         # (principal) -> str; see below
+```
+
+Where the work runs: on `ASGIServer`, a task on the server's event loop; on
+`Server` (WSGI), the background loop that already runs async handlers, so
+the request returns at once and the WSGI `timeout=` does not apply to the
+task. Sync handlers run on their own `task_workers` pool, apart from the
+request pool; more sync tasks than threads wait for one (their timeout runs
+meanwhile). `close()`, which the ASGI lifespan calls, fails the tasks still
+running with "server shut down". `django_async_view` needs Django's ASGI
+handler for tasks: under its WSGI handler each request runs on a loop of its
+own that ends with it; use `django_view` there.
+
+Security. A task ID is 256 random bits. With `authenticate=`, each task is
+bound to its creator: the key is the principal's `sub`, paired with
+`claims["iss"]` when present (the shape `contrib.oauth` returns), or what
+`task_owner(principal)` returns. A principal with no derivable key fails task
+creation with a logged `500` rather than guessing. An unknown, expired, or
+another caller's task answers `-32602` "Task not found", alike in all three
+cases. Tool guards run when the task is created, not again on `tasks/get`, so
+`Unauthorized` raised inside a running task cannot become a `401`: it fails
+the task with `-32001`. Put scope checks in guards. Arguments are never
+stored, a stored result counts against `max_body` (a larger one fails the
+task with `-32603`), and task IDs and results never reach the log above
+debug.
+
+Limits of this first version: `MemoryTaskStore` lives in one process, so under several workers a `tasks/get` must reach the worker that
+created the task (route `tasks/*` by `Mcp-Name`; a forked worker logs a
+warning once). A finished task is kept `task_result_ttl` seconds, and an
+expired one is "not found". No task ever enters `input_required`, so
+`tasks/update` validates, checks the task is yours, and acknowledges;
+`notifications/tasks` are not sent (a `subscriptions/listen` naming `taskIds`
+is acknowledged without them, which tells the client to poll). A 2025-era
+request never gets a task: its tools run inline, `task="required"` ones
+included, since that era cannot declare the extension, and `tasks/*` are
+unknown methods to it.
+
+### Runners
+
+A tool can name a *runner* that does its work somewhere else, a job queue or
+a worker pool, instead of in this process:
+
+```python
+mcp.tool(fn, task=True, runner=some_runner)   # runner=None: this process, as above
+```
+
+A runner is any object with three synchronous methods (the `TaskRunner`
+protocol): `start(core, tool, kwargs, owner, now)` hands a call over and
+returns its `TaskRecord` (with an ID the runner chose), or `None` to have the
+call run inline; `get(core, task_id, now)` returns the record for an ID it
+issued and `None` for any other; `cancel(core, rec, now)` may do nothing. The
+server calls them on its request pool, never on the event loop. A runner
+reports results through `core.tool_result(tool, value)`, which answers
+exactly as an inline call would (content conversion, `outputSchema` check,
+envelope), and `core.tool_error(text)`, an `isError` result.
+
+Everything around the runner stays the server's: the checks before a task
+exists, `-32021`, the `Mcp-Name` binding, the owner check, and one "Task not
+found" for anything a runner does not claim (a runner that raises in `get` is
+logged and read as not claiming it; one that raises in `start` is a logged
+`500`). `tasks/*` ask each runner, then the in-process store if one was
+given. `task_timeout`, `max_tasks`, and `task_workers` apply only to
+in-process tasks. Since the
+arguments cross a process boundary, a runner's tool receives the JSON values
+the client sent, validated but not converted (a `date` parameter gets a
+string), inline too, and it may not take a `Context`.
+
+### Queue runners
+
+Most runners are a job queue that can look a job up by its ID. `QueueRunner`
+is that runner with the queue left out: subclass it, supply two hooks, and it
+does the rest (the task ID, the owner, the expiry, and the mapping to MCP
+task states). `DjangoTasks` is one; an adapter for another queue is a page.
+
+```python
+from micromcp import JobState, QueueRunner
+
+class MyQueue(QueueRunner):
+    def enqueue(self, tool, job, kwargs):        # -> the queue's job ID, or None: run inline
+        return job.submit(**kwargs).id
+
+    def lookup(self, tool, job, job_id):         # -> JobState, or None: no such job
+        s = job.status(job_id)
+        if s is None:
+            return None
+        if s.finished:
+            return JobState("done", value=s.value, updated=s.finished_at)
+        return JobState("running" if s.started else "queued")
+
+    def stop(self, tool, job, job_id):           # optional; the default does nothing
+        job.revoke(job_id)
+
+runner = MyQueue(secret="at least 16 bytes of secret")   # also salt=, max_age=86400.0
+runner.add(mcp, build_report, the_job)                   # mcp.tool()'s options, plus required=False
+```
+
+`job` is whatever the adapter enqueues for a tool; `add` registers `fn` as
+the tool (`task=True`, or `"required"`, with `runner=` itself) and keeps
+`job` under its name. One runner serves one MCP; another job under a name it
+already holds is refused (`same_job(a, b)` decides, by identity by default).
+The hooks are synchronous and run on the server's pool threads.
+
+| `lookup` returns | MCP task |
+|---|---|
+| `JobState("queued")`, `("running")` | `working`, the state's `message` or "queued" / "running" |
+| `JobState("done", value=...)` | `completed`, `core.tool_result(tool, value)` |
+| `JobState("failed", error="KeyError")` | `completed`, `isError` "<tool> failed: KeyError" ("<tool> failed" with no `error`) |
+| `JobState("cancelled")` | `cancelled` |
+| `None` | "Task not found" |
+| raises, or an unknown state | logged; `working`, "status unavailable" |
+
+`error` is shown to the caller: by convention the exception's class name,
+never its message or traceback. `updated`, when the queue knows it, becomes
+`lastUpdatedAt` (never before creation).
+
+The task ID is a `TaskTokens` token, so a runner keeps no store: HMAC-SHA256
+(standard library) over the job ID, the owner key, the tool, and the issue
+time, as `<body>.<signature>` in base64url. It is signed, not encrypted: its
+holder can read those. `secret` is a `str` or `bytes` of at least 16 bytes,
+or a list of them (the first signs, all verify, so a secret can be rotated);
+`salt` separates uses of one secret; a token reads for `max_age` seconds,
+which is also the task's `ttlMs`. A forged, altered, or expired ID, or one
+for a tool this runner does not hold, is "Task not found" without a hook
+being called. With `secret=None`, the runner asks its `secrets()` hook once,
+on first use (`DjangoTasks` answers with `SECRET_KEY`).
+
+### Django Tasks
+
+`DjangoTasks` runs task tools on Django 6.0's Tasks framework (`django.tasks`):
+`tools/call` enqueues on the task's backend, and `tasks/get` reads the
+`TaskResult` back, so the web process runs nothing, any worker can answer,
+and a task survives a restart.
+
+```python
+from django.tasks import task
+from micromcp import MCP, DjangoTasks
+
+mcp = MCP("reports")
+jobs = DjangoTasks()                  # one per MCP; secret=None, max_age=86400.0, salt="micromcp.tasks"
+
+@jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
+@task
+def build_report(account: int, fmt: str = "pdf") -> dict:
+    ...
+```
+
+`jobs.tool` registers the task's function as a tool, with `task=True`
+(`"required"` with `required=True`), and returns the Django `Task`
+unchanged, so `build_report.enqueue(...)` still works elsewhere. A client
+that does not declare the extension gets the function run inline. So does
+every client when the task's backend cannot read results back
+(`supports_get_result` is false, as for Django's own immediate and dummy
+backends): use a queue backend that can, such as the database backend of
+the `django-tasks-db` package.
+
+| Django `TaskResult` | MCP task |
+|---|---|
+| `READY` | `working`, "queued" |
+| `RUNNING` | `working`, "running" |
+| `SUCCESSFUL` | `completed`, the return value as an inline call would answer it |
+| `FAILED` | `completed`, `isError` "<tool> failed: <ExceptionClass>"; no message or traceback |
+
+`DjangoTasks` is a `QueueRunner`, so the task ID is a `TaskTokens` token
+holding the result ID, the owner key, and the tool, and there is no store.
+With the default `secret=None` it is signed with Django's `SECRET_KEY` and
+also verified with `SECRET_KEY_FALLBACKS`, both read when first needed, so
+rotating the key the Django way keeps issued tasks readable; pass `secret=`
+to sign with a secret of your own instead. It is signed, not encrypted: its
+holder can read those. A token is good for `max_age` seconds, which is also
+the task's `ttlMs`. Django Tasks cannot cancel, so `tasks/cancel` is acknowledged and the work
+goes on; progress messages go no further than queued and running. Arguments
+and return values must be JSON, and the arguments are kept in Django's queue.
+If the backend cannot be read (a database blip), a valid task reads as still
+`working` with "status unavailable" rather than as gone, so the client polls
+again. Run inline, a failing function answers with its exception text, as
+any tool does; only a queued job's failure is reduced to the class name.
+Enqueueing and reading a result close stale database connections before and
+after, as a request would.
+
+### Celery
+
+`CeleryTasks` runs task tools on Celery: `tools/call` sends the job to the
+task's queue with `apply_async`, and `tasks/get` reads its `AsyncResult` back
+from the result backend. The web process runs nothing, any web worker can
+answer, and a task survives a restart.
+
+```python
+from celery import Celery
+from micromcp import MCP, CeleryTasks
+
+app = Celery("reports", broker="redis://...", backend="redis://...")
+mcp = MCP("reports")
+jobs = CeleryTasks(secret="at least 16 bytes of secret")   # also max_age=, salt=, terminate=False
+
+@jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
+@app.task
+def build_report(account: int, fmt: str = "pdf") -> dict:
+    ...
+```
+
+`jobs.tool` registers the task's plain function as a tool, with `task=True`
+(`"required"` with `required=True`), and returns the Celery task unchanged,
+so `build_report.delay(...)` still works elsewhere. A `bind=True` task is
+refused. A client that does not declare the extension gets the function run
+inline. So does every client when the app has no result backend or the task
+has `ignore_result`, since nobody could ever read such a job back.
+
+| Celery state | MCP task |
+|---|---|
+| `PENDING`, `RECEIVED` | `working`, "queued" |
+| `STARTED` | `working`, "running" (needs `task_track_started`) |
+| `RETRY` | `working`, "retrying" |
+| a custom state (`update_state`) | `working`, the state's name |
+| `SUCCESS` | `completed`, the return value as an inline call would answer it |
+| `FAILURE` | `completed`, `isError` "<tool> failed: <ExceptionClass>"; no message or traceback |
+| `REVOKED` | `cancelled` |
+
+The task ID is a token signed with `secret` (HMAC-SHA256; pass a list to
+rotate) holding Celery's job ID, the owner key, and the tool, so there is no
+store. It is signed, not encrypted: its holder can read those. A token is
+good for `max_age` seconds, which is also the task's `ttlMs`. Keep `max_age`
+at or below Celery's `result_expires`, since after that a finished job reads
+as queued again.
+
+`tasks/cancel` revokes the job. Revoking is Celery's, with its limits: it
+reaches only workers running at that moment (unless they keep revokes with
+`--statedb`); a job no worker has started is dropped and reads `cancelled`;
+a running one stops only with `terminate=True`; and a job a worker has
+already handed to its pool (the threads pool takes several ahead) can still
+run, and then reads `completed` even after reading `cancelled`.
+
+Arguments and return values must be JSON, and the arguments are kept in the
+broker. If the backend cannot be read, a valid task reads as still `working`
+with "status unavailable" rather than as gone. Run inline, a failing function
+answers with its exception text, as any tool does; only a queued job's
+failure is reduced to the class name. Install with the `celery` extra;
+importing `micromcp` never imports Celery.
+
 ## Mounting
 
 ```python
@@ -643,8 +959,9 @@ format:
 |---|---|
 | Protocol | `PROTOCOL` (`"2026-07-28"`), `LEGACY_VERSIONS`, `WELL_KNOWN`, `SERVER_CARD`, `SERVER_CARD_MIME`, `SERVER_CARD_SCHEMA` |
 | Skills | `SKILLS_EXT`, `DIRECTORY_MIME`, `SKILL_MAX_FILES`, `SKILL_MAX_BYTES` |
+| Tasks | `TASKS_EXT`, and the defaults `TASK_TIMEOUT`, `TASK_RESULT_TTL`, `TASK_POLL`, `TASK_WORKERS`, `MAX_TASKS` |
 | `_meta` keys | `META_VER`, `META_CAPS`, `META_CLIENT`, `META_SERVER`, `META_SUB`, `META_LOG` (and its `LOG_LEVELS`) |
-| Error codes | `PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `HEADER_MISMATCH`, `UNSUPPORTED_VERSION`, `UNAUTHORIZED` |
+| Error codes | `PARSE_ERROR`, `INVALID_REQUEST`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `INTERNAL_ERROR`, `HEADER_MISMATCH`, `MISSING_CAPABILITY`, `UNSUPPORTED_VERSION`, `UNAUTHORIZED` |
 | Methods and headers | `HANDSHAKE_METHODS`, `LIST_METHODS`, `ROUTING_HEADERS`, `SINGLETON_HEADERS`, `CORS_HEADERS` |
 | Tunable defaults | `MAX_BODY`, `MAX_URI`, `MAX_DEPTH`, `OFFLOAD_BYTES`, `QUEUE_SIZE`, `STREAM_BUDGET`, `KEEPALIVE`, `CANCEL_GRACE`, `WORKERS` |
 
@@ -657,7 +974,9 @@ arguments shown under Auth, not by assigning to the module. `log` is the
 Implemented: `server/discover`, `tools/list`, `tools/call`, `resources/list`,
 `resources/read`, `resources/templates/list`, `prompts/list`, `prompts/get`,
 plus progress and logging notifications; with a skill registered, `skills/list`,
-`skills/get`, and `resources/directory/read`.
+`skills/get`, and `resources/directory/read`; with a tool registered with
+`task=` (experimental), `tasks/get`, `tasks/cancel`, and `tasks/update`, in one
+process (see Tasks).
 
 Deliberately not implemented: sessions, resumable streams, change
 notifications (`subscriptions/listen` is accepted and closed gracefully),

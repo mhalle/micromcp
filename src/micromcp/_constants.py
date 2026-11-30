@@ -36,6 +36,10 @@ DIRECTORY_MIME = "inode/directory"
 SKILL_MAX_FILES = 512
 SKILL_MAX_BYTES = 16 * 1024 * 1024
 
+# Tasks (extension io.modelcontextprotocol/tasks, experimental): a tools/call
+# answered with a handle the client polls. Declared by `task=` on a tool.
+TASKS_EXT = "io.modelcontextprotocol/tasks"
+
 # JSON-RPC / MCP error codes
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -43,6 +47,7 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602          # also an unknown tool, prompt, or resource (2026-07-28)
 INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020         # spec-allocated
+MISSING_CAPABILITY = -32021      # spec-allocated; data.requiredCapabilities names what is missing
 UNSUPPORTED_VERSION = -32022     # spec-allocated; must carry data.supported + data.requested
 UNAUTHORIZED = -32001            # implementation-defined; HTTP 401 (403 for insufficient_scope)
 
@@ -68,4 +73,9 @@ STREAM_BUDGET = 64 * 1024 * 1024   # notification bytes one call may emit
 KEEPALIVE = 15.0             # seconds of SSE silence before a comment frame is sent
 CANCEL_GRACE = 2.0           # seconds a cancelled handler gets to unwind before we log it
 WORKERS = 32                 # thread-pool size for sync handlers
+TASK_TIMEOUT = 3600.0        # seconds a task may run before it is cancelled and failed
+TASK_RESULT_TTL = 3600.0     # seconds a finished task is kept after it ends
+TASK_POLL = 2.0              # seconds, sent to clients as pollIntervalMs
+TASK_WORKERS = 8             # thread-pool size for sync task handlers
+MAX_TASKS = 64               # tasks running at once; one more is refused with 503
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # the LLM-side tool-name grammar
