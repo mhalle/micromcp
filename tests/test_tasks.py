@@ -293,9 +293,11 @@ def build(max_result=None) -> MCP:
     @mcp.tool(task=True)
     def chatty(ctx: Context) -> str:
         """Floods set_status from a pool thread, then waits."""
+        began = time.monotonic()
         for i in range(50):
             ctx.set_status(f"m{i}")
             time.sleep(0.005)
+        SEEN["chatty_took"] = time.monotonic() - began
         while not RELEASE.is_set():
             time.sleep(0.01)
         return "quiet now"
@@ -490,9 +492,14 @@ def suite(kind, make):
     store.set_message = spy
     h = start(c, "chatty")
     tid = h["taskId"]
-    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "m49", 3.0)
+    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "m49", 30.0)
     check(T + "the latest message lands", result(get(c, tid)).get("statusMessage"), "m49")
-    check(T + "50 messages, at most 2 store writes", len(calls) <= 2, True)
+    # The first message is written at once and the latest waiting one each
+    # second after: two writes for a loop that takes a quarter second, and
+    # one more for each whole second a slow machine stretches it to.
+    allowed = 2 + int(SEEN["chatty_took"])
+    check(T + f"50 messages in {SEEN['chatty_took']:.2f}s, at most {allowed} store writes",
+          len(calls) <= allowed, True)
     RELEASE.set()
     check(T + "completed", wait_for(c, tid).get("status"), "completed")
     RELEASE.clear()
