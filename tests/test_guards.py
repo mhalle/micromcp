@@ -158,9 +158,9 @@ with warnings.catch_warnings():
           err(rpc(app, "tools/call", {"name": "staff_only", "arguments": {}}, auth="Bearer guest"))[:2],
           (400, -32602))
     check("an async guard raising Unauthorized answers 401",
-          err(rpc(app, "tools/call", {"name": "login", "arguments": {}}))[:2], (401, -32001))
+          err(rpc(app, "tools/call", {"name": "login", "arguments": {}}))[:2], (401, 401))
     check("an async guard raising insufficient_scope answers 403",
-          err(rpc(app, "tools/call", {"name": "scoped", "arguments": {}}))[:2], (403, -32001))
+          err(rpc(app, "tools/call", {"name": "scoped", "arguments": {}}))[:2], (403, 403))
     check("resources/list hides an async-guarded resource",
           [r["uri"] for r in rpc(app, "resources/list")[1]["result"]["resources"]], [])
     check("resources/templates/list hides an async-guarded template",

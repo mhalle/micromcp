@@ -49,7 +49,14 @@ INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020         # spec-allocated
 MISSING_CAPABILITY = -32021      # spec-allocated; data.requiredCapabilities names what is missing
 UNSUPPORTED_VERSION = -32022     # spec-allocated; must carry data.supported + data.requested
-UNAUTHORIZED = -32001            # implementation-defined; HTTP 401 (403 for insufficient_scope)
+# Authorization errors are this server's own, so their codes sit outside the
+# JSON-RPC reserved range (-32768..-32000), where the spec says to put codes it
+# does not define: -32000..-32019 is a legacy band new servers should not use
+# (and -32001 is the SDK's request timeout), and -32020..-32099 is the spec's.
+# They mirror the HTTP status, so an error that has to travel in-band (a stream
+# already open, a failed task) still says which of the two it was.
+UNAUTHORIZED = 401               # authentication required, or the token is invalid
+FORBIDDEN = 403                  # insufficient_scope
 
 # Methods that exist only in the initialize-handshake era (2024-11-05 .. 2025-11-25).
 # Refused precisely by default; answered per request under legacy="stateless".

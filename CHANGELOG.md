@@ -60,6 +60,14 @@ pass on both transports.
 - **Skills frontmatter:** the plain values `<<` and `=`, and a tab inside a
   plain value, are refused (PyYAML refuses them, so a host could not load the
   file); quoted, they are fine.
+- **Authorization errors carry `401` or `403` as their JSON-RPC code,**
+  the HTTP status again, in place of `-32001` for both. `-32001` sits in the
+  band the spec says new servers should not use, and the official SDK reads
+  it as a request timeout; the spec says to put a server's own codes outside
+  the JSON-RPC reserved range. New constant `FORBIDDEN`; `UNAUTHORIZED` is
+  now `401`. The status, the `WWW-Authenticate` challenge, and everything a
+  client acts on are unchanged. **Behavior change** for anything that
+  matched on `-32001`.
 - **`subscriptions/listen` on WSGI sends the acknowledgment.** A client that
   accepts SSE gets a finished `text/event-stream` body, the acknowledgment
   first and then the result, as the spec orders them; it was the JSON result

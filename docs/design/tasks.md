@@ -184,7 +184,8 @@ completed task with `isError`. This table follows that.
 Two consequences worth documenting for users:
 
 - `Unauthorized` raised inside a running task cannot become an HTTP 401 with
-  its challenge. It ends the task as `failed` with `-32001`. Scope checks
+  its challenge. It ends the task as `failed` with error code `401` (or
+  `403`; it was `-32001` when this was written). Scope checks
   belong in guards, which run before the task is created.
 - To keep both code paths identical, the tail of the `tools/call` branch in
   `_dispatch` (content conversion, `outputSchema` check, exception mapping)

@@ -109,7 +109,7 @@ check("a handler's insufficient_scope answers 403", s, 403)
 check("... with the step-up challenge", h.get("www-authenticate"),
       f'Bearer resource_metadata="{WK}", scope="files:write", error="insufficient_scope", '
       f'error_description="{STEP_UP}"')
-check("... and -32001 in the body", j["error"]["code"], -32001)
+check("... and the status again as the code in the body", j["error"]["code"], 403)
 
 print("streaming tools keep an early Error's status (core)")
 STREAM_HDRS = {"content-type": "application/json", "accept": "application/json, text/event-stream",
@@ -171,7 +171,7 @@ check("a Context tool failing before its first notification keeps its 403",
       (403, "application/json", True))
 s, h, b = asgi_call(aapp, "chatty")
 check("... after a notification the stream is open and the error in-band",
-      (s, h.get("content-type"), b'"code": -32001' in b), (200, "text/event-stream", True))
+      (s, h.get("content-type"), b'"code": 403' in b), (200, "text/event-stream", True))
 s, h, b = asgi_call(aapp, "quiet")
 check("a silent Context tool still streams, keepalives first",
       (s, h.get("content-type"), b.startswith(b": keepalive"), b'"done": true' in b),
