@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-11-30
+
+Long-running tools and questions to the user, both experimental, and a round
+of conformance fixes.
+
+- **Tasks:** a tool can run as a task the client polls, in process or on a
+  queue (adapters for Django Tasks and Celery).
+- **Asking the user:** a handler can ask a question in the middle of a call.
+- **Conformance:** fixes found by running the official conformance suite and
+  the `mcp`, FastMCP, and TypeScript clients against micromcp; those checks
+  are now in the repository.
+
+Three fixes change what 0.3.1 did, and are marked **Behavior change** below:
+the answer to a handshake method sent in a 2026-07-28 envelope, the HTTP
+status of errors sent to 2025-era clients, and the JSON-RPC code of
+authorization errors (`401`/`403`, was `-32001`).
 
 ### Conformance
 Found by running the official conformance suite
