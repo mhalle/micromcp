@@ -1,6 +1,20 @@
-"""Django adapters: views, and Django Tasks as a task runner. Django is
-imported lazily, when a view is built or a task is registered or read, so
-importing micromcp never imports Django."""
+"""Django adapters: views, and Django Tasks as a task runner.
+
+These are low-level adapters, not a Django app. There is nothing to add to
+INSTALLED_APPS: no models or migrations, no settings, no URL include, no
+system checks. They connect a micromcp server to Django's request handling
+and task queue, and everything else stays micromcp's:
+
+- The caller is whoever the server's `auth=` says it is. Django's
+  `request.user`, sessions, and permissions are not consulted.
+- A task tool runs in the web process, not on the queue, for a client that
+  does not declare the Tasks extension, and for every client when the task's
+  backend cannot read results back (Django's default backend cannot).
+- A queued job receives the tool's JSON arguments and nothing about the
+  caller.
+
+Django is imported lazily, when a view is built or a task is registered or
+read, so importing micromcp never imports Django."""
 
 from __future__ import annotations
 
