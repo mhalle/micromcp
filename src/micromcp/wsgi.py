@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import threading
 
 from ._constants import INTERNAL_ERROR, INVALID_REQUEST, log
 from .core import _STATUS, _Core, _Fork, _encode
-from .errors import _err
+from .errors import _Reply, _err
 from .registry import _is_async
 
 
@@ -63,6 +64,35 @@ class Server(_Core):
                             "callable) goes to ASGIServer(fallback=...)")
         self._runner = _Loop()
 
+    async def _answer(self, http_method, headers, raw):
+        """`handle`, plus the one stream WSGI can serve: `subscriptions/listen`.
+
+        The spec makes the acknowledgment the first message of a subscription,
+        and this server's subscriptions are over as soon as they begin (it has
+        no change notifications to send): acknowledgment, result, close. So
+        the whole stream is known up front and goes out as one finished
+        `text/event-stream` body, with no need to hold a connection open,
+        which WSGI could not do portably. Anything else is `handle`.
+        """
+        early, req = await self.prepare(http_method, headers, raw)
+        if early is not None:
+            return early
+        if req[0] != "subscriptions/listen" or not self.wants_stream(req, headers):
+            return await self.respond(req, headers=headers)
+        frames = []
+
+        async def emit(method, params):
+            frames.append(b"data: " + json.dumps(
+                {"jsonrpc": "2.0", "method": method, "params": params},
+                allow_nan=False).encode() + b"\n\n")
+
+        reply = await self.respond(req, emit, headers=headers)
+        if reply[0] != 200:
+            return reply                 # a refusal keeps its status and JSON body
+        frames.append(b"data: " + _encode(200, reply[1])[1] + b"\n\n")
+        return _Reply(200, b"".join(frames), [("Content-Type", "text/event-stream"),
+                                              ("Cache-Control", "no-cache")])
+
     def __call__(self, environ, start_response):
         headers = {k[5:].replace("_", "-").lower(): v
                    for k, v in environ.items() if k.startswith("HTTP_")}
@@ -107,13 +137,14 @@ class Server(_Core):
                 else:
                     try:
                         reply = self._runner.run(
-                            self.handle(http_method, headers, raw), self.timeout)
+                            self._answer(http_method, headers, raw), self.timeout)
                     except concurrent.futures.TimeoutError:
                         log.error("request exceeded timeout=%ss", self.timeout)
                         reply = _err(500, None, INTERNAL_ERROR, "Internal error")
 
         status, payload = reply
-        status, data = _encode(status, payload)
+        # Bytes are a body already made (the event stream above); the rest is JSON.
+        status, data = (status, payload) if isinstance(payload, bytes) else _encode(status, payload)
         own = getattr(reply, "headers", ())
         # A 304's length would be the 200's, so it sends none; an answer that
         # names its own Content-Type (the Server Card) keeps it.
@@ -123,5 +154,9 @@ class Server(_Core):
         if http_method == "HEAD":                     # same head as GET, no body
             data = b""
         hdrs += self.extra_headers(http_method, headers, status, own)
+        # PEP 3333 forbids hop-by-hop headers from an application, and waitress
+        # and wsgiref turn one into a 500: the `Connection: close` an oversized
+        # body earns under ASGI stays out here, and the server decides.
+        hdrs = [(k, v) for k, v in hdrs if k.lower() != "connection"]
         start_response(_STATUS.get(status, f"{status} Error"), hdrs)
         return [data]

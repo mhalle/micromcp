@@ -306,6 +306,17 @@ def _jsonable_default(v):
         return _MISSING
 
 
+def _has_key(node, key, depth=0) -> bool:
+    """Whether `key` appears as a member name anywhere in a JSON-like tree."""
+    if depth > MAX_DEPTH:
+        return False
+    if isinstance(node, dict):
+        return key in node or any(_has_key(v, key, depth + 1) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_key(v, key, depth + 1) for v in node)
+    return False
+
+
 def _input_schema(fn) -> tuple[dict, dict]:
     """Return (inputSchema, inject) where inject records the Principal/Context
     parameter names and the resolved hints used to deserialize arguments."""
@@ -354,6 +365,15 @@ def _input_schema(fn) -> tuple[dict, dict]:
         defs.update(s.pop("$defs", {}))
         if name in docs:
             s = {**s, "description": docs[name]}
+        if type(p.default).__name__ == "FieldInfo" \
+                and type(p.default).__module__.startswith("pydantic"):
+            # `x: int = Field(default=3, ge=0)` works in pydantic-based
+            # servers. Here the handler would receive the FieldInfo object
+            # itself when the argument is omitted, and the constraints would
+            # be dropped, so it is refused rather than half-honored.
+            raise TypeError(f"{_fname(fn)}: parameter {name!r} defaults to a pydantic Field(); "
+                            f"give it a plain default (and a pydantic model parameter for "
+                            f"constraints)")
         if p.default is inspect.Parameter.empty:
             required.append(name)
         else:
@@ -362,6 +382,13 @@ def _input_schema(fn) -> tuple[dict, dict]:
                 s = {**s, "default": d}
         props[name] = s
     out = {"type": "object", "properties": props}
+    if _has_key(props, "x-mcp-header") or _has_key(defs, "x-mcp-header"):
+        # The transport says a server MUST check an `Mcp-Param-*` header
+        # against the argument it mirrors. This server does not read those
+        # headers, so it must not publish the annotation that makes clients
+        # send them (a pydantic `json_schema_extra` can carry one in).
+        raise TypeError(f"{_fname(fn)}: the input schema carries 'x-mcp-header', which this "
+                        f"server does not validate; remove the annotation")
     if required:
         out["required"] = required
     if not var_kw:
@@ -371,8 +398,56 @@ def _input_schema(fn) -> tuple[dict, dict]:
     return out, inject
 
 
+# Validation keywords `_check` does not implement. A schema the server
+# generates never has them; a hand-written `output_schema` might, and a rule
+# that is advertised but not enforced would let the server send structured
+# content that breaks its own schema, so such a schema is refused when the tool
+# is registered. Annotations (title, description, default, x-...) are fine.
+_UNCHECKED = frozenset({
+    "not", "if", "then", "else", "dependentRequired", "dependentSchemas", "propertyNames",
+    "patternProperties", "minProperties", "maxProperties", "contains", "minContains",
+    "maxContains", "unevaluatedProperties", "unevaluatedItems", "$dynamicRef",
+    "$recursiveRef", "contentEncoding", "contentMediaType", "contentSchema",
+})
+_SUBSCHEMAS = ("items", "additionalProperties")            # one schema each
+_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SUBSCHEMA_MAPS = ("properties", "$defs")
+
+
+def _unchecked_keyword(schema, where="output_schema", depth=0):
+    """The first keyword in `schema` that `_check` would silently ignore, as
+    "<path>: <keyword>", or None."""
+    if not isinstance(schema, dict) or depth > MAX_DEPTH:
+        return None
+    for key in schema:
+        if key in _UNCHECKED:
+            return f"{where}: {key!r}"
+    for key in _SUBSCHEMAS:
+        found = _unchecked_keyword(schema.get(key), f"{where}.{key}", depth + 1)
+        if found:
+            return found
+    for key in _SUBSCHEMA_LISTS:
+        subs = schema.get(key)
+        for i, sub in enumerate(subs if isinstance(subs, list) else ()):
+            found = _unchecked_keyword(sub, f"{where}.{key}[{i}]", depth + 1)
+            if found:
+                return found
+    for key in _SUBSCHEMA_MAPS:
+        subs = schema.get(key)
+        for name, sub in (subs.items() if isinstance(subs, dict) else ()):
+            found = _unchecked_keyword(sub, f"{where}.{key}.{name}", depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _output_schema(fn, explicit):
     if explicit is not None:
+        found = _unchecked_keyword(explicit)
+        if found:
+            raise ValueError(f"{found} is a rule this server does not check, so results "
+                             f"could break the schema it advertises; remove it, or enforce "
+                             f"it in the tool")
         return _hoist_defs(dict(explicit))
     ret = _hints(fn).get("return")
     if ret is not None and (typing.is_typeddict(ret) or dataclasses.is_dataclass(ret)):
@@ -387,6 +462,8 @@ def _from_json(v, ann, depth=0):
     if depth > MAX_DEPTH:
         raise ValueError("nested too deeply")
     ann = _unwrap(ann)
+    if ann is int and isinstance(v, float) and v.is_integer():
+        return int(v)                        # 5.0 passed the schema as an integer
     if v is None or ann is None or ann is inspect.Parameter.empty or ann is typing.Any \
             or isinstance(ann, str) or ann in _PRIM:
         return v
@@ -411,7 +488,10 @@ def _from_json(v, ann, depth=0):
     origin, args = typing.get_origin(ann), typing.get_args(ann)
     if origin is typing.Literal:
         for a in args:                       # map a Literal[Enum.X] value back to the member
-            if isinstance(a, enum.Enum) and a.value == v and type(a.value) is type(v):
+            if isinstance(a, enum.Enum) and _same(a.value, v):
+                return a
+        for a in args:                       # and 1.0 back to the literal 1 it matched
+            if not isinstance(a, enum.Enum) and _same(a, v):
                 return a
         return v
     if origin in (typing.Union, types.UnionType):
@@ -436,7 +516,11 @@ def _from_json(v, ann, depth=0):
 
 # ---------------------------------------------------------------- validator
 _CHECKS = {
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    # JSON Schema's integer is any number with no fractional part: 5.0 is one
+    # (Python and some models write it that way). `_from_json` hands an `int`
+    # parameter the int.
+    "integer": lambda v: (isinstance(v, int) and not isinstance(v, bool))
+    or (isinstance(v, float) and v.is_integer()),
     "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
     "string": lambda v: isinstance(v, str),
     "boolean": lambda v: isinstance(v, bool),
@@ -447,7 +531,13 @@ _CHECKS = {
 
 
 def _same(a, b) -> bool:
-    """Equality that does not let True == 1 or 1.0 == 1."""
+    """JSON equality: numbers compare by value (1.0 is 1, as JSON Schema says
+    of `const` and `enum`), but a boolean is never a number, and nothing else
+    crosses types."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
     return a == b and type(a) is type(b)
 
 
@@ -475,10 +565,10 @@ def _check(value, schema, path="", root=None, depth=0) -> str | None:
         if target is None:
             return f"{where}: unresolvable $ref {ref!r}"
         return _check(value, target, path, root, depth + 1)
-    if "anyOf" in schema:
-        if any(_check(value, s, path, root, depth + 1) is None for s in schema["anyOf"]):
-            return None
+    if "anyOf" in schema and not any(
+            _check(value, s, path, root, depth + 1) is None for s in schema["anyOf"]):
         return f"{where} matches none of the allowed types"
+    # (A value that matched goes on: keywords beside `anyOf` apply too.)
     if "oneOf" in schema:
         hits = sum(_check(value, s, path, root, depth + 1) is None for s in schema["oneOf"])
         if hits != 1:
@@ -523,7 +613,9 @@ def _check(value, schema, path="", root=None, depth=0) -> str | None:
                 parser(value)
             except ValueError:
                 return f"{where} is not a valid {schema['format']}"
-    if t == "array":
+    # Array and object keywords apply to any array or object, whether or not
+    # this (sub)schema names the type itself: beside `anyOf`, say.
+    if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             return f"{where} needs at least {schema['minItems']} items"
         if "maxItems" in schema and len(value) > schema["maxItems"]:
@@ -538,7 +630,7 @@ def _check(value, schema, path="", root=None, depth=0) -> str | None:
             err = _check(v, sub, f"{where}[{i}]", root, depth + 1) if sub else None
             if err:
                 return err
-    if t == "object":
+    if isinstance(value, dict):
         props = schema.get("properties", {})
         prefix = f"{path}." if path else ""
         for k in schema.get("required", ()):

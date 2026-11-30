@@ -141,11 +141,23 @@ check("good Origin -> 200", s, 200)
 # A handshake-era client must be refused with -32022 and our version list,
 # not a header complaint: -32022 is what a dual-era client reads as
 # "modern peer", so it reports a real incompatibility instead of guessing.
+OLD = {"MCP-Protocol-Version": "2025-11-25"}
 for legacy in ("initialize", "ping", "notifications/initialized"):
-    s, r = post(legacy)
-    check(f"{legacy} -> -32022", (s, r["error"]["code"]), (400, -32022))
-check("refusal advertises our version",
-      post("initialize")[1]["error"]["data"]["supported"], ["2026-07-28"])
+    s, r = post(legacy, meta=False, hdrs=OLD)
+    check(f"{legacy} without the envelope -> -32022", (s, r["error"]["code"]), (400, -32022))
+check("refusal advertises our version and names the one asked for",
+      post("initialize", meta=False, hdrs=OLD)[1]["error"]["data"],
+      {"supported": ["2026-07-28"], "requested": "2025-11-25"})
+# Inside a well-formed modern envelope the same names are simply methods this
+# revision does not have: 404/-32601, as the transport requires of any
+# unimplemented method (and the official conformance suite checks).
+for gone in ("initialize", "ping"):
+    s, r = post(gone)
+    check(f"{gone} in a modern envelope -> 404/-32601", (s, r["error"]["code"]), (404, -32601))
+# A missing required envelope field is a malformed request, -32602, not a
+# header mismatch: with no body value there is nothing to disagree with.
+s, r = post("tools/list", {"_meta": {META_CAPS: {}}}, meta=False)
+check("_meta without the protocol version -> 400/-32602", (s, r["error"]["code"]), (400, -32602))
 
 # JSON has no NaN or Infinity, but Python's parser accepts them; a handler must
 # never see them (a NaN timeout never expires, a NaN comparison is always false).

@@ -67,7 +67,11 @@ def _plain(text: str, where: str):
         return True
     if text in ("false", "False", "FALSE"):
         return False
-    if text in _YAML11_BOOL or _AMBIGUOUS_RE.search(text) or (
+    # `<<` and `=` are YAML 1.1's merge and value types, and a tab inside a
+    # plain scalar is an error to PyYAML: a host using it would refuse the
+    # whole file, so the frontmatter served must not contain them unquoted.
+    if text in ("<<", "=") or "\t" in text or text in _YAML11_BOOL \
+            or _AMBIGUOUS_RE.search(text) or (
             "_" in text and _NUMERIC_CHARS_RE.fullmatch(text)
             and any(c.isdigit() for c in text)):
         raise FrontmatterError(f"{where}: {text!r} reads differently across YAML parsers; "

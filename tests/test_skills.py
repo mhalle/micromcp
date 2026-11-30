@@ -343,7 +343,11 @@ for label, desc in [
 check("CRLF line endings are still fine",
       parse_frontmatter("---\r\nname: helper\r\ndescription: ok\r\n---\r\nbody")[0],
       {"name": "helper", "description": "ok"})
-check("a tab inside a value is still fine", parse_frontmatter(SK.format("a\tb"))[0]["description"], "a\tb")
+# PyYAML refuses a tab inside a plain value (YAML 1.2 allows it), so a host
+# using it could not load the file: refused here, fine once quoted.
+check("a tab inside a plain value is refused",
+      raises(lambda: parse_frontmatter(SK.format("a\tb")), FrontmatterError), "FrontmatterError")
+check("  and fine once quoted", parse_frontmatter(SK.format('"a\tb"'))[0]["description"], "a\tb")
 
 print("\nvalues YAML reads differently, or that JSON cannot carry")
 for label, text in [

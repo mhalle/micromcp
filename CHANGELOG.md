@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased
+
+### Conformance
+Found by running the official conformance suite
+(`modelcontextprotocol/conformance` 0.2.0-alpha.12) against micromcp, by
+differential testing against the Python and TypeScript SDK servers and
+clients, and by a review against the 2026-07-28 specification.
+`server-stateless` now passes on both transports.
+- **A handshake method inside a modern envelope is an unknown method.**
+  `initialize` or `ping` sent with a well-formed 2026-07-28 envelope is
+  answered `404` / `-32601`, as the transport requires of any method a server
+  does not implement. It was `400` / `-32022` with a `data` that named the
+  requested version as the supported one. A handshake-era client, which sends
+  no envelope, is still refused with `-32022` and the version list.
+  **Behavior change** for a client that matched on `-32022` here.
+- **A `_meta` without the protocol version is `-32602`,** a malformed request,
+  not `-32020`: with no body value there is nothing for the header to
+  disagree with. The same for a null or non-string version.
+- **Errors to 2025-era clients travel under `200`** (`legacy="stateless"`
+  only). An unknown tool or method, a missing resource, a handler's own
+  `Error`, and an internal error were sent under `400`/`404`/`500`; the 1.x
+  Python client raises on any such status and its session dies, and the 1.x
+  TypeScript client loses the error code. The reference servers answer that
+  era under `200`, and so does this one now. A refused envelope (`400`), an
+  authorization challenge (`401`/`403`), and a busy server (`503`) keep their
+  status. **Behavior change** for anything that matched on those statuses.
+- **Legacy `logging/setLevel` is acknowledged.** The 2025-era `initialize`
+  advertises `logging`, and the method that capability includes was `-32601`.
+- **`server/discover` lists only `2026-07-28`** with legacy serving on. It
+  listed the 2025 versions too, which an enveloped request may not name.
+- **An oversized body on WSGI is `413` again under waitress and wsgiref.**
+  The reply carried `Connection: close`, a hop-by-hop header PEP 3333 forbids
+  an application to send; those servers turned it into a `500`.
+- **An error whose `id` could not be read has no `id` member,** instead of
+  `"id": null`, which the schema does not allow and the TypeScript SDK does
+  not parse as an error response.
+- **Origin and Host refusals are `403` / `-32600`.** They carried `-32020`,
+  which the schema defines as a `400`.
+- **Only a JSON-RPC 2.0 message is accepted.** `{}`, `{"foo": 1}`, and a
+  notification whose method is not a string were acknowledged with `202`; a
+  request with no `jsonrpc` member, or `"1.0"`, was served. All are now
+  `400` / `-32600`, and an empty body is `400` / `-32700`.
+- **`prompts/get` checks what the handler returned,** as `tools/call` does: a
+  message that is not `{role, content}` with a valid content block is a
+  logged `500`, not sent on.
+- **An integral float is an integer.** `5.0` for an `int` parameter, a
+  `Literal[1]`, or an `IntEnum` was refused, though the published schema
+  allows it (JSON Schema, and both SDKs, accept it). The handler receives an
+  `int`. Booleans are still never numbers.
+- **Schemas this server cannot honor are refused at registration:** an
+  `output_schema` using a keyword the validator does not check (`not`,
+  `if`, `propertyNames`, `contains`, `dependentRequired`, and others), which
+  was silently unenforced; an input schema carrying `x-mcp-header`, which
+  would oblige the server to check a header it does not read; and a
+  parameter whose default is a pydantic `Field()`, which reached the handler
+  as the `FieldInfo` object. Keywords beside `anyOf` are now applied too.
+- **Skills frontmatter:** the plain values `<<` and `=`, and a tab inside a
+  plain value, are refused (PyYAML refuses them, so a host could not load the
+  file); quoted, they are fine.
+- **`subscriptions/listen` on WSGI sends the acknowledgment.** A client that
+  accepts SSE gets a finished `text/event-stream` body, the acknowledgment
+  first and then the result, as the spec orders them; it was the JSON result
+  alone. A JSON-only client still gets JSON.
+
 ## 0.3.1 — 2026-11-17
 
 Follows a correction to the 2026-07-28 schema: a tool call with bad

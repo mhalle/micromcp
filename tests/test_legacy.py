@@ -179,15 +179,18 @@ def legacy_wsgi_section():
     s, j, _ = wsgi(app, rpc("tools/call", {"name": "add", "arguments": {"a": 2, "b": 3}}), V)
     check("tools/call served", j["result"].get("structuredContent"), {"sum": 5})
     s, j, h = wsgi(app, rpc("tools/call", {"name": "nope", "arguments": {}}), V)
-    check("unknown tool is 400/-32602 for a 2025 client, as 2025-11-25 also says",
-          (s, j["error"]["code"]), (400, -32602))
+    # Under 200: a 2025-era client reads a JSON-RPC error only from a 200 (the
+    # 1.x Python client drops its session on a 4xx), and the reference servers
+    # answer that era the same way.
+    check("unknown tool is -32602 under 200 for a 2025 client",
+          (s, j["error"]["code"]), (200, -32602))
     check("legacy error reply names the era served", h.get("mcp-protocol-version"), "2025-11-25")
     s, j, h = wsgi(app, rpc("tools/call", {"name": "quiet", "arguments": {}}), V)
     check("hidden tool answers exactly like an unknown one",
-          (s, j["error"]["code"], j["error"]["message"]), (400, -32602, "Unknown tool: quiet"))
+          (s, j["error"]["code"], j["error"]["message"]), (200, -32602, "Unknown tool: quiet"))
     s, j, h = wsgi(app, rpc("resources/read", {"uri": "schema://nope"}), V)
     check("a missing resource is the 2025 era's -32002 for a 2025 client",
-          (s, j["error"]["code"], j["error"].get("data")), (400, -32002, {"uri": "schema://nope"}))
+          (s, j["error"]["code"], j["error"].get("data")), (200, -32002, {"uri": "schema://nope"}))
     body, hdrs = modern("resources/read", {"uri": "schema://nope"}, name="schema://nope")
     s, j, h = wsgi(app, body, hdrs)
     check("... and -32602 for a modern one", (s, j["error"]["code"]), (400, -32602))
@@ -209,7 +212,7 @@ def legacy_wsgi_section():
     s, j, _ = wsgi(app, rpc("tools/call", {"name": "add", "arguments": {"a": 1, "b": 1}}), {**V, "Mcp-Name": "add"})
     check("a legacy Mcp-Name that agrees is fine", s, 200)
     s, j, _ = wsgi(app, rpc("tools/list", {"_meta": {META_VER: None}}), V)
-    check("a null envelope claim is a modern request (-32020)", (s, j["error"]["code"]), (400, -32020))
+    check("a null envelope claim is a malformed modern request (-32602)", (s, j["error"]["code"]), (400, -32602))
     s, j, _ = wsgi(app, rpc("tools/list"), {**V, "Mcp-Session-Id": "abc"})
     check("a stray session id is ignored", s, 200)
 
@@ -235,11 +238,13 @@ def legacy_wsgi_section():
 
     body, hdrs = modern("server/discover")
     s, j, _ = wsgi(app, body, hdrs)
-    check("modern discover advertises both eras", j["result"]["supportedVersions"], [PROTOCOL, *LEGACY_VERSIONS])
+    # Only what an enveloped request may name: a 2025 version inside the
+    # envelope is refused, so listing it here would send a client into that.
+    check("modern discover lists only the modern revision", j["result"]["supportedVersions"], [PROTOCOL])
     check("modern results still stamped", j["result"].get("resultType"), "complete")
     body, hdrs = modern("initialize", {"protocolVersion": "2025-11-25"})
     s, j, _ = wsgi(app, body, hdrs)
-    check("initialize inside a modern envelope is still refused", (s, j["error"]["code"]), (400, -32022))
+    check("initialize inside a modern envelope is an unknown method", (s, j["error"]["code"]), (404, -32601))
     body, hdrs = modern("tools/call", {"name": "crunch", "arguments": {"steps": 1}}, name="crunch")
     s, j, _ = wsgi(app, body, hdrs)
     check("ctx.client_info from the modern envelope",

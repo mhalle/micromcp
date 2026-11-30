@@ -267,8 +267,22 @@ async def main():
            "HTTP_ACCEPT": "application/json, text/event-stream"}
     box = {}
     out = b"".join(wsgi_app(env, lambda s, h: box.update(s=s, h=dict(h))))
-    check("WSGI listen is JSON", box["h"]["Content-Type"], "application/json")
-    check("WSGI listen result", json.loads(out)["result"]["_meta"][META_SUB], 9)
+    # The acknowledgment must be the subscription's first message, and this
+    # server's subscriptions end as they begin, so WSGI sends the whole
+    # (finished) stream as one body: acknowledgment, then the result.
+    check("WSGI listen is an event stream", box["h"]["Content-Type"], "text/event-stream")
+    frames = [json.loads(f[len("data: "):]) for f in out.decode().split("\n\n") if f]
+    check("WSGI listen: acknowledgment first, then the result",
+          [f.get("method") or "result" for f in frames],
+          ["notifications/subscriptions/acknowledged", "result"])
+    check("WSGI listen: the acknowledgment carries the subscription ID",
+          frames[0]["params"]["_meta"][META_SUB], 9)
+    check("WSGI listen result", frames[1]["result"]["_meta"][META_SUB], 9)
+    env.update({"wsgi.input": io.BytesIO(raw), "HTTP_ACCEPT": "application/json"})
+    box = {}
+    out = b"".join(wsgi_app(env, lambda s, h: box.update(s=s, h=dict(h))))
+    check("WSGI listen for a JSON-only client is JSON", box["h"]["Content-Type"], "application/json")
+    check("  with the result alone", json.loads(out)["result"]["_meta"][META_SUB], 9)
 
     print(f"\n{OK} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)
