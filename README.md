@@ -1227,10 +1227,25 @@ here; being an OAuth 2.1 authorization server (RFC 8414 / 7591, PKCE) is not
 
 ```
 pip install -e . --group test            # or: uv pip install -e . --group test
-pytest                                   # all ten suites, in their own processes
+pytest                                   # every default suite, each in its own process
 pytest -m "unit or conform"              # no servers, no optional clients
 pytest -m "server or interop"            # uvicorn/waitress/gunicorn + the mcp client
 ```
+
+Three more groups are opt-in, because each needs more than the test group and,
+the first time, the network. A plain `pytest` leaves them out; CI runs the
+first two on every push.
+
+```
+pytest -m official     # the official MCP conformance suite, both transports (Node 20.18+)
+pytest -m clients      # the mcp 2.x, FastMCP, mcp 1.x and TypeScript Tasks clients (--group clients, Node, uv)
+pytest -m live         # Celery and Django queue workers as real processes (--group live)
+```
+
+`tests/official/`, `tests/clients/`, and `tests/live/` each have a README: what
+the suite proves, what it needs, how to bump a pinned version, and, for the
+conformance suite, the baseline of scenarios micromcp fails by design. Asked
+for by marker, a suite with a missing prerequisite fails instead of skipping.
 
 The suites under `tests/` are self-contained scripts that print `PASS`/`FAIL`
 lines and can be run directly (`cd tests && python test_micromcp.py`);

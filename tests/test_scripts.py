@@ -8,6 +8,18 @@ markers so CI can pick the subset an environment can support:
 
     pytest -m unit              # stdlib only, no optional dependencies
     pytest -m "not interop"     # everything that needs no mcp client
+
+Three groups are opt-in: a plain `pytest` leaves them out (pyproject's
+addopts), because each needs more than the test dependency group, and the
+network the first time. Each directory's README says what it needs.
+
+    pytest -m official          # the official conformance suite (Node)
+    pytest -m clients           # other implementations' clients (Node, uv, --group clients)
+    pytest -m live              # real queue workers (--group live)
+
+Asking for one of them means it should run, so a missing prerequisite is a
+failure there, not a skip that reads as green (MICROMCP_REQUIRE=0 restores
+the skip).
 """
 import os
 import pathlib
@@ -49,7 +61,15 @@ SUITES = [
     ("harnesses.py", ["server"], 240),
     ("test_hardening.py", ["server", "interop"], 600),
     ("test_defender.py", ["server"], 300),
+    ("official/run.py", ["official"], 900),
+    ("clients/python_clients.py", ["clients"], 600),
+    ("clients/legacy_v1.py", ["clients"], 300),
+    ("clients/ts_tasks.py", ["clients"], 600),
+    ("live/celery_queue.py", ["live"], 300),
+    ("live/django_queue.py", ["live"], 300),
 ]
+
+OPT_IN = {"official", "clients", "live"}
 
 
 def _summarize(stdout: str, stderr: str) -> str:
@@ -70,8 +90,10 @@ def _summarize(stdout: str, stderr: str) -> str:
      for name, marks, _ in SUITES],
 )
 def test_suite(script):
-    timeout = next(t for n, _, t in SUITES if n == script)
+    marks, timeout = next((m, t) for n, m, t in SUITES if n == script)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    if OPT_IN & set(marks):
+        env.setdefault("MICROMCP_REQUIRE", "1")
     try:
         proc = subprocess.run([sys.executable, str(HERE / script)], cwd=HERE, env=env,
                               capture_output=True, text=True, timeout=timeout)
