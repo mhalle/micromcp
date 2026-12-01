@@ -27,10 +27,6 @@ from .auth import principal_for
 
 log = logging.getLogger("micromcp.django")
 
-# The Django request being answered, for code that runs inside a call and
-# must stand in for it (an adapter that builds a request of its own). None
-# in a queue worker.
-_current_request = contextvars.ContextVar("micromcp.django.request", default=None)
 # How the view being served finds its caller: a `_Caller` cell, read by the
 # authenticator of its `server` only. None outside `serve`.
 _current_caller = contextvars.ContextVar("micromcp.django.caller", default=None)
@@ -215,7 +211,6 @@ async def _caller(request, login_required, authenticate):
 
 async def serve(request, server, login_required=False, authenticate=None):
     """Answer one request with `server`, the caller resolved as Django sees it."""
-    token = _current_request.set(request)
     cell = _Caller(server, request, login_required, authenticate)
     caller = _current_caller.set(cell)
     streamed = False
@@ -229,7 +224,6 @@ async def serve(request, server, login_required=False, authenticate=None):
         if not streamed:
             cell.open = False           # for the copies of this context in tasks
         _current_caller.reset(caller)
-        _current_request.reset(token)
 
 
 async def _closing(chunks, cell):

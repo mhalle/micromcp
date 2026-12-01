@@ -663,11 +663,9 @@ async def progress_count(n: int, ctx: Context, who: Principal) -> dict:
 
 
 async def stream_request(ctx: Context) -> dict:
-    """Reports progress, then whether the Django request being answered is
-    visible to it (what an adapter standing in for the request reads)."""
-    from micromcp.django import views
+    """Reports progress once, then answers: a stream of one frame."""
     await ctx.report_progress(1, 1)
-    return {"request": views._current_request.get() is not None}
+    return {"streamed": True}
 
 
 async def stream_denied(ctx: Context) -> dict:
@@ -790,15 +788,18 @@ async def later_task(key: str) -> dict:
     return {}
 
 
-# Handlers that never end on their own, for the WSGI timeout: each sets its
-# event when it stops (cancelled), which the test waits for.
+# Handlers that do not end on their own, for the WSGI timeout: each sets its
+# event when it stops (cancelled), which the test waits for. The 60 seconds
+# only guard against hanging: without the timeout the call would then answer
+# 200, and the check would fail instead of blocking the suite.
 TIMED_TIMEOUT = 0.2
 TIMED_ENDED = {"stuck": threading.Event(), "stuck_stream": threading.Event()}
 
 
 async def stuck() -> dict:
     try:
-        await asyncio.Event().wait()            # set by nobody
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.Event().wait(), 60)      # set by nobody
     finally:
         TIMED_ENDED["stuck"].set()
     return {}
@@ -806,7 +807,8 @@ async def stuck() -> dict:
 
 async def stuck_stream(ctx: Context) -> dict:
     try:
-        await asyncio.Event().wait()            # set by nobody
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.Event().wait(), 60)      # set by nobody
     finally:
         TIMED_ENDED["stuck_stream"].set()
     return {}
@@ -1336,15 +1338,6 @@ def parent():
         # either way it is one 200 holding the result.
         check("[WSGI] a Context tool's stream arrives as one response holding the result",
               (r.status, r.sc), (200, {"n": 2, "sub": str(U["plain"].pk)}))
-        # Through 0.5.2 a streamed handler under the WSGI handler started after
-        # the view had returned, without the request (code that read it
-        # found none), and Django warned that it had to consume an async
-        # iterator.
-        for k in KINDS:
-            r = call(caller(k), "stream_request", progress="p4")
-            check(f"[{k}] a streamed handler sees the request being answered",
-                  (r.headers.get("content-type", "").split(";")[0], r.sc),
-                  ("text/event-stream", {"request": True}))
         # Found by the second adversarial review (after 0.5.2): under the WSGI
         # handler a streamed tool that raised Unauthorized before its first
         # frame was answered 200 text/event-stream; ASGI answered 401/403 with
@@ -1357,6 +1350,8 @@ def parent():
                   {k: (seen["ASGI"].status, True) for k in KINDS})
             check(f"{tool}:   and an error status, not a stream",
                   seen["ASGI"].status in (401, 403), True)
+        # Through 0.5.2 Django warned, for a streamed reply under the WSGI
+        # handler, that it had to consume an async iterator.
         hdrs, raw = envelope("tools/call", {"name": "stream_request", "arguments": {}},
                              progress="p5")
         with warnings.catch_warnings(record=True) as seen:
