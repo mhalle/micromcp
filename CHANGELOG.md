@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-`input_schema=` on tools, and the fixes from an adversarial review of the
-Django app and the argument checker (several rounds of independent reviewers,
-each finding reproduced before it was fixed).
+Django Ninja operations as tools, and the fixes from an adversarial review of
+the Django app, the Ninja adapter, and the argument checker (four independent
+reviewers, each finding reproduced before it was fixed).
 
 ### Django
 - **Security, in the guide:** the django-oauth-toolkit recipe in
@@ -27,6 +27,75 @@ each finding reproduced before it was fixed).
   the page, against django-oauth-toolkit in process under WSGI and ASGI;
   django-oauth-toolkit joins the `test` dependency group. What the recipe
   does not cover is listed in `docs/design/hardening.md`.
+- **Django Ninja operations as tools** (experimental):
+  `micromcp.django.ninja.expose(mcp, api, tags=[...])` registers chosen
+  operations of a `NinjaAPI` as tools. The schema is Ninja's own. A call
+  builds the request an HTTP client would send to the operation's URL and
+  hands it to Django's request handling, as a server does: the project's
+  middleware, the URLconf, `ATOMIC_REQUESTS`, Ninja's dispatch, every
+  decorator (`add_decorator` in either mode), throttles, the API's exception
+  handlers and Django's mapping of exceptions to statuses all apply, as over
+  HTTP. The rule: a call never gives the caller more than the same person
+  gets over HTTP, and a tool only ever runs the one operation it is named for.
+  A call acts as the same person, not with the same credential: a caller with
+  a narrow token (an OAuth token with only the `mcp` scope) gets what that
+  user's browser session gets on every exposed operation.
+  - Only that operation: before dispatch the URL is resolved, and a call
+    whose arguments (a mount parameter, a `{path:}` value) spell another
+    view, or a path an earlier Ninja route takes, is `404 Not Found` and
+    nothing runs; so is a route whose view is not Ninja's own (only Django's
+    `csrf_exempt` is looked through: a project decorator around the API's
+    URL patterns is refused, and logged). During dispatch the operation's
+    PathView (hooked by `expose`) hands the call's request that operation
+    only, when Ninja itself picks it; otherwise (a middleware changed the
+    method or the routing) the answer is discarded, logged on
+    `micromcp.django`, and the result is a `404`. `expose` refuses the second
+    of two operations declared for one path and method, and an operation of
+    a route an earlier router of the API declares too.
+  - The request carries the MCP request's host, scheme, client address,
+    `X-Forwarded-*` headers and script prefix; none of its cookies but one
+    of its own with a new random value per call, no `Authorization` header
+    and no remote user. `request.user` and `request.auser()` are the MCP
+    caller, as a middleware of the project leaves or changes them; reading
+    them marks the session accessed, so an answer that depends on the caller
+    varies on Cookie and a cache never serves it to another caller or a
+    browser. When the MCP request's session is the caller's, the operation
+    gets a read-only copy of it (a restriction a middleware keeps there
+    applies; writes, a cycled key, a logout are not kept); otherwise a new,
+    empty one.
+  - Auth: `django_auth` is `login_required`, `django_auth_is_staff` staff or
+    superuser, `django_auth_superuser` `superuser_required`, and in the call
+    those classes run as over HTTP, on `request.user` (their CSRF check is
+    skipped only from the moment Ninja hands the call this operation). An
+    operation with any other callback (a bearer token, an API key, a list
+    mixing one with a session class) is a `ValueError` from `expose` unless
+    `auth=(user) -> value` gives its `request.auth` (a false value is
+    Ninja's 401); `guards=` alone does not expose it. Those callbacks answer
+    through a transparent wrapper, only for the call's own request (not for
+    a request the operation makes, nor one made later by a task it started)
+    and only while `request.user` is still the caller (same model, primary
+    key and database); over HTTP, in the OpenAPI document, and under `==`,
+    `copy` and `pickle`, it is the callback. A middleware that
+    de-authenticates the caller or replaces `request.user` gets Ninja's 401
+    from either kind of operation, as over HTTP.
+  - A path argument is put in the URL by its converter's `to_url`; a value
+    the route would not match is a `404`. A router prefix's undeclared path
+    parameter is a required argument. An API mounted under a URL with
+    parameters works when the operation declares them. An API the URLconf
+    does not include is a `404`.
+  - Errors: Django's HTML error pages become "<status> <reason>"; an
+    exception in the adapter's own work is a `500` logged on
+    `micromcp.django`, its text never sent.
+  - `outputSchema`s are off by default (`output_schemas=True` publishes one
+    only where Ninja's encoding matches it). An API with its own `parser=`
+    or `renderer=` is refused, so is an unknown name in `operations=` or
+    `exclude=`, and `expose` checks everything before it registers anything.
+  - Not supported: an operation that needs to keep what it writes to the
+    session; calling session-auth operations from a project that
+    authenticates with `RemoteUserMiddleware` (the operation's request
+    carries no remote user, so they answer 401); an API whose URL patterns
+    the project wraps in a decorator of its own.
+  - Needs django-ninja 1.6 or later. See docs/django.md.
 - **Behavior change: an inactive user is not a caller.** A user with
   `is_active` false, resolved from a token issued before the account was
   disabled or returned by `AUTHENTICATE`, was a caller: it passed

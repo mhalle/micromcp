@@ -48,6 +48,7 @@ test = [
   "gunicorn",
   "a2wsgi",
   "django>=4.2",
+  "django-ninja>=1.6",         # micromcp.django.ninja (tests/test_django_ninja.py)
   "celery>=5.3",
   "pydantic>=2",
   "PyJWT[crypto]>=2.14",
