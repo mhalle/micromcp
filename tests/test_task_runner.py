@@ -167,7 +167,8 @@ def get(client, tid, **k):
     return rpc(client, "tasks/get", {"taskId": tid}, **k)
 
 
-def wait_for(client, tid, limit=5.0):
+def wait_for(client, tid, limit=60.0):
+    # The limit only guards against hanging: a loaded machine can take seconds.
     end = time.monotonic() + limit
     while True:
         r = result(get(client, tid)) or {}

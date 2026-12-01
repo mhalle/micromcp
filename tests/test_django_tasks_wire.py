@@ -1239,7 +1239,7 @@ def s_coexist(kind):
               sorted(j.task.name for j in new_jobs(before)), ["add_task"])
         check("the in-process ID is not a Django token", peek(lo) if lo else None, None)
 
-        end, g = time.monotonic() + 5, {}
+        end, g = time.monotonic() + 60, {}      # only against hanging
         while time.monotonic() < end:
             g = get(drv, lo).result or {}
             if g.get("status") in ("completed", "failed", "cancelled"):
@@ -1256,7 +1256,7 @@ def s_coexist(kind):
         r = cancel(drv, slow)
         check("cancelling the in-process task is acknowledged",
               (r.result or {}).get("resultType"), "complete")
-        end, g = time.monotonic() + 4, {}
+        end, g = time.monotonic() + 60, {}      # only against hanging
         while time.monotonic() < end:
             g = get(drv, slow).result or {}
             if g.get("status") != "working":

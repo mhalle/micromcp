@@ -257,7 +257,8 @@ REFUSED = (400, -32602, "Invalid or expired requestState")
 DEFAULT_KEY = re.compile(r"^q\d+-[0-9a-f]{8}$")
 
 
-def until(pred, limit=5.0):
+def until(pred, limit=60.0):
+    # The limit only guards against hanging: a loaded machine can take seconds.
     end = time.monotonic() + limit
     while not pred() and time.monotonic() < end:
         time.sleep(0.01)
@@ -451,10 +452,14 @@ def build() -> MCP:
     def sync_greet(ctx: Context) -> str:
         """A sync handler: ask_sync never blocks in an ordinary call."""
         SEEN["sync_thread"] = threading.current_thread().name
-        a = ctx.ask_sync("Name?", {"name": str})
-        b = ctx.ask_url_sync("Visit", "https://example.com/v")
-        c, = ctx.ask_all_sync(question("Again?", {"ok": bool}))
-        return f"{a['name']}/{b.action}/{c['ok']}"
+        SEEN["sync_greet_left"] = False
+        try:
+            a = ctx.ask_sync("Name?", {"name": str})
+            b = ctx.ask_url_sync("Visit", "https://example.com/v")
+            c, = ctx.ask_all_sync(question("Again?", {"ok": bool}))
+            return f"{a['name']}/{b.action}/{c['ok']}"
+        finally:
+            SEEN["sync_greet_left"] = True
 
     @mcp.tool
     async def swallow(ctx: Context) -> str:
@@ -588,6 +593,21 @@ def build() -> MCP:
 
 
 MCP_APP = build()
+
+
+class HeldEnd(MemoryTaskStore):
+    """Writes nothing after a task's question until the test opens `gate`:
+    neither its end nor the `working` a stopped wait writes on its way out."""
+    blocking = True                    # called off the event loop
+
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+
+    def transition(self, task_id, now, **kw):
+        if kw.get("status") != "input_required":
+            self.gate.wait(60)         # only against hanging: the test opens it
+        return super().transition(task_id, now, **kw)
 
 
 def server(kind, **kw):
@@ -1025,10 +1045,11 @@ def inline_suite(kind):
           (result(r)["resultType"], COUNTS.get("swallow_finally")), ("input_required", 1))
 
     print(f"{kind}: sync handlers")
-    t0 = time.monotonic()
     r1 = call(c, "sync_greet")
+    # Not a duration: the handler's thread had left ask_sync (its finally
+    # ran) by the time the answer came back, so nothing was left blocked.
     check(T + "ask_sync stops the handler at once (no blocking)",
-          (result(r1)["resultType"], time.monotonic() - t0 < 2.0), ("input_required", True))
+          (result(r1)["resultType"], SEEN.get("sync_greet_left")), ("input_required", True))
     check(T + "the handler ran on a pool thread", SEEN["sync_thread"].startswith("micromcp-"),
           True)
     k1 = list(result(r1)["inputRequests"])
@@ -1288,7 +1309,7 @@ def tupdate(c, tid, responses, caps=EXT):
     return rpc(c, "tasks/update", {"taskId": tid, "inputResponses": responses}, caps=caps)
 
 
-def wait_status(c, tid, statuses, limit=5.0, keys=None):
+def wait_status(c, tid, statuses, limit=60.0, keys=None):
     end = time.monotonic() + limit
     while True:
         r = result(tget(c, tid)) or {}
@@ -1442,10 +1463,15 @@ def task_suite(kind):
 
     print(f"{kind}: timeout while waiting")
     SEEN.clear()
-    ct, _ = server(kind, task_timeout=0.4)
+    # The timeout's write of the end waits at a hold point until the test has
+    # seen the task waiting: with task_timeout=0.4 a slow poll could
+    # otherwise first see it already failed.
+    held = HeldEnd()
+    ct, _ = server(kind, task_timeout=0.4, tasks=held)
     tid = start_task(ct, "t_wait")["taskId"]
     g = wait_status(ct, tid, ("input_required",))
     check(T + "waiting", g.get("status"), "input_required")
+    held.gate.set()
     done = wait_status(ct, tid, TASK_TERMINAL)
     check(T + "task_timeout keeps running while it waits: failed, task timed out",
           (done.get("status"), done.get("error", {}).get("message")),

@@ -319,9 +319,9 @@ def handle_of(r):
     return res.get("taskId") if res.get("resultType") == "task" else None
 
 
-def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=8.0, **kw):
+def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=60.0, **kw):
     """Poll tasks/get until pred(result) holds; returns the last result ({}
-    on an error reply)."""
+    on an error reply). The timeout only guards against hanging."""
     end = time.monotonic() + timeout
     while True:
         r = get(drv, tid, **kw)
@@ -1337,7 +1337,7 @@ def stop_celery():
             traceback.print_exc()
 
 
-def cstate(task, jid, want, timeout=8.0):
+def cstate(task, jid, want, timeout=60.0):
     end = time.monotonic() + timeout
     while True:
         s = task.AsyncResult(jid).state
@@ -1383,7 +1383,12 @@ def c_harness(kind):
     time.sleep(0.2)
     check("the next job waits behind it: PENDING", b.state, "PENDING")
     c["app"].control.revoke(b.id)
-    time.sleep(0.2)
+    # The revoke is a broadcast: open the gate only once the worker has it,
+    # or the queued job could start first on a slow machine.
+    from celery.worker import state as worker_state
+    end = time.monotonic() + 60
+    while b.id not in worker_state.revoked and time.monotonic() < end:
+        time.sleep(0.02)
     gate(k).set()
     check("the gated job finishes once released", cstate(c["c_gate"], a.id, "SUCCESS"), "SUCCESS")
     check("a revoked queued job reads REVOKED", cstate(c["c_mark"], b.id, "REVOKED"), "REVOKED")

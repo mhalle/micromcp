@@ -840,9 +840,10 @@ class Poll:
         return self.replies[-1].res if self.replies else {}
 
 
-def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=5.0):
+def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=60.0):
     """Poll tasks/get until `pred(result)` holds or `timeout` passes, schema-
-    checking each reply. After one timeout in a section, later waits are short."""
+    checking each reply. The timeout only guards against hanging: a loaded
+    machine can take seconds. After one timeout in a section, later waits are short."""
     if STALLED[0]:
         timeout = min(timeout, 0.5)
     p, end = Poll(), time.monotonic() + timeout
@@ -1389,14 +1390,19 @@ def s_retry(kind):
 
 @section("7b. an expired requestState (ask_ttl)", kinds=("both",))
 def s_expired(kind):
+    # Each state is issued by a server with the default ask_ttl and the same
+    # secret, and verified there while fresh; ask_ttl is the reader's, so the
+    # short-lived server then refuses it once a second has surely passed. A
+    # fresh check on the one-second server would race a slow machine's clock.
     drvs = [mrtr("wsgi", ask_ttl=1.0), mrtr("asgi", ask_ttl=1.0)]
+    issuers = [mrtr("wsgi"), mrtr("asgi")]
     try:
         pending = []
-        for d in drvs:
+        for d, i in zip(drvs, issuers):
             k = key()
-            r = tool(d, "confirm", {"k": k})
+            r = tool(i, "confirm", {"k": k})
             ans = {only_key(r.res): accept({"confirm": True})}
-            r2 = tool(d, "confirm", {"k": k}, ans, r.res.get("requestState"))
+            r2 = tool(i, "confirm", {"k": k}, ans, r.res.get("requestState"))
             check(f"[{d.kind}] a fresh state verifies", r2.res.get("resultType"), "complete")
             pending.append((d, k, ans, r.res.get("requestState")))
         # ASSUMPTION: expiry may have one-second resolution; wait well past it.
@@ -1405,7 +1411,7 @@ def s_expired(kind):
             r2 = tool(d, "confirm", {"k": k}, ans, st)
             check_refused(f"[{d.kind}] an expired state", r2, st)
     finally:
-        for d in drvs:
+        for d in drvs + issuers:
             d.close()
 
 
@@ -1612,6 +1618,21 @@ def s_secret(kind):
 
 
 # 13 ─ in a task ──────────────────────────────────────────────────────────────
+class HeldEnd(MemoryTaskStore):
+    """Writes nothing after a task's question until the test opens `gate`:
+    neither its end nor the `working` a stopped wait writes on its way out."""
+    blocking = True                    # called off the event loop
+
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+
+    def transition(self, task_id, now, **kw):
+        if kw.get("status") != "input_required":
+            self.gate.wait(60)         # only against hanging: the test opens it
+        return super().transition(task_id, now, **kw)
+
+
 def tasks_server(kind, **opts):
     opts.setdefault("tasks", MemoryTaskStore())
     opts.setdefault("task_poll", 0.05)
@@ -1644,7 +1665,7 @@ def s_task(kind):
         check_task("the acknowledgment", "UpdateTaskResult", u.res)
         check("... and it is empty (envelope fields aside)",
               sorted(set(u.res) - {"resultType", "_meta", "ttlMs", "cacheScope"}), [])
-        t = wait_for(drv, tid, lambda t: not waiting(t), timeout=3).task
+        t = wait_for(drv, tid, lambda t: not waiting(t)).task
         check("after the answer the task is working (or already done)",
               t.get("status") in ("working", "completed"), True)
         p = wait_for(drv, tid)
@@ -1676,7 +1697,7 @@ def s_task(kind):
               ["First?", "Second?"])
         a = marker()
         tupdate(drv, tid, {ka: accept({"a": a})})
-        t = wait_for(drv, tid, lambda t: keys_of(t) == [kb], timeout=3).task
+        t = wait_for(drv, tid, lambda t: keys_of(t) == [kb]).task
         check("a partial answer leaves the rest outstanding",
               (t.get("status"), keys_of(t)), ("input_required", [kb]))
         u = tupdate(drv, tid, {kb: accept({"b": "not-an-int"})})
@@ -1750,14 +1771,18 @@ def s_task(kind):
     finally:
         drv.close()
 
-    drv = tasks_server(kind, task_timeout=0.5)
+    # The timeout's write of the end waits at a hold point until the test has
+    # seen the task waiting: with task_timeout=0.5 a slow poll could
+    # otherwise first see it already failed.
+    held = HeldEnd()
+    drv = tasks_server(kind, task_timeout=0.5, tasks=held)
     try:
         k = key()
         _, tid = started_task(drv, "task_confirm", {"k": k})
-        w = wait_for(drv, tid, waiting, timeout=0.4).task.get("status")
+        w = wait_for(drv, tid, waiting).task.get("status")
         check("the task waits for its answer first", w, "input_required")
-        STALLED[0] = False
-        t = wait_for(drv, tid, timeout=6).task
+        held.gate.set()
+        t = wait_for(drv, tid).task
         check("task_timeout while waiting ends the task failed", t.get("status"), "failed")
     finally:
         drv.close()

@@ -364,7 +364,7 @@ def job_id(tid):
     return payload(tid)["j"]
 
 
-def wait_for(client, tid, done, timeout=20.0, **k):
+def wait_for(client, tid, done, timeout=60.0, **k):
     """Poll tasks/get until `done(task)`; the last task read either way."""
     end = time.monotonic() + timeout
     while True:
@@ -374,7 +374,7 @@ def wait_for(client, tid, done, timeout=20.0, **k):
         time.sleep(0.02)
 
 
-def wait_state(jid, state, timeout=20.0):
+def wait_state(jid, state, timeout=60.0):
     end = time.monotonic() + timeout
     while app.AsyncResult(jid).state != state and time.monotonic() < end:
         time.sleep(0.02)
