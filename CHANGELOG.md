@@ -1,10 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-11-30
 
-Three small seams in the core for framework adapters (the contract is section
-10 of docs/design/django.md). With none of them used, every answer is
-unchanged.
+A Django app, and the three additions to the core it is built on.
+
+- **`micromcp.django` (experimental):** micromcp as a Django app. The caller
+  is Django's user, task tools run in Django's queue for every client, and
+  system checks report a configuration that cannot work. Checked with a real
+  OAuth login (django-oauth-toolkit) and a Claude.ai connector.
+- **Core:** an adapter can supply the caller it has identified, a per-thread
+  scope runs around work on the server's worker threads, and a queue runner
+  can wait for a job's result.
+
+From this release on, `main` is the last release and development happens on
+the `dev` branch.
+
+### Core
+Three small seams for framework adapters (the contract is section 10 of
+docs/design/django.md). With none of them used, every answer is unchanged.
 
 - `prepare()` and `handle()` take `principal=`: the caller as an adapter has
   already identified it. `authenticate` is then not called for that request,

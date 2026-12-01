@@ -55,7 +55,7 @@ from .contrib.celery import CeleryTasks  # noqa: F401
 from .contrib.django import DjangoTasks  # noqa: F401
 from .wsgi import Server, _Loop  # noqa: F401
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "MCP", "Server", "ASGIServer", "Context", "Principal", "Error", "Unauthorized",
