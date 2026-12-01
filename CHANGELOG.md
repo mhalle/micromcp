@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-11-30
+
+Tests only: the library is the same as 0.5.0.
 
 ### Tests
 - **Checks that depended on the machine's speed no longer do.** One check
