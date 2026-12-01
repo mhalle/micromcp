@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 — 2026-11-30
+
+One fix to the library, found while making the tests independent of the
+machine's speed, and a cleanup of the tests.
 
 ### Core
 - **A task's slot is free before its end can be read.** An in-process task
