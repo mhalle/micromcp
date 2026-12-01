@@ -16,13 +16,15 @@ low-level layer under it, for a project that wants none of this."""
 from __future__ import annotations
 
 from .auth import (
-    aget_user, get_user, login_required, permission_required, staff_required, superuser_required,
+    aget_user, db_guard, get_user, login_required, permission_required, staff_required,
+    superuser_required,
 )
 from .views import get_server, make_view, view
 
 __all__ = [
     "mcp", "jobs", "view", "make_view", "get_server", "get_user", "aget_user",
     "login_required", "staff_required", "superuser_required", "permission_required",
+    "db_guard",
 ]
 
 

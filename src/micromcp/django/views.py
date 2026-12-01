@@ -2,13 +2,19 @@
 `get_server`, the app's one server.
 
 The view drives an `ASGIServer` through its public step methods, as
-`micromcp.contrib.django.django_async_view` does, and adds the caller: it
-resolves Django's user and hands the server the principal (`prepare(...,
-principal=)`), so the server never authenticates on its own."""
+`micromcp.contrib.django.django_async_view` does, and adds the caller: the
+server is built with `authenticate=` set to `_authenticator(...)`, which
+resolves Django's user for the request being answered (`_caller`), when that
+request is one `serve` is answering with this very server. So the caller is looked up
+where the server would authenticate, after the Origin, Content-Type and
+envelope checks: a request the server refuses anyway costs no session read
+or token lookup."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import inspect
 import json
 import logging
@@ -20,6 +26,22 @@ from . import conf
 from .auth import principal_for
 
 log = logging.getLogger("micromcp.django")
+
+# The Django request being answered, for code that runs inside a call and
+# must stand in for it (an adapter that builds a request of its own). None
+# in a queue worker.
+_current_request = contextvars.ContextVar("micromcp.django.request", default=None)
+# How the view being served finds its caller: (server, request,
+# login_required, authenticate), read by the authenticator of `server` only.
+# None outside `serve`.
+_current_caller = contextvars.ContextVar("micromcp.django.caller", default=None)
+
+
+def _is_async(fn) -> bool:
+    # As the core decides it: an `async def` function, or an object whose
+    # `__call__` is one (inspect.iscoroutinefunction misses the latter).
+    return (inspect.iscoroutinefunction(fn)
+            or inspect.iscoroutinefunction(getattr(fn, "__call__", None)))  # noqa: B004
 
 
 @contextlib.contextmanager
@@ -37,13 +59,61 @@ def db_scope():
         close_old_connections()
 
 
-def _server_options(options: dict) -> dict:
+def _server_options(options: dict, login_required: bool) -> tuple[dict, list]:
+    """The options to build an `ASGIServer` with, and the holder its
+    authenticator reads its server from: the caller fills it with the server
+    as soon as it is built."""
     for key in ("authenticate", "thread_scope", "fallback"):
         if key in options:
             raise TypeError(f"make_view sets {key}= itself"
                             + (": pass authenticate=(request) -> user instead"
                                if key == "authenticate" else ""))
-    return {**options, "thread_scope": db_scope}
+    holder: list = []
+    return {**options, "thread_scope": db_scope,
+            "authenticate": _authenticator(login_required, holder)}, holder
+
+
+def _authenticator(login_required: bool, holder: list):
+    """A server's `authenticate`: the caller of the request `serve` is
+    answering with this server (`_caller`). `holder` holds the server, filled
+    once it is built (this is made before it).
+
+    Outside `serve` (the server driven directly, or mounted as an ASGI app)
+    there is no Django request to read a user from: the caller is anonymous,
+    which a server whose view requires login refuses, so mounting it does not
+    open it. A request `serve` is answering with ANOTHER server is the same
+    case: a handler of view A that drives view B's server in process (its
+    `.server.handle(...)`, from an async or a sync handler or an in-process
+    task, all of which carry the context) must not lend B A's request, A's
+    rules, or A's user. The same server driven again from its own handler is
+    the same request's caller, and is served as it."""
+    async def authenticate(headers):
+        got = _current_caller.get()
+        if got is None or not holder or got[0] is not holder[0]:
+            return Unauthorized() if login_required else None
+        return await _caller(*got[1:])
+    return authenticate
+
+
+_LAZY_DEPTH = 8
+
+
+async def _concrete(user):
+    """`user`, evaluated while it is a lazy object (an AUTHENTICATE that
+    returns `request.user`, or a lazy object wrapping another): on a thread,
+    since reading it may query. More than `_LAZY_DEPTH` levels is an error."""
+    from django.utils.functional import LazyObject, empty
+    for _ in range(_LAZY_DEPTH):
+        if not isinstance(user, LazyObject):
+            return user
+        if user._wrapped is empty:
+            from asgiref.sync import sync_to_async
+            await sync_to_async(user._setup, thread_sensitive=True)()
+        user = user._wrapped
+    if isinstance(user, LazyObject):
+        raise TypeError(f"AUTHENTICATE returned lazy objects nested more than {_LAZY_DEPTH} "
+                        f"deep")
+    return user
 
 
 def _body(status, payload) -> tuple[int, bytes]:
@@ -108,11 +178,12 @@ async def _caller(request, login_required, authenticate):
     server would authenticate."""
     if authenticate is not None:
         try:
-            if inspect.iscoroutinefunction(authenticate):
+            if _is_async(authenticate):
                 user = await authenticate(request)
             else:
                 from asgiref.sync import sync_to_async
                 user = await sync_to_async(authenticate, thread_sensitive=True)(request)
+            user = await _concrete(user)
         except Error as e:              # Unauthorized(...): that is the answer
             return e
         except Exception:
@@ -128,44 +199,96 @@ async def _caller(request, login_required, authenticate):
 
 async def serve(request, server, login_required=False, authenticate=None):
     """Answer one request with `server`, the caller resolved as Django sees it."""
+    token = _current_request.set(request)
+    caller = _current_caller.set((server, request, login_required, authenticate))
+    try:
+        return await _serve(request, server)
+    finally:
+        _current_caller.reset(caller)
+        _current_request.reset(token)
+
+
+async def _serve(request, server):
+    from django.conf import settings
     from django.core.exceptions import RequestDataTooBig
     from django.core.handlers.asgi import ASGIRequest
-    from django.http import HttpResponse, StreamingHttpResponse
+    from django.http import HttpResponseBase
 
     headers = {k[5:].replace("_", "-").lower(): v
                for k, v in request.META.items() if k.startswith("HTTP_")}
     for k in ("CONTENT_TYPE", "CONTENT_LENGTH"):
         if request.META.get(k):
             headers[k.replace("_", "-").lower()] = request.META[k]
-    req = None
-    early = server.document(request.method, request.path, headers)
-    if early is None:
-        if request.method == "POST":
+    out = server.document(request.method, request.path, headers)
+    if out is None:
+        try:
+            raw = request.body if request.method == "POST" else b""
+        except RequestDataTooBig:
+            # Django's own cap (DATA_UPLOAD_MAX_MEMORY_SIZE) is the lower one
+            # here: answered as the server answers its own, naming the limit
+            # that applied (not the server's max_body).
+            status, payload = server.too_large()
+            limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+            out = (status, {**payload, "error": {
+                **payload["error"], "message": f"request body exceeds {limit} bytes"}})
+    if out is None:
+        wsgi = not isinstance(request, ASGIRequest)
+        work = _answer(request, server, headers, raw, buffer=wsgi)
+        if wsgi and server.timeout:
+            # Under the WSGI handler nothing else bounds a call: the server's
+            # `timeout` applies as micromcp's own WSGI Server applies it (the
+            # same 500 and log line; the handler is cancelled). An ASGI
+            # server has timeouts of its own.
             try:
-                raw = request.body
-            except RequestDataTooBig:
-                # Django's own cap (DATA_UPLOAD_MAX_MEMORY_SIZE) is the lower
-                # one here: answered as the server answers its own.
-                early = server.too_large()
-            else:
-                who = await _caller(request, login_required, authenticate)
-                early, req = await server.prepare(request.method, headers, raw, principal=who)
+                out = await asyncio.wait_for(work, server.timeout)
+            except TimeoutError:
+                log.error("request exceeded timeout=%ss", server.timeout)
+                out = (500, {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": INTERNAL_ERROR, "message": "Internal error"}})
         else:
-            # A preflight, or a method the server refuses: no caller needed.
-            early, req = await server.prepare(request.method, headers, b"", principal=None)
-    if early is None and server.wants_stream(req, headers):
-        if isinstance(request, ASGIRequest):    # iterated on this view's event loop
-            early, chunks = await server.begin_stream(req, headers)
-        else:
-            chunks = server.frames(req, headers)
-        if chunks is not None:
-            resp = StreamingHttpResponse(chunks, content_type="text/event-stream")
-            resp["Cache-Control"] = "no-cache"
-            resp["X-Accel-Buffering"] = "no"
-            for k, v in server.stream_headers(req, headers):
-                resp[k] = v
-            return resp
-    out = early if early is not None else await server.respond(req, headers=headers)
+            out = await work
+        if isinstance(out, HttpResponseBase):
+            return out
+    return _response(request, server, headers, out)
+
+
+async def _answer(request, server, headers, raw, *, buffer):
+    """The answer to a request that passed the checks before the body: a
+    (status, payload) reply, or a streaming response. `buffer`: read a stream
+    whole here (the WSGI handler)."""
+    from django.http import StreamingHttpResponse
+
+    # The caller is resolved inside, by the server's authenticator, only once
+    # the request has passed the checks that come before it.
+    early, req = await server.prepare(request.method, headers, raw)
+    if early is not None:
+        return early
+    if server.wants_stream(req, headers):
+        early, chunks = await server.begin_stream(req, headers)
+        if early is not None:
+            return early
+        if buffer:
+            # Under the WSGI handler this view's event loop lasts only the
+            # view, so the stream is read whole here and sent as one body
+            # (Django would buffer it the same way, with a warning). Closed
+            # however that ends (the timeout, say), which cancels the handler.
+            frames = chunks
+            try:
+                chunks = [chunk async for chunk in frames]
+            finally:
+                await frames.aclose()
+        resp = StreamingHttpResponse(chunks, content_type="text/event-stream")
+        resp["Cache-Control"] = "no-cache"
+        resp["X-Accel-Buffering"] = "no"
+        for k, v in server.stream_headers(req, headers):
+            resp[k] = v
+        return resp
+    return await server.respond(req, headers=headers)
+
+
+def _response(request, server, headers, out):
+    from django.http import HttpResponse
+
     status, body = _body(*out)
     resp = HttpResponse(b"" if request.method == "HEAD" else body, status=status,
                         content_type=("application/json" if body else None))
@@ -180,6 +303,18 @@ async def serve(request, server, login_required=False, authenticate=None):
     return resp
 
 
+class _EveryAlias(frozenset):
+    """`_non_atomic_requests` naming every database alias, present and to
+    come: Django looks an alias up with `in`."""
+
+    def __contains__(self, alias):
+        return True
+
+    def add(self, alias):
+        # Django's non_atomic_requests(using=...) applied on top: already in.
+        return None
+
+
 def _endpoint(fn):
     from django.contrib.auth.decorators import login_not_required
     from django.views.decorators.csrf import csrf_exempt
@@ -189,7 +324,14 @@ def _endpoint(fn):
     # Login not required: under LoginRequiredMiddleware an anonymous MCP
     # client would be redirected to a login page it cannot use; who may call
     # is decided by LOGIN_REQUIRED and the guards, which answer 401.
-    return login_not_required(csrf_exempt(fn))
+    view = login_not_required(csrf_exempt(fn))
+    # Not atomic, for every database: Django refuses ATOMIC_REQUESTS on an
+    # async view (every request a 500), and handlers run on other threads,
+    # outside any transaction the request could hold. A handler that wants
+    # one uses transaction.atomic itself. (The bare non_atomic_requests
+    # decorator covers only the "default" alias.)
+    view._non_atomic_requests = _EveryAlias()
+    return view
 
 
 def make_view(mcp, *, login_required=False, authenticate=None, **server_options):
@@ -202,7 +344,9 @@ def make_view(mcp, *, login_required=False, authenticate=None, **server_options)
     if not isinstance(login_required, bool):
         raise TypeError("login_required must be a bool")
     authenticate = conf.authenticate_callable(authenticate)
-    server = ASGIServer(mcp, **_server_options(server_options))
+    options, holder = _server_options(server_options, login_required)
+    server = ASGIServer(mcp, **options)
+    holder.append(server)
 
     async def view(request):
         return await serve(request, server, login_required, authenticate)
@@ -233,26 +377,38 @@ def get_server() -> ASGIServer:
     got = _state.get("server")
     if got is None:
         with _lock:
-            got = _state.get("server")
-            if got is None:
-                settings = conf.read()
-                options = _server_options(dict(settings["SERVER"]))
-                path = _endpoint_path()
-                if path is not None:
-                    options["path"] = path
-                got = _state["server"] = ASGIServer(conf.app_mcp(), **options)
+            got = _built_server(conf.read())
+    return got
+
+
+def _built_server(settings) -> ASGIServer:
+    """`get_server()` with `_lock` held, built from `settings` if it is not
+    built yet. Its login rule is read here, once: the reset that forgets the
+    server is what makes a changed setting count."""
+    got = _state.get("server")
+    if got is None:
+        options, holder = _server_options(dict(settings["SERVER"]),
+                                          settings["LOGIN_REQUIRED"])
+        path = _endpoint_path()
+        if path is not None:
+            options["path"] = path
+        got = ASGIServer(conf.app_mcp(), **options)
+        holder.append(got)
+        _state["server"] = got
     return got
 
 
 def _app_view():
+    # The server and the view's settings are taken under one lock, from one
+    # read of the settings: a reset in between cannot pair an old server
+    # with new settings.
     got = _state.get("view")
     if got is None:
-        server = get_server()
         with _lock:
             got = _state.get("view")
             if got is None:
                 settings = conf.read()
-                got = _state["view"] = (server, settings["LOGIN_REQUIRED"],
+                got = _state["view"] = (_built_server(settings), settings["LOGIN_REQUIRED"],
                                         conf.authenticate_callable(settings["AUTHENTICATE"]))
     return got
 

@@ -145,6 +145,8 @@ write("mmtest_app_b/__init__.py", "")
 write("mmtest_app_b/mcp.py", 'from mmtest_order import ORDER\nORDER.append("mmtest_app_b")\n')
 write("mmtest_broken/__init__.py", "")
 write("mmtest_broken/mcp.py", "import mmtest_module_that_does_not_exist  # noqa: F401\n")
+# A middleware module whose import raises a BaseException, not an Exception.
+write("mmtest_exit_mw.py", "raise SystemExit(3)\n")
 write("mmtestsite/__init__.py", "")
 # The project's URLconf: the include, plus whatever this script adds to
 # EXTRA_URLS (the same list object) before the first URL is resolved.
@@ -214,6 +216,32 @@ async def header_user_async(request):
 
 
 AUTH_THREADS: list = []
+
+
+class HeaderUserCallable:
+    """AUTHENTICATE as an object whose `__call__` is `async def`, as
+    header_user_async. Through 0.5.2 the app judged it sync (it checked the
+    object, not its __call__) and every request was a 500."""
+
+    async def __call__(self, request):
+        return await header_user_async(request)
+
+
+def _sub_auth_middleware():
+    from django.contrib.auth.middleware import AuthenticationMiddleware
+
+    class SubAuthMiddleware(AuthenticationMiddleware):
+        """A project's own subclass of AuthenticationMiddleware."""
+    return SubAuthMiddleware
+
+
+def __getattr__(name):
+    # MIDDLEWARE names "__main__.SubAuthMiddleware": built on first lookup,
+    # once Django's settings are configured.
+    if name == "SubAuthMiddleware":
+        globals()[name] = _sub_auth_middleware()
+        return globals()[name]
+    raise AttributeError(name)
 
 
 # Token middleware, the way django-oauth-toolkit's OAuth2TokenMiddleware (and
@@ -305,6 +333,13 @@ CASES = {
                          "__main__.token_after_auth", "__main__.token_user_only"]),
     "lazy_mw": dict(micromcp={}, db=True, run="case_lazy_mw",
                     mw=[*MW_NOAUTH, "__main__.lazy_user_no_auth"]),
+    "own_mw": dict(micromcp={"LOGIN_REQUIRED": True}, db=True, run="case_own_mw",
+                   mw=[*MW_NOAUTH, "__main__.lazy_user_no_auth"]),
+    "atomic": dict(micromcp={}, apps=APPS_CORE, run="case_atomic",
+                   extra={"DATABASES": {
+                       alias: {"ENGINE": "django.db.backends.sqlite3", "ATOMIC_REQUESTS": True,
+                               "NAME": os.path.join(TMP, f"atomic-{alias}.sqlite3")}
+                       for alias in ("default", "other")}}),
     # section 9
     "legacy": dict(micromcp={"SERVER": {"legacy": "stateless"}}, apps=APPS_CORE, tasks=True,
                    run="case_legacy"),
@@ -326,6 +361,9 @@ CASES = {
                         run="case_e003_nojobs"),
     "e004": dict(micromcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE, mw=MW_NOAUTH,
                  run="case_e004"),
+    "e004_subclass": dict(micromcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE,
+                          mw=[*MW_NOAUTH, "__main__.SubAuthMiddleware"],
+                          run="case_e004_subclass"),
 }
 # E001: each a setting the app must refuse, with no autodiscovered app (whose
 # mcp.py would read the setting at startup). (setting, check IDs accepted, a
@@ -434,6 +472,27 @@ class _Collect(logging.Handler):
 
 logging.getLogger().addHandler(_Collect(level=logging.ERROR))
 
+
+@contextlib.contextmanager
+def collected(name, level):
+    """The messages logged on logger `name` at `level` or above meanwhile."""
+    got: list = []
+
+    class H(logging.Handler):
+        def emit(self, rec):
+            got.append(rec.getMessage())
+    h = H(level=level)
+    logger = logging.getLogger(name)
+    old = logger.level
+    logger.addHandler(h)
+    if logger.getEffectiveLevel() > level:
+        logger.setLevel(level)
+    try:
+        yield got
+    finally:
+        logger.removeHandler(h)
+        logger.setLevel(old)
+
 if CHILD == "import_error":
     say("an import error in an autodiscovered mcp.py propagates")
     e = raised(django.setup)
@@ -449,8 +508,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core.checks import ERROR, WARNING, run_checks
 from django.core.exceptions import ImproperlyConfigured
-from django.test import AsyncClient, Client
+from django.test import AsyncClient, Client, override_settings
 from django.urls import path as route
+from django.utils.functional import SimpleLazyObject
 from django.urls import reverse
 
 # ── the queue backend and the worker (Django 6.0+) ───────────────────────────
@@ -594,6 +654,24 @@ async def progress_count(n: int, ctx: Context, who: Principal) -> dict:
     return {"n": n, "sub": who["sub"] if who else None}
 
 
+async def stream_request(ctx: Context) -> dict:
+    """Reports progress, then whether the Django request being answered is
+    visible to it (what an adapter standing in for the request reads)."""
+    from micromcp.django import views
+    await ctx.report_progress(1, 1)
+    return {"request": views._current_request.get() is not None}
+
+
+async def stream_denied(ctx: Context) -> dict:
+    """Raises Unauthorized before its first frame."""
+    raise Unauthorized()
+
+
+async def stream_scope(ctx: Context) -> dict:
+    """Raises insufficient_scope before its first frame."""
+    raise Unauthorized.insufficient_scope("admin")
+
+
 def guarded() -> dict:
     """Behind a guard."""
     return {"ok": True}
@@ -628,6 +706,74 @@ def local_task() -> dict:
     return {"done": True}
 
 
+# A view's handler driving ANOTHER view's server in process (relay, below):
+# which server, set by the test before each call.
+RELAY_TARGETS: dict = {}
+
+
+def _inner_call():
+    hdrs = {"accept": "application/json", "mcp-protocol-version": PROTOCOL,
+            "mcp-method": "tools/call", "mcp-name": "ident_sync",
+            "content-type": "application/json", "host": "testserver"}
+    raw = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+        "name": "ident_sync", "arguments": {}, "_meta": {META_VER: PROTOCOL, META_CAPS: {}}}})
+    return hdrs, raw.encode()
+
+
+def _inner_answer(status, payload):
+    result = (payload or {}).get("result") or {}
+    return {"status": status, "who": (result.get("structuredContent") or {}).get("who")}
+
+
+async def relay_async(target: str) -> dict:
+    """Calls ident_sync on RELAY_TARGETS[target] in process (async handler)."""
+    return _inner_answer(*await RELAY_TARGETS[target].handle("POST", *_inner_call()))
+
+
+def relay_sync(target: str) -> dict:
+    """As relay_async, from a sync handler (on a worker thread, in the
+    request's copied context)."""
+    return _inner_answer(*asyncio.run(RELAY_TARGETS[target].handle("POST", *_inner_call())))
+
+
+# Handlers that never end on their own, for the WSGI timeout: each sets its
+# event when it stops (cancelled), which the test waits for.
+TIMED_TIMEOUT = 0.2
+TIMED_ENDED = {"stuck": threading.Event(), "stuck_stream": threading.Event()}
+
+
+async def stuck() -> dict:
+    try:
+        await asyncio.Event().wait()            # set by nobody
+    finally:
+        TIMED_ENDED["stuck"].set()
+    return {}
+
+
+async def stuck_stream(ctx: Context) -> dict:
+    try:
+        await asyncio.Event().wait()            # set by nobody
+    finally:
+        TIMED_ENDED["stuck_stream"].set()
+    return {}
+
+
+async def outlasts_timeout() -> dict:
+    # Runs at least twice the view's timeout: a duration, not a wait for
+    # anything; it outlasts the timeout however fast the machine is.
+    await asyncio.sleep(2 * TIMED_TIMEOUT)
+    return {"done": True}
+
+
+async def _agen_guard_result():
+    yield True
+
+
+def unsaved_user(request):
+    """AUTHENTICATE that builds a user and never saves it (pk None)."""
+    return get_user_model()(username="ghost")
+
+
 if HAVE_TASKS:
     @task
     def job_where(x: int = 0) -> dict:
@@ -658,7 +804,28 @@ if HAVE_TASKS:
 
 
 GUARDS_ADMIT = {"g_login": {"plain", "staff", "super", "perm"}, "g_staff": {"staff", "super"},
-                "g_super": {"super"}, "g_perm": {"perm", "super"}, "g_perms2": {"super"}}
+                "g_super": {"super"}, "g_perm": {"perm", "super"}, "g_perms2": {"super"},
+                # A sync guard that queries: without db_guard it raised on the
+                # event loop and denied everyone (adversarial review, after 0.5.2).
+                "g_db": {"staff", "super"},
+                # Found by the second adversarial review (after 0.5.2): a guard
+                # returning a lazy QuerySet raised on the event loop (bool()
+                # ran the query there), and one returning an awaitable was
+                # judged with bool(), so a coroutine admitted everyone. Truth
+                # is now taken on the thread and an awaitable is awaited.
+                "g_qs": {"staff", "super"}, "g_coro": set(),
+                # Found by the third review (after 0.5.2): a guard returning
+                # an async generator was truthy and admitted everyone.
+                "g_agen": set()}
+
+
+async def deny_async(who) -> bool:
+    return False
+
+
+def staff_by_query(who) -> bool:
+    return who is not None and type(who.user).objects.filter(pk=who.user.pk,
+                                                             is_staff=True).exists()
 
 
 def make_users():
@@ -914,20 +1081,26 @@ def section(title, fn):
 # ═════════════════════════════════════════════════════════════════════════════
 def parent():
     import micromcp.django as app
-    from micromcp.django import (get_server, login_required, make_view, permission_required,
-                                 staff_required, superuser_required)
+    from micromcp.django import (db_guard, get_server, login_required, make_view,
+                                 permission_required, staff_required, superuser_required)
 
     migrate()
     U = make_users()
 
     # The app's mcp, as a project's mcp.py would fill it.
     mcp = app.mcp
-    for fn in (ident_sync, ident_async, orm_count, orm_aget, progress_count):
+    for fn in (ident_sync, ident_async, orm_count, orm_aget, progress_count, stream_request,
+               stream_denied, stream_scope):
         mcp.tool(fn)
     for name, guard in (("g_login", login_required), ("g_staff", staff_required),
                         ("g_super", superuser_required),
                         ("g_perm", permission_required("auth.view_group")),
-                        ("g_perms2", permission_required("auth.view_group", "auth.change_group"))):
+                        ("g_perms2", permission_required("auth.view_group", "auth.change_group")),
+                        ("g_db", db_guard(staff_by_query)),
+                        ("g_qs", db_guard(lambda who: who is not None and type(who.user)
+                                          .objects.filter(pk=who.user.pk, is_staff=True))),
+                        ("g_coro", db_guard(lambda who: deny_async(who))),
+                        ("g_agen", db_guard(lambda who: _agen_guard_result()))):
         mcp.tool(guarded, name=name, guards=[guard])
     mcp.resource("mmtest://staff-only", guards=[staff_required])(staff_doc)
     mcp.resource("mmtest://open")(open_doc)
@@ -943,8 +1116,22 @@ def parent():
     xmcp.tool(ident_sync)
     views = {"plain": make_view(xmcp), "sync": make_view(xmcp, authenticate=header_user),
              "async": make_view(xmcp, authenticate=header_user_async),
+             "async_obj": make_view(xmcp, authenticate=HeaderUserCallable()),
              "none": make_view(xmcp, authenticate=lambda request: None),
-             "login": make_view(xmcp, login_required=True)}
+             "login": make_view(xmcp, login_required=True),
+             "lazy": make_view(xmcp, authenticate=lambda request: request.user),
+             "lazy2": make_view(xmcp, authenticate=lambda request: SimpleLazyObject(
+                 lambda: request.user)),
+             "unsaved": make_view(xmcp, authenticate=unsaved_user),
+             "unsaved_login": make_view(xmcp, login_required=True, authenticate=unsaved_user)}
+    rmcp = MCP("relay", "1")
+    for fn in (relay_async, relay_sync, ident_sync):
+        rmcp.tool(fn)
+    views["relay"] = make_view(rmcp)
+    tmcp = MCP("timed", "1")
+    for fn in (stuck, stuck_stream, outlasts_timeout):
+        tmcp.tool(fn)
+    views["timed"] = make_view(tmcp, timeout=TIMED_TIMEOUT)
     EXTRA_URLS.extend(route(f"x/{k}", v) for k, v in views.items())
 
     callers = {}
@@ -981,7 +1168,7 @@ def parent():
     def package():
         public = ["mcp", "jobs", "view", "make_view", "get_server", "get_user", "aget_user",
                   "login_required", "staff_required", "superuser_required",
-                  "permission_required"]
+                  "permission_required", "db_guard"]
         check("the public names exist", [n for n in public if n != "jobs" and not hasattr(app, n)],
               [])
         from micromcp.django import mcp as m1
@@ -1086,6 +1273,36 @@ def parent():
         # either way it is one 200 holding the result.
         check("[WSGI] a Context tool's stream arrives as one response holding the result",
               (r.status, r.sc), (200, {"n": 2, "sub": str(U["plain"].pk)}))
+        # Through 0.5.2 a streamed handler under the WSGI handler started after
+        # the view had returned, without the request (code that read it
+        # found none), and Django warned that it had to consume an async
+        # iterator.
+        for k in KINDS:
+            r = call(caller(k), "stream_request", progress="p4")
+            check(f"[{k}] a streamed handler sees the request being answered",
+                  (r.headers.get("content-type", "").split(";")[0], r.sc),
+                  ("text/event-stream", {"request": True}))
+        # Found by the second adversarial review (after 0.5.2): under the WSGI
+        # handler a streamed tool that raised Unauthorized before its first
+        # frame was answered 200 text/event-stream; ASGI answered 401/403 with
+        # the challenge.
+        for tool in ("stream_denied", "stream_scope"):
+            seen = {k: call(caller(k), tool, progress="p6") for k in KINDS}
+            check(f"{tool}: Unauthorized before the first frame is the same on both transports",
+                  {k: (r.status, bool(r.headers.get("www-authenticate")))
+                   for k, r in seen.items()},
+                  {k: (seen["ASGI"].status, True) for k in KINDS})
+            check(f"{tool}:   and an error status, not a stream",
+                  seen["ASGI"].status in (401, 403), True)
+        hdrs, raw = envelope("tools/call", {"name": "stream_request", "arguments": {}},
+                             progress="p5")
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            resp = Client().generic("POST", ENDPOINT, data=raw, content_type="application/json",
+                                    headers=hdrs)
+            b"".join(resp)
+        check("[WSGI] the streamed response raises no warning from Django",
+              [str(w.message)[:80] for w in seen], [])
     section("section 6: both handlers, streaming", handlers)
 
     def identity():
@@ -1110,6 +1327,8 @@ def parent():
     def make_view_identity():
         pk = str(U["plain"].pk)
         main = threading.main_thread().name
+        get_user_model().objects.create_superuser("inactive_super", email="i@example.test",
+                                                  password=None, is_active=False)
         for k in KINDS:
             anon = caller(k)
             for mode in ("sync", "async"):
@@ -1139,6 +1358,27 @@ def parent():
                 check(f"[{k}]   logged", len(LOGGED) > n, True)
                 check(f"[{k}]   without the exception's text", SECRET_MARK in r.raw.decode(),
                       False)
+            r = call(anon, "ident_sync", path="/x/async_obj", headers={"X-Test-User": "plain"})
+            check(f"[{k}] authenticate= an object with async __call__: its user is the caller",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+            # Through 0.5.2 a user with is_active false (a token issued before
+            # the account was disabled, say) was a caller, and passed
+            # LOGIN_REQUIRED and the staff and superuser guards.
+            r = call(anon, "ident_sync", path="/x/sync", headers={"X-Test-User": "inactive_super"})
+            check(f"[{k}] authenticate= returns an inactive user: anonymous",
+                  (r.status, (r.sc or {}).get("who", "missing")), (200, None))
+            # Through 0.5.2 AUTHENTICATE ran before the Origin, Content-Type and
+            # JSON checks: a request refused anyway still cost a lookup.
+            AUTH_THREADS.clear()
+            hdrs = {"X-Test-User": "plain"}
+            refused = (call(anon, "ident_sync", path="/x/sync",
+                            headers={**hdrs, "Origin": "https://evil.example"}).status,
+                       call(anon, "ident_sync", path="/x/sync",
+                            headers={**hdrs, "Content-Type": "text/plain"}).status,
+                       anon.http("POST", "/x/sync", b"{not json",
+                                 {**envelope("tools/list")[0], **hdrs}).status)
+            check(f"[{k}] Origin, Content-Type and JSON refused before authenticate= runs",
+                  (refused, AUTH_THREADS), ((403, 400, 400), []))
             r = call(caller(k, "plain"), "ident_sync", path="/x/none")
             check(f"[{k}] with authenticate= set, request.user is not consulted",
                   (r.status, (r.sc or {}).get("who")), (200, None))
@@ -1151,7 +1391,92 @@ def parent():
             r = call(caller(k, "plain"), "ident_sync", path="/x/login")
             check(f"[{k}] make_view(login_required=True): a logged-in user is served",
                   (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+            # Found by the second adversarial review (after 0.5.2):
+            # authenticate=lambda request: request.user returned the lazy
+            # user, which was evaluated on the event loop and answered 500.
+            r = call(caller(k, "plain"), "ident_sync", path="/x/lazy")
+            check(f"[{k}] authenticate=lambda request: request.user: a logged-in user is the caller",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+            r = call(caller(k), "ident_sync", path="/x/lazy")
+            check(f"[{k}] authenticate=lambda request: request.user: anonymous is anonymous",
+                  (r.status, (r.sc or {}).get("who", "missing")), (200, None))
+            # Found by the third review (after 0.5.2): only one lazy level was
+            # unwrapped, and a lazy object wrapping request.user was a 500.
+            r = call(caller(k, "plain"), "ident_sync", path="/x/lazy2")
+            check(f"[{k}] authenticate= a lazy object wrapping request.user: that user",
+                  (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
+            # Found by the third review (after 0.5.2): a user never saved
+            # (pk None) became {"sub": "None"}, one identity for every such
+            # user, each able to read the others' tasks.
+            with collected("micromcp.django", logging.WARNING) as warned:
+                r = call(anon, "ident_sync", path="/x/unsaved")
+            check(f"[{k}] authenticate= returns an unsaved user: anonymous",
+                  (r.status, (r.sc or {}).get("who", "missing")), (200, None))
+            check(f"[{k}]   with a warning on micromcp.django saying so",
+                  any("unsaved user" in m for m in warned), True)
+            r = call(anon, "ident_sync", path="/x/unsaved_login")
+            check(f"[{k}]   and under login_required, 401", r.status, 401)
+        # Found by the second adversarial review (after 0.5.2): a server whose
+        # view requires login, driven outside the view (a raw ASGI mount), had
+        # no request to read a user from and served every caller as anonymous
+        # and allowed. Not transport-specific: no view is involved.
+        raw_status = {name: asgi_rpc(views[name].server, "tools/list").status
+                      for name in ("login", "plain")}
+        check("a login_required view's .server driven as a raw ASGI app: 401; without: 200",
+              raw_status, {"login": 401, "plain": 200})
     section("section 7: who the caller is (make_view)", make_view_identity)
+
+    def other_servers():
+        # Found by the third review (after 0.5.2): the request being answered
+        # was not tied to the server answering it. A handler of one view that
+        # drove another view's server in process made that server apply the
+        # outer view's rules and user: a login_required server served an
+        # anonymous outer caller, and a server's own authenticate= was never
+        # called.
+        pk = str(U["plain"].pk)
+        RELAY_TARGETS.update(login=views["login"].server, sync=views["sync"].server,
+                             own=views["relay"].server)
+        for k in KINDS:
+            for tool in ("relay_async", "relay_sync"):
+                r = call(caller(k), tool, {"target": "login"}, path="/x/relay")
+                check(f"[{k}] {tool}: an anonymous caller of an open view, its handler driving "
+                      f"a login_required view's server: that server's 401", r.sc,
+                      {"status": 401, "who": None})
+            # That server has no request of its own to give its authenticate=:
+            # its caller is anonymous, not the outer view's user.
+            r = call(caller(k, "plain"), "relay_async", {"target": "sync"}, path="/x/relay")
+            check(f"[{k}] a logged-in caller's handler driving a server with its own "
+                  f"authenticate=: the outer user is not lent to it", r.sc,
+                  {"status": 200, "who": None})
+            # The same server driven again from its own handler: the same
+            # request, so the same caller.
+            r = call(caller(k, "plain"), "relay_async", {"target": "own"}, path="/x/relay")
+            check(f"[{k}] a handler driving its own view's server in process: the same caller",
+                  r.sc, {"status": 200, "who": {"sub": pk}})
+    section("section 7: a server reads only the requests it answers", other_servers)
+
+    def wsgi_timeout():
+        # Found by the third review (after 0.5.2): under Django's WSGI handler
+        # SERVER["timeout"] bound nothing, and a handler that never ended
+        # held the worker for good (a stream buffering keepalives meanwhile).
+        for tool, progress in (("stuck", None), ("stuck_stream", "t1")):
+            n = len(LOGGED)
+            t0 = time.monotonic()
+            r = call(caller("WSGI"), tool, path="/x/timed", progress=progress)
+            took = time.monotonic() - t0
+            check(f"[WSGI] {tool}: a call past the server's timeout is answered as micromcp's "
+                  f"WSGI Server answers it", r.error, (500, -32603, "Internal error"))
+            # Not before the timeout ran out (no upper bound).
+            check(f"[WSGI] {tool}:   no sooner than timeout seconds", took >= TIMED_TIMEOUT,
+                  True)
+            check(f"[WSGI] {tool}:   logged", any("exceeded timeout" in rec.getMessage()
+                                                  for rec in LOGGED[n:]), True)
+            check(f"[WSGI] {tool}:   and the handler is cancelled",
+                  TIMED_ENDED[tool].wait(60), True)
+        r = call(caller("ASGI"), "outlasts_timeout", path="/x/timed")
+        check("[ASGI] the server's timeout does not apply: a call outlasting it is served",
+              (r.status, r.sc), (200, {"done": True}))
+    section("section 6: the server's timeout under the WSGI handler", wsgi_timeout)
 
     def guards():
         everyone = (None, "plain", "staff", "super", "perm")
@@ -1178,6 +1503,18 @@ def parent():
                 prompts = names(rpc(c, "prompts/list"), "prompts")
                 check(f"[{k}] {label}: a login_required prompt listed only when logged in",
                       "member_prompt" in prompts, who is not None)
+        async def async_fn(who):
+            return True
+
+        async def async_gen_fn(who):
+            yield True
+        # Found by the second adversarial review (after 0.5.2): see GUARDS_ADMIT
+        # (g_qs, g_coro). db_guard is for sync functions.
+        check("db_guard(an async def): TypeError at once",
+              kind(raised(lambda: db_guard(async_fn))), "TypeError")
+        # Found by the third review (after 0.5.2), as g_agen.
+        check("db_guard(an async generator function): TypeError at once",
+              kind(raised(lambda: db_guard(async_gen_fn))), "TypeError")
         g = permission_required("auth.view_group")
         check("permission_required(...) is an async guard",
               inspect.iscoroutinefunction(g)
@@ -1332,7 +1669,7 @@ def parent():
         if w1:
             m = w1[0]
             unguarded = [("ident_sync",), ("ident_async",), ("orm_count",), ("orm_aget",),
-                         ("progress_count",), ("discovered_ping",),
+                         ("progress_count",), ("stream_request",), ("discovered_ping",),
                          ("open_doc", "mmtest://open"), ("open_prompt",)]
             if HAVE_TASKS:
                 unguarded += [("job_where",), ("job_caller",), ("job_instant",)]
@@ -1399,8 +1736,11 @@ def case_small_body():
     check("(the reference: a plain ASGIServer with max_body=4096 answers 413)", ref.status, 413)
     for k in KINDS:
         r = Caller(k).http("POST", "/mcp", raw, dict(hdrs))
+        # The message too: through 0.5.2 it named the server's max_body (4 MiB),
+        # not the limit that applied.
         check(f"[{k}] a body over DATA_UPLOAD_MAX_MEMORY_SIZE: answered as the server answers "
-              f"an oversized body", r.error[:2], ref.error[:2])
+              f"an oversized body, naming that limit", r.error,
+              (413, ref.error[1], "request body exceeds 4096 bytes"))
         r = call(Caller(k), "small")
         check(f"[{k}]   (a small body is served)", r.status, 200)
 
@@ -1548,6 +1888,40 @@ def case_lazy_mw():
         r = call(Caller(k), "ident_sync")
         check(f"[{k}]   it loads as None: anonymous", (r.status, (r.sc or {}).get("who")),
               (200, None))
+
+
+def case_own_mw():
+    import micromcp.django as app
+    migrate()
+    U = make_users()
+    app.mcp.tool(ident_sync)
+    # Through 0.5.2 this was the error E004, "every request would be answered
+    # 401", though the project's own middleware sets request.user.
+    msgs = micromcp_checks()
+    check("LOGIN_REQUIRED, no AuthenticationMiddleware, a project middleware: W003 only",
+          check_ids(msgs), ["micromcp.W003"])
+    if not isinstance(msgs, Exception) and msgs:
+        check("  a warning naming that middleware",
+              (msgs[0].level, "__main__.lazy_user_no_auth" in msgs[0].msg), (WARNING, True))
+    for k in KINDS:
+        r = call(Caller(k), "ident_sync", headers={"X-Token-Lazy": "staff"})
+        check(f"[{k}]   and the middleware's user is served",
+              (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["staff"].pk)}))
+
+
+def case_atomic():
+    import micromcp.django as app
+    app.mcp.tool(ident_sync)
+    from django.db import connections
+    check("(ATOMIC_REQUESTS on both databases)",
+          [connections.settings[a]["ATOMIC_REQUESTS"] for a in ("default", "other")],
+          [True, True])
+    # Through 0.5.2 every request was a 500: Django refuses ATOMIC_REQUESTS on
+    # an async view not marked non-atomic.
+    for k in KINDS:
+        r = call(Caller(k), "ident_sync")
+        check(f"[{k}] ATOMIC_REQUESTS on every database: the endpoint is served",
+              (r.status, (r.sc or {}).get("who", "missing")), (200, None))
 
 
 def case_legacy():
@@ -1712,6 +2086,14 @@ def case_e003_short():
           ["micromcp.E003"])
     if not isinstance(msgs, Exception) and msgs:
         check("  an error", msgs[0].level >= ERROR, True)
+    # Found by the third review (after 0.5.2): a SECRET_KEY UTF-8 cannot
+    # encode made the check itself raise UnicodeEncodeError.
+    with override_settings(SECRET_KEY="\udcff" * 40):
+        msgs = micromcp_checks()
+    check("E003: a SECRET_KEY UTF-8 cannot encode (a lone surrogate), not a crash",
+          check_ids(msgs), ["micromcp.E003"])
+    if not isinstance(msgs, Exception) and msgs:
+        check("  saying it cannot be used", "cannot" in msgs[0].msg, True)
 
 
 def case_e003_secret():
@@ -1737,10 +2119,32 @@ def case_e003_nojobs():
 
 def case_e004():
     msgs = micromcp_checks()
-    check("E004: LOGIN_REQUIRED, no AUTHENTICATE, no AuthenticationMiddleware", check_ids(msgs),
-          ["micromcp.E004"])
+    check("E004: LOGIN_REQUIRED, no AUTHENTICATE, no AuthenticationMiddleware, only Django's "
+          "own middleware", check_ids(msgs), ["micromcp.E004"])
     if not isinstance(msgs, Exception) and msgs:
         check("  an error", msgs[0].level >= ERROR, True)
+    # Found by the third review (after 0.5.2): a MIDDLEWARE entry that is not
+    # a str (AttributeError) or whose module raises SystemExit on import
+    # escaped the check. Each is now an entry it could not examine: W003.
+    from micromcp.django import checks as app_checks
+    for label, entry, named in (("an entry that is not a str", 42, "42"),
+                                ("a module that raises SystemExit on import",
+                                 "mmtest_exit_mw.Middleware", "mmtest_exit_mw")):
+        with override_settings(MIDDLEWARE=[*MW_NOAUTH, entry]):
+            try:
+                got = app_checks.check_login_possible()
+            except BaseException as e:  # noqa: BLE001 - a check that raises is the finding
+                got = e
+        check(f"{label} in MIDDLEWARE: W003 naming it as not examined, not a crash",
+              [(m.id, named in m.msg, "could not be examined" in m.msg) for m in got]
+              if isinstance(got, list) else f"raised {type(got).__name__}",
+              [("micromcp.W003", True, True)])
+
+
+def case_e004_subclass():
+    # Through 0.5.2 only the exact dotted path counted.
+    check("E004 silent: a subclass of AuthenticationMiddleware is in MIDDLEWARE",
+          check_ids(micromcp_checks()), [])
 
 
 def case_bad_conf():

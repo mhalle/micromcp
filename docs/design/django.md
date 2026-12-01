@@ -61,7 +61,7 @@ def build_report(account: int, who: Principal) -> dict:
 
 `src/micromcp/django/`, a subpackage shipped in the wheel and left out of the
 one-file bundle, as `micromcp.apps` is. It uses micromcp's public API and the
-three seams of section 10, nothing private.
+seams of section 10, nothing private.
 
 | module | holds |
 |---|---|
@@ -75,7 +75,7 @@ three seams of section 10, nothing private.
 
 Public names of `micromcp.django`: `mcp`, `jobs`, `view`, `make_view`,
 `get_server`, `get_user`, `aget_user`, `login_required`, `staff_required`,
-`superuser_required`, `permission_required`.
+`superuser_required`, `permission_required`, `db_guard`.
 
 Django 5.2 or later. `jobs` needs Django 6.0 (`django.tasks`); on an older
 Django, touching `jobs` raises `ImproperlyConfigured` saying so, and
@@ -144,7 +144,11 @@ One code path serves both of Django's handlers. The view drives an
   `StreamingHttpResponse` of SSE frames.
 - Under Django's WSGI handler, Django runs the view on a loop that lasts one
   request, with the ORM's thread-sensitive code on the request's own thread.
-  A stream arrives as one buffered response.
+  A stream arrives as one buffered response. Nothing else bounds a call
+  there, so the view applies the server's `timeout` as micromcp's WSGI
+  `Server` does: past it the call (and a stream's handler) is cancelled, the
+  error is logged, and the answer is that server's `500` / `-32603`. Under
+  the ASGI handler the ASGI server's own timeouts apply instead.
 
 The view is marked `login_not_required` (Django 5.1's decorator). With
 Django's `LoginRequiredMiddleware` installed, an anonymous request would
@@ -153,7 +157,10 @@ needs the view's own `401` and challenge instead. Who may call is decided by
 `LOGIN_REQUIRED` and the guards, not by that middleware.
 
 A body over `DATA_UPLOAD_MAX_MEMORY_SIZE` (Django raises `RequestDataTooBig`
-on reading it) is answered as the server answers any oversized body.
+on reading it) is answered as the server answers any oversized body, before
+the Origin and Content-Type checks. Django reads the body before the view
+runs (under ASGI it spools it), so the limit that protects the server from a
+large body is the web server's or proxy's.
 
 CSRF: the view is exempt, because MCP clients are not browsers with forms.
 What protects a logged-in browser session is the server's Origin rule, which
@@ -174,8 +181,14 @@ only, and the server is built with no `path=`.
 
 ## 7. Identity
 
-**Who the caller is.** For each request the view resolves a user before
-calling the server:
+**Who the caller is.** For each request the view resolves a user where the
+server authenticates (the view builds the server with `authenticate=` reading
+the request being served), so after the Origin, Content-Type and envelope
+checks. The request is read only by the server the view is answering with:
+the same server driven any other way, including in process from a handler
+of another view, has no request (its caller is anonymous, and `401` when its
+view requires login); driven again from its own handler, it is the same
+request's caller.
 
 1. With `AUTHENTICATE` set: what that callable returns for the request. A
    sync callable runs through `sync_to_async` (thread-sensitive); an async
@@ -198,8 +211,10 @@ sends `user_login_failed` on every anonymous request. Token schemes belong
 in middleware (django-oauth-toolkit's `OAuth2TokenMiddleware` is one) or in
 `AUTHENTICATE`.
 
-A user counts when it is not None and `user.is_authenticated`. Otherwise the
-caller is anonymous.
+A user counts when it is not None, `user.is_authenticated`,
+`getattr(user, "is_active", True)`, and saved (`user.pk` is not None).
+Otherwise the caller is anonymous. An unsaved user would make `sub` "None",
+one identity for every such user; it is anonymous, with a warning logged.
 
 **The principal.** For a user that counts, a `dict` subclass holding
 `{"sub": str(user.pk)}`, with the user itself as the attribute `.user`. For
@@ -226,6 +241,13 @@ and an `OPTIONS` preflight needs no user.
   every permission (`await user.ahas_perms(perms)` where Django has it, else
   `has_perms` through `sync_to_async`). At least one permission is required,
   each a string; anything else is a `TypeError` at once.
+- `db_guard(fn)`: a sync guard that queries the database, run through
+  `sync_to_async`; truth is taken on that thread, and an awaitable it returns
+  is awaited. An `async def` or async generator function is a `TypeError` at
+  once; a returned async generator is closed and the guard raises (denies).
+  It relies on Django's request handling for connection hygiene: on a
+  server driven outside a Django view it runs on asgiref's one shared
+  thread, whose connection is never closed; use an async guard there.
 
 **`get_user(who)`** returns the user behind a principal, in the web process
 (`who.user`) or in a queue worker (a query by primary key, `who["sub"]`).
@@ -274,7 +296,7 @@ enqueueing; a test must show the round trip through a real backend.
 
 ## 10. Core seams
 
-Three small additions to the core. Each is general: the Django app is their
+Four small additions to the core. Each is general: the Django app is their
 first user, not their only one.
 
 ### 10.1 A supplied principal
@@ -290,6 +312,12 @@ value exactly as if `authenticate` had returned it:
   it is today;
 - `None` is an anonymous caller;
 - anything else is the principal.
+
+The app itself no longer uses this seam (section 7): resolving the user
+before `prepare` ran a session read or token lookup for requests the server
+then refused. Its servers are built with `authenticate=` instead, an async
+function that reads the request being served from a context variable. The
+seam stays in the core for adapters that have the caller in hand already.
 
 It applies whether or not the server was built with `authenticate=`. The
 places that authenticate early (a refused protocol version answers `401`
@@ -356,6 +384,39 @@ today, is waited for like any other. A client that declares the extension still 
 handle. A runner failure in `start` is the logged `500` it is for a task.
 `max_tasks` is not consumed.
 
+### 10.4 `input_schema=`
+
+`mcp.tool(..., input_schema=schema)` registers a tool whose `inputSchema` is
+`schema` instead of one derived from the handler's signature. It is for a
+handler built from another description of its arguments, such as an
+OpenAPI operation.
+
+- `schema` is a JSON Schema dict with `"type": "object"` (or `["object"]`),
+  or one whose root is a `$ref` to such an object schema (what pydantic
+  publishes for a recursive model); anything else, a
+  `properties` that is not a dict, a value that is not JSON, or an
+  `x-mcp-header` annotation is a `TypeError` at registration. So is a
+  property with the name of the handler's injected `Principal` or `Context`
+  parameter: the injected value would replace the client's. It is published
+  as given.
+- A call's arguments are checked against it as any tool's are (a failure is
+  the same `isError` "Invalid arguments for tool ..."), then passed to the
+  handler by name as the JSON values the client sent, not converted. A
+  handler may take `**kwargs`, named parameters, or both.
+- It is deep-copied at registration and published as given; `$ref`s resolve
+  from its root (`#`, `#/$defs/...`, `#/definitions/...`, any local JSON
+  pointer). A `$ref` that does not resolve, an unknown `type`, a keyword
+  whose value the checker cannot use, or a subschema that refers to itself
+  with no value in between is a `TypeError` at registration, naming the
+  keyword.
+- Keywords this server does not check are not refused here, as they are for
+  `output_schema=`: the handler is where they are enforced. `pattern` is
+  among them: it is published but not run, since a schema generated from
+  pydantic is written in Rust regex syntax. The keywords enforced are those
+  listed in the README's `input_schema=` paragraph.
+- `Principal` and `Context` parameters are found in the signature and
+  injected as usual. The docstring is still the description.
+
 ## 11. System checks
 
 Registered by the app; IDs under `micromcp.`.
@@ -364,13 +425,14 @@ Registered by the app; IDs under `micromcp.`.
 |---|---|---|
 | `E001` | error | `MICROMCP` is not a dict, has an unknown key, or a value of the wrong type (section 4) |
 | `E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
-| `E003` | error | a tool is registered on `jobs`, `JOBS` gives no `secret`, and `SECRET_KEY` is shorter than 32 bytes (the first task request would fail) |
-| `E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `django.contrib.auth.middleware.AuthenticationMiddleware` is not in `MIDDLEWARE`: nobody could ever be authenticated |
+| `E003` | error | a tool is registered on `jobs`, `JOBS` gives no `secret`, and `SECRET_KEY` is shorter than 32 bytes, or cannot be encoded as UTF-8 (the first task request would fail) |
+| `E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware: nobody could ever be authenticated |
+| `W003` | warning | as `E004`, but `MIDDLEWARE` holds middleware that is not Django's own, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them |
 | `W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and at least one tool, resource, or prompt has no guard; it names up to five |
 | `W002` | warning | a tool on `jobs` uses a backend whose `supports_get_result` is false: its calls run in the web process; it names the tool and the backend |
 
 `E002` builds the server through `get_server()`, so a project's first
-request and its `manage.py check` fail the same way.
+request and its `manage.py check` fail the same way. No check raises.
 
 ## 12. Tests
 

@@ -6,7 +6,11 @@ process reads `who.user`, and a queued job gets `{"sub": ...}` alone."""
 
 from __future__ import annotations
 
+import inspect
+import logging
 from collections.abc import Mapping
+
+log = logging.getLogger("micromcp.django")
 
 
 class UserPrincipal(dict):
@@ -21,8 +25,22 @@ class UserPrincipal(dict):
 
 
 def principal_for(user):
-    """The principal for a resolved user: None unless it is authenticated."""
+    """The principal for a resolved user: None unless it is authenticated,
+    active, and saved. A user with `is_active` false is not a caller, as
+    Django's `ModelBackend` refuses it, however it was resolved (a token that
+    has not expired yet, an `AUTHENTICATE` callable); a user object without
+    the attribute counts as active, as Django's `ModelBackend` reads it. A
+    user whose `pk` is None (an `AUTHENTICATE` that builds `User(...)` without
+    saving it) is not a caller either: its `sub` would be "None", one identity
+    shared by every such user, each able to read the others' tasks. That is a
+    bug in the callable, so it is logged."""
     if user is None or not getattr(user, "is_authenticated", False):
+        return None
+    if not getattr(user, "is_active", True):
+        return None
+    if getattr(user, "pk", None) is None:
+        log.warning("AUTHENTICATE returned an unsaved user (no primary key), which cannot be "
+                    "a caller: the request is anonymous. Return a saved user.")
         return None
     return UserPrincipal(user)
 
@@ -81,6 +99,60 @@ def superuser_required(who) -> bool:
     """Guard: the caller is logged in and `is_superuser`."""
     user = _user(who)
     return user is not None and bool(getattr(user, "is_superuser", False))
+
+
+def _is_async_fn(fn) -> bool:
+    # An `async def` function, an async generator function, or an object
+    # whose `__call__` is either (the inspect predicates miss the latter).
+    call = getattr(fn, "__call__", None)  # noqa: B004
+    return any(pred(f) for f in (fn, call)
+               for pred in (inspect.iscoroutinefunction, inspect.isasyncgenfunction))
+
+
+def db_guard(fn):
+    """A sync guard that queries the database, as a guard the server can
+    run: `db_guard(lambda who: who is not None
+    and who.user.groups.filter(name="editors").exists())`.
+    Guards run on the event loop, where Django refuses a sync query (the
+    guard raises, and so denies everyone); this runs `fn` through
+    `sync_to_async`, as Django runs sync code for an async view. A guard
+    that reads attributes only does not need it, and an `async def` guard
+    with the async ORM is the other way to write one.
+
+    It relies on Django's request handling for connection hygiene: under
+    the app's view, `fn` runs on the request's own thread, whose connection
+    Django closes when the request ends. On a server driven outside a Django
+    view (`get_server()` or a view's `.server` mounted as a raw ASGI app),
+    `fn` runs on asgiref's one shared thread and its connection is never
+    closed: use an `async def` guard with the async ORM there."""
+    if not callable(fn) or _is_async_fn(fn):
+        raise TypeError("db_guard takes a sync guard: (who) -> bool; an async guard needs "
+                        "no wrapper")
+
+    def judged(who):
+        # Truth is taken here, on the thread: a lazy QuerySet queries when
+        # asked. An awaitable or an async generator goes back as it is; it is
+        # truthy, and judging it here would allow everyone.
+        out = fn(who)
+        return out if inspect.isawaitable(out) or inspect.isasyncgen(out) else bool(out)
+
+    async def guard(who) -> bool:
+        from asgiref.sync import sync_to_async
+        out = await sync_to_async(judged, thread_sensitive=True)(who)
+        if inspect.isasyncgen(out):
+            # Found by the third review (after 0.5.2): an async generator
+            # (a guard written `async def ...: yield`) was truthy and allowed
+            # everyone. It has no answer to give: the guard raises, and so
+            # denies, and the server logs it.
+            await out.aclose()
+            raise TypeError(f"db_guard({getattr(fn, '__name__', 'guard')}) returned an async "
+                            f"generator, not a bool")
+        if inspect.isawaitable(out):
+            out = await sync_to_async(bool, thread_sensitive=True)(await out)
+        return out
+
+    guard.__name__ = guard.__qualname__ = f"db_guard({getattr(fn, '__name__', 'guard')})"
+    return guard
 
 
 def permission_required(*perms):

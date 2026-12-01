@@ -58,26 +58,90 @@ def check_job_secret(app_configs=None, **kwargs):
         return []
     from django.conf import settings as django_settings
     key = getattr(django_settings, "SECRET_KEY", "") or ""
-    size = len(key.encode() if isinstance(key, str) else key)
-    if size >= 32:
+    try:
+        size = len(key.encode() if isinstance(key, str) else bytes(key))
+    except (UnicodeError, TypeError, ValueError):
+        # A check must not raise: a key that is not text UTF-8 can encode (a
+        # lone surrogate, say) cannot sign anything (found by the third review).
+        size = None
+    if size is not None and size >= 32:
         return []
+    what = (f"SECRET_KEY is {size} bytes" if size is not None else
+            "SECRET_KEY cannot be used as bytes (it is not text UTF-8 can encode)")
     return [checks.Error(
-        f"SECRET_KEY is {size} bytes, and the task IDs of micromcp.django.jobs are signed "
-        f"with it: they need at least 32, so the first task request would fail",
+        f"{what}, and the task IDs of micromcp.django.jobs are signed with it: they need "
+        f"at least 32 bytes, so the first task request would fail",
         hint="Use a longer SECRET_KEY (django-admin generates 50 characters), or give "
              "MICROMCP['JOBS']['secret'] a secret of its own (python -m micromcp secret).",
         id="micromcp.E003")]
 
 
+_UNEXAMINED = object()
+
+
+def _middleware_class(dotted):
+    """The class (or factory) MIDDLEWARE names, or `_UNEXAMINED` when it is
+    not a str or does not import (Django reports that itself). A check must
+    not raise: a module that raises anything on import, SystemExit included,
+    is an entry this check could not examine (found by the third review)."""
+    from django.utils.module_loading import import_string
+    if not isinstance(dotted, str):
+        return _UNEXAMINED
+    try:
+        return import_string(dotted)
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # noqa: BLE001 - judged unknown, never raised from a check
+        return _UNEXAMINED
+
+
+def _sets_user(found) -> bool:
+    from django.contrib.auth.middleware import AuthenticationMiddleware
+    return isinstance(found, type) and issubclass(found, AuthenticationMiddleware)
+
+
+def _django_own(dotted, found) -> bool:
+    """Middleware Django itself ships: known not to set `request.user`
+    unless it is AuthenticationMiddleware (RemoteUserMiddleware and its kin
+    need AuthenticationMiddleware before them)."""
+    if found is _UNEXAMINED:
+        return False
+    module = getattr(found, "__module__", None)
+    if not isinstance(module, str):
+        module = dotted.rpartition(".")[0]
+    return module == "django" or module.startswith("django.")
+
+
 def check_login_possible(app_configs=None, **kwargs):
     """micromcp.E004: LOGIN_REQUIRED, and nothing that could ever log a
-    caller in."""
+    caller in. micromcp.W003: LOGIN_REQUIRED, no AuthenticationMiddleware,
+    but middleware this check cannot see into, which may set `request.user`
+    itself (the app reads it)."""
     settings = _settings()
     if settings is None or not settings["LOGIN_REQUIRED"] or settings["AUTHENTICATE"]:
         return []
     from django.conf import settings as django_settings
-    if _AUTH_MIDDLEWARE in getattr(django_settings, "MIDDLEWARE", ()):
+    middleware = getattr(django_settings, "MIDDLEWARE", None) or ()
+    try:
+        middleware = list(middleware)
+    except TypeError:
+        middleware = [middleware]       # not a list: one entry, not examined
+    found = [(dotted, _middleware_class(dotted)) for dotted in middleware]
+    if any(_sets_user(cls) for _, cls in found):
         return []
+    others = [dotted if cls is not _UNEXAMINED else
+              f"{dotted!r} (which could not be examined)" if isinstance(dotted, str) else
+              f"{dotted!r} (not a dotted path, so it could not be examined)"
+              for dotted, cls in found if not _django_own(dotted, cls)]
+    if others:
+        return [checks.Warning(
+            f"MICROMCP['LOGIN_REQUIRED'] is True, MICROMCP['AUTHENTICATE'] is not set, and "
+            f"AuthenticationMiddleware is not in MIDDLEWARE: unless one of "
+            f"{', '.join(others)} sets request.user, every request will be answered 401",
+            hint=f"If your middleware sets request.user, silence this with "
+                 f"SILENCED_SYSTEM_CHECKS = ['micromcp.W003']. Otherwise add "
+                 f"{_AUTH_MIDDLEWARE!r} to MIDDLEWARE, or set MICROMCP['AUTHENTICATE'].",
+            id="micromcp.W003")]
     return [checks.Error(
         "MICROMCP['LOGIN_REQUIRED'] is True, but nothing can authenticate a caller: "
         "MICROMCP['AUTHENTICATE'] is not set and AuthenticationMiddleware is not in "

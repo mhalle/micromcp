@@ -107,6 +107,17 @@ def django_async_view(server: ASGIServer):
     return view
 
 
+def _usable(key) -> bool:
+    """A fallback key TaskTokens can verify with: a str or bytes of the 32
+    bytes a signing secret needs."""
+    if isinstance(key, str):
+        try:
+            key = key.encode("utf-8")
+        except UnicodeError:
+            return False
+    return isinstance(key, (bytes, bytearray)) and len(key) >= 32
+
+
 # Django `TaskResultStatus` values, as JobState states.
 _DJANGO_STATES = {"READY": "queued", "RUNNING": "running", "SUCCESSFUL": "done",
                   "FAILED": "failed"}
@@ -132,9 +143,10 @@ class DjangoTasks(QueueRunner):
     secret    the signing secret(s), as for TaskTokens; None (the default)
               signs with Django's SECRET_KEY and also verifies with
               SECRET_KEY_FALLBACKS, read when first needed, so rotating the
-              key the Django way keeps issued tasks readable. Each must be at
-              least 32 bytes (Django's generated keys are 50): a shorter one
-              fails the first task request with a logged 500
+              key the Django way keeps issued tasks readable. SECRET_KEY must
+              be at least 32 bytes (Django's generated keys are 50): a shorter
+              one fails the first task request with a logged 500. A shorter
+              fallback is skipped: no task ID was ever signed with it
     max_age   seconds a task is reachable after it is created (its `ttlMs`)
     salt      separates these tokens from other uses of the secret; change it
               to invalidate every token issued
@@ -156,7 +168,13 @@ class DjangoTasks(QueueRunner):
 
     def secrets(self):
         from django.conf import settings
-        return [settings.SECRET_KEY, *getattr(settings, "SECRET_KEY_FALLBACKS", ())]
+        # A fallback that could not have signed a task ID (under 32 bytes,
+        # or not a str or bytes) is left out, not refused: nothing verifies
+        # under it, and refusing it would fail every task call while a
+        # legacy key is rotated out. A short SECRET_KEY still fails (system
+        # check micromcp.E003).
+        return [settings.SECRET_KEY, *(k for k in getattr(settings, "SECRET_KEY_FALLBACKS", ())
+                                       if _usable(k))]
 
     def same_job(self, a, b) -> bool:
         # A module reloaded, or `replace=True` with the same decorated

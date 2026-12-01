@@ -1478,6 +1478,22 @@ def s_fallbacks(kind):
             check("... and reads back", (get(drv, hz).result or {}).get("status"), "working")
         finally:
             drv.close()
+    # Through 0.5.2 a fallback under 32 bytes (a legacy key being rotated
+    # out) made every task call a 500; it can verify nothing, so it is skipped.
+    # Found by the second adversarial review (after 0.5.2): so is any entry that
+    # could not have signed a task ID at all, None or a str that cannot be
+    # encoded (a lone surrogate), which also made every task call a 500.
+    short_mcp, _ = build()
+    with override_settings(SECRET_KEY=new_key,
+                           SECRET_KEY_FALLBACKS=["short-legacy-key", None, "\ud800" * 40, KEY]):
+        drv = serve(kind, short_mcp)
+        try:
+            check("a fallback under 32 bytes, None, or unencodable is skipped: the old token "
+                  "still reads, a new task starts", ((get(drv, old_tid).result or {}).get("status"),
+                                  (started(drv, "add_task", {"a": 1, "b": 0})[0].result or {})
+                                  .get("resultType")), ("completed", "task"))
+        finally:
+            drv.close()
     with override_settings(SECRET_KEY=new_key, SECRET_KEY_FALLBACKS=[]):
         drv = serve(kind, gone_mcp)
         try:

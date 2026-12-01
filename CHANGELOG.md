@@ -1,5 +1,186 @@
 # Changelog
 
+## Unreleased
+
+`input_schema=` on tools, and the fixes from an adversarial review of the
+Django app and the argument checker (several rounds of independent reviewers,
+each finding reproduced before it was fixed).
+
+### Django
+- **Behavior change: an inactive user is not a caller.** A user with
+  `is_active` false, resolved from a token issued before the account was
+  disabled or returned by `AUTHENTICATE`, was a caller: it passed
+  `LOGIN_REQUIRED`, `login_required`, `staff_required` and
+  `superuser_required`. It is now anonymous, as Django's own login treats it.
+  `get_user` in a queue worker still does not recheck it.
+- **`ATOMIC_REQUESTS` no longer makes every request a `500`.** Django refuses
+  it on an async view; the endpoint is now marked non-atomic for every
+  database. A handler that needs a transaction opens one itself.
+- **The caller is looked up after the request's own checks.** `AUTHENTICATE`
+  (or the session or token lookup behind `request.user`) ran before the
+  Origin, Content-Type and JSON checks, so a request the server refused anyway
+  still cost a lookup. The app's servers are now built with `authenticate=`
+  reading the request being served, and the lookup happens where the server
+  authenticates; notifications need none.
+- `AUTHENTICATE` given as an object with `async def __call__` is awaited; it
+  was called as a sync function, and every request was a `500`.
+- A `SECRET_KEY_FALLBACKS` entry shorter than 32 bytes is skipped when
+  verifying task IDs (none was ever signed with it); it made every task call
+  a `500`.
+- **Behavior change (checks):** `micromcp.E004` accepts a subclass of
+  `AuthenticationMiddleware`, and is an error only when `MIDDLEWARE` holds
+  nothing but Django's own middleware. With middleware of the project's or a
+  third party's, which may set `request.user`, it is the new warning
+  `micromcp.W003`, naming them.
+- **Behavior change:** a view's server reads only the request that view is
+  answering. A handler that drives another view's server in process
+  (`.server.handle(...)`, `get_server().handle(...)`, from async or sync
+  handlers or in-process tasks) does not lend it its request, rules or
+  user: that server sees an anonymous caller, and answers `401` when its
+  view requires login. A server mounted outside its view behaves the same.
+- **Behavior change:** a user whose `pk` is None (an `AUTHENTICATE`
+  returning an unsaved `User(...)`) is anonymous, with a warning on
+  `micromcp.django`. Every such user had the same identity and could read
+  the others' tasks.
+- **Behavior change:** under Django's WSGI handler the server's `timeout`
+  (`SERVER["timeout"]`, 300 s by default) bounds each call as micromcp's
+  WSGI `Server` does: the call is cancelled (a buffered stream's handler
+  too), the error is logged, and the answer is `500`/`-32603`. Nothing
+  bounded such a call before. Under ASGI nothing changes.
+- Under the WSGI handler, a streamed tool that raises `Unauthorized` before
+  its first frame is answered with that status and challenge, as under
+  ASGI; it was a `200` stream.
+- `AUTHENTICATE` may return `request.user` itself, or lazy objects nested
+  up to 8 deep: a lazy user is evaluated on a thread. It was a `500`.
+- System checks do not raise: a MIDDLEWARE entry that is not a str, or a
+  module that raises on import, is reported under `W003` as an entry that
+  could not be examined, and a `SECRET_KEY` that UTF-8 cannot encode is
+  `E003`.
+- `micromcp.django.db_guard(fn)`: a sync guard that queries the database,
+  run as Django runs sync code for an async view. Guards run on the event
+  loop, where a sync query raises and so denied everyone. Truth is taken on
+  that thread, an awaitable result is awaited, and an async generator
+  denies.
+- A body refused by Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` is answered `413`
+  naming that limit, not the server's `max_body`.
+- Under the WSGI handler, a streamed (`Context`) handler sees the request
+  being answered, and Django no longer warns that it must consume an async
+  iterator.
+
+### Core
+- `mcp.tool(input_schema=...)`: a tool whose input schema is given instead
+  of derived from the signature; its arguments arrive as the JSON the client
+  sent. It is deep-copied and published as given, its `$ref`s resolve from
+  its root, and its `pattern`s are published but not enforced (its handler
+  validates, and such patterns are often Rust or ECMAScript syntax). A
+  property named as the handler's injected parameter is refused at
+  registration. Its root may also be typed `["object"]`, or be a `$ref` to
+  an object schema (a pydantic recursive model's).
+- **Schema checking is linear, never exponential.** `anyOf`/`oneOf` between
+  two recursive object types (what pydantic publishes for
+  `Optional[Union[A, B]]` of two recursive models) cost 2^depth checks: a
+  459-byte body took 3.7 million, on the event loop. A verdict reached
+  through a `$ref` whose target lies on a cycle of references is memoized
+  per check (only such a target can be reached again as the value goes
+  deeper; memoizing every target cost 1.7 GB for a 3.75 MB list of a
+  30-model discriminated union), and the verdicts kept count as work, paths and messages are built only
+  for the failure reported, an `enum` is hashed once per check, and a work
+  budget refuses what is over it ("too complex to check"). A value nested
+  past `MAX_DEPTH` (64 levels), or a run of more than 64
+  `$ref`/`anyOf`/`oneOf`/`allOf`, ends the whole check ("nested too
+  deeply"). Argument conversion runs off the event loop for a large body,
+  as the check does.
+- **The checker never raises.** A schema `properties: {"x": true}` made
+  every call a JSON-RPC 500; anything unexpected inside the checker now
+  refuses the value instead.
+- Boolean subschemas (`true`, `false`), `"type"` as a list, and `$ref` to
+  `"#"` or any local JSON pointer (`#/definitions/...`) are supported.
+  `false` was skipped before, so a forbidden value reached the handler.
+- **Behavior change:** a schema the checker could not apply is refused at
+  registration (`TypeError`; `ValueError` for `output_schema=`), naming the
+  keyword: an unresolvable `$ref`, an unknown type, a keyword value of the
+  wrong kind, a self-reference with no value in between (found on any
+  path), a run of more than 64 `$ref`/`anyOf`/`oneOf`/`allOf` with no value
+  in between, a `$id` on a subschema. Such a schema used to register and then fail every call.
+- **Behavior change:** a `pattern` this server enforces (in
+  `output_schema=`, a derived output schema, or the derived input of a tool
+  with `runner=`) is compiled at registration, and one Python's `re` cannot
+  compile is refused there (it used to answer a 500 on every call). A
+  `pattern` pydantic itself enforces on a model's field (`Field(pattern=)`,
+  `constr`, `StringConstraints`: found in the model's core schema, matched
+  by model, field and pattern) in the input of a tool without `runner=` is
+  not run by the server's check: pydantic enforces it when the argument is
+  converted, in linear time. Python's `re` backtracks: `^(a|aa)+$` took two
+  seconds on 37 characters. A pattern a model only publishes
+  (`json_schema_extra`, `WithJsonSchema`, `__get_pydantic_json_schema__`)
+  is enforced by the check like any other.
+- **Behavior change:** `output_schema=` is deep-copied at registration and
+  published as given. Nested `$defs` are no longer hoisted (hoisting let a
+  nested entry replace the root's entry of the same name).
+- **Behavior change:** keywords beside a `$ref` now apply too (JSON Schema
+  2020-12); they were ignored. Derived schemas never put a validating
+  keyword beside a `$ref` (a recursive pydantic model's root is its `$ref`
+  alone, closed in `$defs`).
+- `output_schema=` is refused when any subschema the checker can reach
+  carries a keyword it does not enforce, including a `$ref` target anywhere
+  in the document; an unreferenced `$defs` entry no longer counts.
+- `uniqueItems`, `const` and `enum` use JSON equality: `[1, 1.0]` and
+  `[[1], [1.0]]` repeat an item, and `false` is not `0` inside an array or
+  object (`{"const": [false, 2]}` accepted `[0, 2]`).
+- A TypedDict or dataclass that refers to itself is published once in
+  `$defs` (registration raised `RecursionError`). A TypedDict key marked
+  `Required[]`/`NotRequired[]` gets its schema and is converted (any value
+  passed before).
+- `minLength`, `maxLength`, `minItems`, `maxItems` accept an integral number
+  such as `1.0`, and a `$ref` pointer is percent-decoded before it is split
+  (RFC 6901).
+- Derived schemas: two models' same-named inner classes in one schema keep a
+  definition each (`Inner`, `Inner_2`); one used to replace the other.
+- **Behavior change: an error result is not held to the tool's
+  `outputSchema`.** A tool with an output schema that returned
+  `result(..., is_error=True)` had its error replaced by "result does not
+  match its outputSchema". The error now reaches the client as returned.
+- **Behavior change:** `Annotated[str, Field(pattern=...)]`, or any pydantic
+  or annotated-types constraint in an `Annotated[]` on a tool parameter
+  (also inside `list[]`, `Optional[]` and the like; not in a pydantic
+  model's own fields) (`Ge(0)`, `StringConstraints`, a validator), is a
+  `TypeError` at registration, as a `Field()` default already was: the
+  constraint was dropped silently, published nowhere and enforced by
+  nothing. A `Field()` with no constraint (a description) is accepted.
+- **Behavior change:** a keyword bound with `functools.partial`, `self`, or
+  an injected `Principal`/`Context` parameter is refused as "unexpected"
+  when a client passes it, whatever the schema says. With `**kwargs` or an
+  `input_schema=` the schema was open, and a call's keyword replaced the
+  partial's: `partial(handler, db="prod-conn")` ran with the client's `db`.
+  A prompt no longer lists a partial's bound keyword as an argument.
+- **Behavior change:** a `set`/`frozenset` argument in which more than 32
+  members share one Python hash is refused at conversion. Python's hash of
+  an int is predictable, and building such a set is quadratic.
+- `uniqueItems` and `enum` key numbers by their canonical text, whose hash
+  is randomized: 16,000 ints `1 + i * (2**61 - 1)` all collided (seconds,
+  quadratic, on the event loop for a 64 KB body).
+- Converting a `list[Literal[...]]` (or a Union with a Literal or Enum
+  member) looks each element up in a table built once per type: it compared
+  every element with every member (80,000 elements of a 1000-code Literal:
+  21 s).
+- `multipleOf` is exact for an integer multiple: `1e20` passed as a multiple
+  of 3, and `1e300` of `10**20`. A float multiple is decided by the quotient
+  as jsonschema does (`0.5` is a multiple of `0.1`).
+- A failure's text names at most five unexpected keys ("and N more"), cuts a
+  name or a path segment at 64 characters, and the whole text at 1000:
+  300,000 unknown keys made a 3.6 MB message.
+- Derived schemas: two classes of one name (`a.Node` and `b.Node`, referring
+  to each other) get a `$defs` name each, in input and output schemas; they
+  shared one, and the references of one went to the other.
+- A dataclass's `InitVar` fields are arguments of an input schema: they were
+  left out of a closed schema, so every call failed.
+- A ready JSON Schema given to an elicitation form is vetted as a tool's is
+  (`"minLength": "3"` is a `ValueError` when the question is made): the
+  check failed inside and the question was asked again forever.
+- A guard that returns a generator (written with `yield`, sync or async)
+  denies: a generator is truthy, and it allowed everyone.
+
+
 ## 0.5.2 — 2026-11-30
 
 One fix to the library, found while making the tests independent of the
