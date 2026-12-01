@@ -38,15 +38,24 @@ each finding reproduced before it was fixed).
   handlers or in-process tasks) does not lend it its request, rules or
   user: that server sees an anonymous caller, and answers `401` when its
   view requires login. A server mounted outside its view behaves the same.
+  So does work a request leaves running after it ends (an in-process task,
+  a coroutine or thread carrying its context) calling the request's own
+  server in process: it was served as the request's user, from that
+  request's stale user object (a user deactivated since still passed).
 - **Behavior change:** a user whose `pk` is None (an `AUTHENTICATE`
   returning an unsaved `User(...)`) is anonymous, with a warning on
-  `micromcp.django`. Every such user had the same identity and could read
-  the others' tasks.
+  `micromcp.django` (once per process, so clients cannot flood the log).
+  Every such user had the same identity and could read the others' tasks.
 - **Behavior change:** under Django's WSGI handler the server's `timeout`
-  (`SERVER["timeout"]`, 300 s by default) bounds each call as micromcp's
-  WSGI `Server` does: the call is cancelled (a buffered stream's handler
-  too), the error is logged, and the answer is `500`/`-32603`. Nothing
-  bounded such a call before. Under ASGI nothing changes.
+  (`SERVER["timeout"]`, 300 s by default) ends a call still waiting in
+  asyncio when it runs out: the call is cancelled (a buffered stream is
+  closed), the error is logged, and the answer is `500`/`-32603`. Nothing
+  bounded such a call before. A call inside the async ORM or `sync_to_async`
+  is answered only when that code returns, and a sync handler, answered at
+  the timeout, keeps its worker thread until it returns: the web server's
+  timeout remains the real bound. `JOBS["wait"]` must be below the server's
+  `timeout`, or a waiting call is answered `500`. Under ASGI micromcp sets
+  no bound on a call.
 - Under the WSGI handler, a streamed tool that raises `Unauthorized` before
   its first frame is answered with that status and challenge, as under
   ASGI; it was a `200` stream.
@@ -54,13 +63,22 @@ each finding reproduced before it was fixed).
   up to 8 deep: a lazy user is evaluated on a thread. It was a `500`.
 - System checks do not raise: a MIDDLEWARE entry that is not a str, or a
   module that raises on import, is reported under `W003` as an entry that
-  could not be examined, and a `SECRET_KEY` that UTF-8 cannot encode is
-  `E003`.
+  could not be examined, and a `SECRET_KEY` that UTF-8 cannot encode, is
+  empty or missing, or is neither a str nor bytes (an int passed) is
+  `E003`. Any other exception in a check is the new error `micromcp.E005`,
+  naming the check and the exception class. A non-str `ROOT_URLCONF` no
+  longer makes the settings checks raise.
+- **Behavior change (checks):** `E001` refuses an `MCP` `name` or `version`
+  that is not a str, and a `SERVER` `timeout` that is not None or a finite
+  number of seconds (`"x"` or `-1` made every request under the WSGI handler
+  a `500`).
 - `micromcp.django.db_guard(fn)`: a sync guard that queries the database,
   run as Django runs sync code for an async view. Guards run on the event
   loop, where a sync query raises and so denied everyone. Truth is taken on
-  that thread, an awaitable result is awaited, and an async generator
-  denies.
+  that thread, an awaitable result is awaited, and a generator or async
+  generator denies. A generator function, an async one, or an `async def`
+  (also as an object's `__call__` or inside `functools.partial`) is a
+  `TypeError` when wrapped.
 - A body refused by Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` is answered `413`
   naming that limit, not the server's `max_body`.
 - Under the WSGI handler, a streamed (`Context`) handler sees the request

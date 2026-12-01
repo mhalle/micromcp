@@ -144,11 +144,18 @@ One code path serves both of Django's handlers. The view drives an
   `StreamingHttpResponse` of SSE frames.
 - Under Django's WSGI handler, Django runs the view on a loop that lasts one
   request, with the ORM's thread-sensitive code on the request's own thread.
-  A stream arrives as one buffered response. Nothing else bounds a call
-  there, so the view applies the server's `timeout` as micromcp's WSGI
-  `Server` does: past it the call (and a stream's handler) is cancelled, the
-  error is logged, and the answer is that server's `500` / `-32603`. Under
-  the ASGI handler the ASGI server's own timeouts apply instead.
+  A stream arrives as one buffered response. The view applies the server's
+  `timeout` with `asyncio.wait_for`: a call still waiting in asyncio when it
+  runs out is cancelled (a buffered stream is closed), the error is logged,
+  and the answer is `500` / `-32603`. `wait_for` waits for the cancelled
+  work to end, so a call inside the async ORM or `sync_to_async` (which
+  asgiref cancels only when the function returns), or one that ignores
+  cancellation, is answered only when it ends. A sync handler is answered
+  at the timeout but keeps its worker thread until it returns, so such
+  calls can fill the pool (`503` for the others). The web server's own
+  timeout is the real bound. A stronger one is not attempted: a thread
+  cannot be stopped from outside. Under the ASGI handler micromcp sets no
+  bound on a call.
 
 The view is marked `login_not_required` (Django 5.1's decorator). With
 Django's `LoginRequiredMiddleware` installed, an anonymous request would
@@ -188,7 +195,10 @@ checks. The request is read only by the server the view is answering with:
 the same server driven any other way, including in process from a handler
 of another view, has no request (its caller is anonymous, and `401` when its
 view requires login); driven again from its own handler, it is the same
-request's caller.
+request's caller while that request is being answered (a streamed call's
+until its stream ends). Work the request starts that outlives it (an
+in-process task, a coroutine or thread carrying its context) is no caller:
+the view closes what it put in the context when the request ends.
 
 1. With `AUTHENTICATE` set: what that callable returns for the request. A
    sync callable runs through `sync_to_async` (thread-sensitive); an async
@@ -214,7 +224,8 @@ in middleware (django-oauth-toolkit's `OAuth2TokenMiddleware` is one) or in
 A user counts when it is not None, `user.is_authenticated`,
 `getattr(user, "is_active", True)`, and saved (`user.pk` is not None).
 Otherwise the caller is anonymous. An unsaved user would make `sub` "None",
-one identity for every such user; it is anonymous, with a warning logged.
+one identity for every such user; it is anonymous, with a warning logged
+once per process.
 
 **The principal.** For a user that counts, a `dict` subclass holding
 `{"sub": str(user.pk)}`, with the user itself as the attribute `.user`. For
@@ -243,8 +254,10 @@ and an `OPTIONS` preflight needs no user.
   each a string; anything else is a `TypeError` at once.
 - `db_guard(fn)`: a sync guard that queries the database, run through
   `sync_to_async`; truth is taken on that thread, and an awaitable it returns
-  is awaited. An `async def` or async generator function is a `TypeError` at
-  once; a returned async generator is closed and the guard raises (denies).
+  is awaited. An `async def`, async generator, or generator function (or
+  an object whose `__call__` is one, through any `functools.partial`) is a
+  `TypeError` at once; a returned generator or async generator is closed and
+  the guard raises (denies, logged).
   It relies on Django's request handling for connection hygiene: on a
   server driven outside a Django view it runs on asgiref's one shared
   thread, whose connection is never closed; use an async guard there.
@@ -423,16 +436,18 @@ Registered by the app; IDs under `micromcp.`.
 
 | ID | level | when |
 |---|---|---|
-| `E001` | error | `MICROMCP` is not a dict, has an unknown key, or a value of the wrong type (section 4) |
+| `E001` | error | `MICROMCP` is not a dict, has an unknown key, or a value of the wrong type (section 4), including an `MCP` `name` or `version` that is not a str and a `SERVER` `timeout` that is not None or a finite number of seconds |
 | `E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
-| `E003` | error | a tool is registered on `jobs`, `JOBS` gives no `secret`, and `SECRET_KEY` is shorter than 32 bytes, or cannot be encoded as UTF-8 (the first task request would fail) |
+| `E003` | error | a tool is registered on `jobs`, `JOBS` gives no `secret`, and `SECRET_KEY` is empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode (the first task request would fail) |
 | `E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware: nobody could ever be authenticated |
 | `W003` | warning | as `E004`, but `MIDDLEWARE` holds middleware that is not Django's own, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them |
 | `W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and at least one tool, resource, or prompt has no guard; it names up to five |
 | `W002` | warning | a tool on `jobs` uses a backend whose `supports_get_result` is false: its calls run in the web process; it names the tool and the backend |
+| `E005` | error | one of these checks could not run: it raised (a setting it reads has a value of an unexpected type); it names the check and the exception class |
 
 `E002` builds the server through `get_server()`, so a project's first
-request and its `manage.py check` fail the same way. No check raises.
+request and its `manage.py check` fail the same way. No check raises: an
+exception in one is reported as `E005`.
 
 ## 12. Tests
 

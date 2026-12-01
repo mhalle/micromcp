@@ -57,6 +57,20 @@ def problems(raw) -> list[str]:
             out.append(f"settings.MICROMCP[{key!r}] keys must be strs, not {bad[0]!r}")
     if out:
         return out
+    # Found by the fourth review (after 0.5.2): MCP(...) took these as they
+    # came, and the server took any timeout (each request then a 500).
+    for key in ("name", "version"):
+        value = raw.get("MCP", {}).get(key, "")
+        if not isinstance(value, str):
+            out.append(f"settings.MICROMCP['MCP'][{key!r}] must be a str, not "
+                       f"{type(value).__name__}")
+    timeout = raw.get("SERVER", {}).get("timeout")
+    if timeout is not None and (isinstance(timeout, bool)
+                                or not isinstance(timeout, (int, float))
+                                or not 0 <= timeout < float("inf")):
+        shown = timeout if isinstance(timeout, (int, float)) else type(timeout).__name__
+        out.append(f"settings.MICROMCP['SERVER']['timeout'] must be None or a finite number "
+                   f"of seconds (0: no limit), not {shown}")
     taken = [k for k in raw.get("SERVER", {}) if k in APP_SERVER_KEYS]
     if taken:
         out.append(f"settings.MICROMCP['SERVER'] cannot set {taken[0]!r}: the app sets it "
@@ -103,7 +117,8 @@ def mcp_options(raw) -> dict:
     from django.conf import settings
     options = dict(raw.get("MCP", {}))
     if "name" not in options:
-        options["name"] = (getattr(settings, "ROOT_URLCONF", None) or "django").split(".")[0]
+        root = getattr(settings, "ROOT_URLCONF", None)
+        options["name"] = (root if isinstance(root, str) and root else "django").split(".")[0]
     return options
 
 

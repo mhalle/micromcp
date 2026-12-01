@@ -6,11 +6,13 @@ process reads `who.user`, and a queued job gets `{"sub": ...}` alone."""
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 from collections.abc import Mapping
 
 log = logging.getLogger("micromcp.django")
+_warned_unsaved = False             # principal_for has logged an unsaved user
 
 
 class UserPrincipal(dict):
@@ -33,14 +35,19 @@ def principal_for(user):
     user whose `pk` is None (an `AUTHENTICATE` that builds `User(...)` without
     saving it) is not a caller either: its `sub` would be "None", one identity
     shared by every such user, each able to read the others' tasks. That is a
-    bug in the callable, so it is logged."""
+    bug in the callable, so it is logged, once per process (a client could
+    otherwise flood the log)."""
+    global _warned_unsaved
     if user is None or not getattr(user, "is_authenticated", False):
         return None
     if not getattr(user, "is_active", True):
         return None
     if getattr(user, "pk", None) is None:
-        log.warning("AUTHENTICATE returned an unsaved user (no primary key), which cannot be "
-                    "a caller: the request is anonymous. Return a saved user.")
+        if not _warned_unsaved:
+            _warned_unsaved = True
+            log.warning("AUTHENTICATE returned an unsaved user (no primary key), which cannot "
+                        "be a caller: the request is anonymous. Return a saved user. (Logged "
+                        "once per process.)")
         return None
     return UserPrincipal(user)
 
@@ -101,12 +108,16 @@ def superuser_required(who) -> bool:
     return user is not None and bool(getattr(user, "is_superuser", False))
 
 
-def _is_async_fn(fn) -> bool:
-    # An `async def` function, an async generator function, or an object
-    # whose `__call__` is either (the inspect predicates miss the latter).
+def _not_sync_fn(fn) -> bool:
+    # An `async def` function, an async generator function, a generator
+    # function, or an object whose `__call__` is one (the inspect predicates
+    # miss the latter), through any functools.partial around it.
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     call = getattr(fn, "__call__", None)  # noqa: B004
     return any(pred(f) for f in (fn, call)
-               for pred in (inspect.iscoroutinefunction, inspect.isasyncgenfunction))
+               for pred in (inspect.iscoroutinefunction, inspect.isasyncgenfunction,
+                            inspect.isgeneratorfunction))
 
 
 def db_guard(fn):
@@ -125,15 +136,22 @@ def db_guard(fn):
     view (`get_server()` or a view's `.server` mounted as a raw ASGI app),
     `fn` runs on asgiref's one shared thread and its connection is never
     closed: use an `async def` guard with the async ORM there."""
-    if not callable(fn) or _is_async_fn(fn):
+    if not callable(fn) or _not_sync_fn(fn):
         raise TypeError("db_guard takes a sync guard: (who) -> bool; an async guard needs "
-                        "no wrapper")
+                        "no wrapper, and a generator is not a guard")
+    name = getattr(fn, "__name__", "guard")
 
     def judged(who):
         # Truth is taken here, on the thread: a lazy QuerySet queries when
         # asked. An awaitable or an async generator goes back as it is; it is
         # truthy, and judging it here would allow everyone.
         out = fn(who)
+        if inspect.isgenerator(out):
+            # Found by the fourth review (after 0.5.2): a generator was truthy
+            # and allowed everyone. As an async generator below: closed, and
+            # the guard raises (so denies, and the server logs it).
+            out.close()
+            raise TypeError(f"db_guard({name}) returned a generator, not a bool")
         return out if inspect.isawaitable(out) or inspect.isasyncgen(out) else bool(out)
 
     async def guard(who) -> bool:

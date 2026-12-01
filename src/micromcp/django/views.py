@@ -31,10 +31,23 @@ log = logging.getLogger("micromcp.django")
 # must stand in for it (an adapter that builds a request of its own). None
 # in a queue worker.
 _current_request = contextvars.ContextVar("micromcp.django.request", default=None)
-# How the view being served finds its caller: (server, request,
-# login_required, authenticate), read by the authenticator of `server` only.
-# None outside `serve`.
+# How the view being served finds its caller: a `_Caller` cell, read by the
+# authenticator of its `server` only. None outside `serve`.
 _current_caller = contextvars.ContextVar("micromcp.django.caller", default=None)
+
+
+class _Caller:
+    """What `serve` puts in the context for the request it answers. The
+    context is copied into every task the request starts (an in-process
+    task, an `asyncio.create_task`), which can outlive the request: `serve`
+    closes the cell when the request ends, and a closed cell is no caller."""
+
+    __slots__ = ("server", "request", "login_required", "authenticate", "open")
+
+    def __init__(self, server, request, login_required, authenticate):
+        self.server, self.request = server, request
+        self.login_required, self.authenticate = login_required, authenticate
+        self.open = True
 
 
 def _is_async(fn) -> bool:
@@ -86,12 +99,15 @@ def _authenticator(login_required: bool, holder: list):
     `.server.handle(...)`, from an async or a sync handler or an in-process
     task, all of which carry the context) must not lend B A's request, A's
     rules, or A's user. The same server driven again from its own handler is
-    the same request's caller, and is served as it."""
+    the same request's caller, and is served as it, while that request is
+    being answered: work that outlives it (a task it started) is no caller
+    (found by the fourth review, after 0.5.2: it was served as the request's
+    user, from that request's stale user object)."""
     async def authenticate(headers):
         got = _current_caller.get()
-        if got is None or not holder or got[0] is not holder[0]:
+        if got is None or not got.open or not holder or got.server is not holder[0]:
             return Unauthorized() if login_required else None
-        return await _caller(*got[1:])
+        return await _caller(got.request, got.login_required, got.authenticate)
     return authenticate
 
 
@@ -200,12 +216,30 @@ async def _caller(request, login_required, authenticate):
 async def serve(request, server, login_required=False, authenticate=None):
     """Answer one request with `server`, the caller resolved as Django sees it."""
     token = _current_request.set(request)
-    caller = _current_caller.set((server, request, login_required, authenticate))
+    cell = _Caller(server, request, login_required, authenticate)
+    caller = _current_caller.set(cell)
+    streamed = False
     try:
-        return await _serve(request, server)
+        resp = await _serve(request, server)
+        # A stream under ASGI: the request lasts until its body is sent, and
+        # its handler runs until then. The cell closes with the body (_answer).
+        streamed = getattr(resp, "is_async", False)
+        return resp
     finally:
+        if not streamed:
+            cell.open = False           # for the copies of this context in tasks
         _current_caller.reset(caller)
         _current_request.reset(token)
+
+
+async def _closing(chunks, cell):
+    """`chunks`, closing `cell` when it ends however it ends."""
+    try:
+        async for chunk in chunks:
+            yield chunk
+    finally:
+        cell.open = False
+        await chunks.aclose()
 
 
 async def _serve(request, server):
@@ -235,10 +269,12 @@ async def _serve(request, server):
         wsgi = not isinstance(request, ASGIRequest)
         work = _answer(request, server, headers, raw, buffer=wsgi)
         if wsgi and server.timeout:
-            # Under the WSGI handler nothing else bounds a call: the server's
-            # `timeout` applies as micromcp's own WSGI Server applies it (the
-            # same 500 and log line; the handler is cancelled). An ASGI
-            # server has timeouts of its own.
+            # Under the WSGI handler nothing else in micromcp bounds a call.
+            # wait_for cancels a call waiting in asyncio (the same 500 and log
+            # line as micromcp's WSGI Server), but waits for the cancelled
+            # work to end: one inside sync_to_async is answered only when it
+            # returns (a sync handler's thread runs on after its answer).
+            # Under ASGI micromcp sets no bound.
             try:
                 out = await asyncio.wait_for(work, server.timeout)
             except TimeoutError:
@@ -277,6 +313,8 @@ async def _answer(request, server, headers, raw, *, buffer):
                 chunks = [chunk async for chunk in frames]
             finally:
                 await frames.aclose()
+        else:
+            chunks = _closing(chunks, _current_caller.get())
         resp = StreamingHttpResponse(chunks, content_type="text/event-stream")
         resp["Cache-Control"] = "no-cache"
         resp["X-Accel-Buffering"] = "no"

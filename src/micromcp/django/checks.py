@@ -3,11 +3,31 @@ Registered by `MicromcpConfig.ready()`."""
 
 from __future__ import annotations
 
+import functools
+
 from django.core import checks
 
 from . import conf
 
 _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
+
+
+def _never_raises(fn):
+    """A check that reports, as micromcp.E005, what it could not examine
+    instead of raising out of `manage.py check` (found by the fourth review,
+    after 0.5.2: settings of unexpected types made several checks raise)."""
+    @functools.wraps(fn)
+    def check(app_configs=None, **kwargs):
+        try:
+            return fn(app_configs, **kwargs)
+        except Exception as e:  # noqa: BLE001 - reported as a check error
+            return [checks.Error(
+                f"micromcp's system check {fn.__name__} could not run: it raised "
+                f"{type(e).__name__}",
+                hint="A setting it reads (MICROMCP, SECRET_KEY, MIDDLEWARE, ROOT_URLCONF) has "
+                     "a value of an unexpected type.",
+                id="micromcp.E005")]
+    return check
 
 
 def _settings():
@@ -17,6 +37,7 @@ def _settings():
     return None if conf.problems(raw) else conf.read()
 
 
+@_never_raises
 def check_settings(app_configs=None, **kwargs):
     """micromcp.E001: MICROMCP is not a dict, has an unknown key, or a value
     of the wrong type (including an AUTHENTICATE path that does not import)."""
@@ -30,6 +51,7 @@ def check_settings(app_configs=None, **kwargs):
                          id="micromcp.E001") for msg in found]
 
 
+@_never_raises
 def check_server(app_configs=None, **kwargs):
     """micromcp.E002: the server cannot be built from the settings and the
     registered tools. Built through get_server(), so the first request fails
@@ -47,6 +69,7 @@ def check_server(app_configs=None, **kwargs):
     return []
 
 
+@_never_raises
 def check_job_secret(app_configs=None, **kwargs):
     """micromcp.E003: task tools on `jobs` would be signed with a SECRET_KEY
     too short to sign them, so the first task request would fail."""
@@ -57,17 +80,29 @@ def check_job_secret(app_configs=None, **kwargs):
     if settings["JOBS"].get("secret") is not None:
         return []
     from django.conf import settings as django_settings
-    key = getattr(django_settings, "SECRET_KEY", "") or ""
+    from django.core.exceptions import ImproperlyConfigured
     try:
-        size = len(key.encode() if isinstance(key, str) else bytes(key))
-    except (UnicodeError, TypeError, ValueError):
-        # A check must not raise: a key that is not text UTF-8 can encode (a
-        # lone surrogate, say) cannot sign anything (found by the third review).
-        size = None
+        key = django_settings.SECRET_KEY
+    except (ImproperlyConfigured, AttributeError):
+        # Found by the fourth review (after 0.5.2): Django raises on reading
+        # an empty or missing SECRET_KEY, and the check raised with it.
+        key = None
+    size = None
+    if isinstance(key, str):
+        try:
+            size = len(key.encode())
+        except UnicodeError:
+            # A key UTF-8 cannot encode (a lone surrogate, say) cannot sign
+            # anything (found by the third review).
+            pass
+    elif isinstance(key, (bytes, bytearray, memoryview)):
+        # Only these: bytes(an int) is that many zero bytes (fourth review).
+        size = len(bytes(key))
     if size is not None and size >= 32:
         return []
-    what = (f"SECRET_KEY is {size} bytes" if size is not None else
-            "SECRET_KEY cannot be used as bytes (it is not text UTF-8 can encode)")
+    what = ("SECRET_KEY is empty or not set" if key is None or size == 0 else
+            f"SECRET_KEY is {size} bytes" if size is not None else
+            "SECRET_KEY cannot be used (it is not a str UTF-8 can encode, or bytes)")
     return [checks.Error(
         f"{what}, and the task IDs of micromcp.django.jobs are signed with it: they need "
         f"at least 32 bytes, so the first task request would fail",
@@ -112,6 +147,7 @@ def _django_own(dotted, found) -> bool:
     return module == "django" or module.startswith("django.")
 
 
+@_never_raises
 def check_login_possible(app_configs=None, **kwargs):
     """micromcp.E004: LOGIN_REQUIRED, and nothing that could ever log a
     caller in. micromcp.W003: LOGIN_REQUIRED, no AuthenticationMiddleware,
@@ -151,6 +187,7 @@ def check_login_possible(app_configs=None, **kwargs):
         id="micromcp.E004")]
 
 
+@_never_raises
 def check_open_entries(app_configs=None, **kwargs):
     """micromcp.W001 (--deploy): anonymous callers can reach unguarded tools,
     resources, or prompts."""
@@ -172,6 +209,7 @@ def check_open_entries(app_configs=None, **kwargs):
         id="micromcp.W001")]
 
 
+@_never_raises
 def check_job_backends(app_configs=None, **kwargs):
     """micromcp.W002: a task tool whose backend cannot read results back
     runs every call in the web process."""

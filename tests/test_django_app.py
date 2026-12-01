@@ -29,6 +29,8 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextlib
+import contextvars
+import functools
 import importlib
 import inspect
 import json
@@ -387,6 +389,12 @@ BAD_CONF = {
                          {"micromcp.E001", "micromcp.E002"}, "path"),
     "conf_server_fallback": ({"SERVER": {"fallback": print}},
                              {"micromcp.E001", "micromcp.E002"}, "fallback"),
+    # Found by the fourth review (after 0.5.2): accepted, with no check
+    # error. A bad timeout made every request under the WSGI handler a 500.
+    "conf_mcp_name": ({"MCP": {"name": 5}}, {"micromcp.E001"}, "name"),
+    "conf_mcp_version": ({"MCP": {"version": 5}}, {"micromcp.E001"}, "version"),
+    "conf_server_timeout": ({"SERVER": {"timeout": "x"}}, {"micromcp.E001"}, "timeout"),
+    "conf_server_timeout_neg": ({"SERVER": {"timeout": -1}}, {"micromcp.E001"}, "timeout"),
 }
 for _name, (_value, _ids, _word) in BAD_CONF.items():
     CASES[_name] = dict(micromcp=_value, apps=APPS_CORE, run="case_bad_conf")
@@ -730,10 +738,56 @@ async def relay_async(target: str) -> dict:
     return _inner_answer(*await RELAY_TARGETS[target].handle("POST", *_inner_call()))
 
 
+# Opened by the test once it holds a streamed response (relay_stream).
+STREAM_GATE = threading.Event()
+
+
+async def relay_stream(target: str, ctx: Context) -> dict:
+    """As relay_async, streamed: reports progress first, then waits for
+    STREAM_GATE before the call."""
+    await ctx.report_progress(1, 1)
+    await asyncio.to_thread(STREAM_GATE.wait, 60)
+    return _inner_answer(*await RELAY_TARGETS[target].handle("POST", *_inner_call()))
+
+
 def relay_sync(target: str) -> dict:
     """As relay_async, from a sync handler (on a worker thread, in the
     request's copied context)."""
     return _inner_answer(*asyncio.run(RELAY_TARGETS[target].handle("POST", *_inner_call())))
+
+
+# Work a request starts that outlives it (an in-process task, a coroutine on
+# the server's loop, a thread in the request's context), then calls the same
+# server in process. Each waits for LATER_GATE, which the test opens once the
+# response has arrived; LATER_SERVER is set by the test.
+LATER_GATE = threading.Event()
+LATER_SERVER: list = []
+LATER: dict = {}                    # key -> the inner call's answer
+LATER_DONE: dict = {}               # key -> set when LATER[key] is in
+LATER_TASKS: set = set()            # strong references to spawned coroutines
+
+
+async def _later(key):
+    await asyncio.to_thread(LATER_GATE.wait, 60)
+    LATER[key] = _inner_answer(*await LATER_SERVER[0].handle("POST", *_inner_call()))
+    LATER_DONE[key].set()
+
+
+async def later_spawn(key: str, how: str) -> dict:
+    """Starts _later(key) as a coroutine on this loop or as a thread."""
+    if how == "thread":
+        ctx = contextvars.copy_context()
+        threading.Thread(target=ctx.run, args=(asyncio.run, _later(key)), daemon=True).start()
+    else:
+        t = asyncio.get_running_loop().create_task(_later(key))
+        LATER_TASKS.add(t)
+    return {"started": True}
+
+
+async def later_task(key: str) -> dict:
+    """An in-process task tool that runs _later(key)."""
+    await _later(key)
+    return {}
 
 
 # Handlers that never end on their own, for the WSGI timeout: each sets its
@@ -816,7 +870,10 @@ GUARDS_ADMIT = {"g_login": {"plain", "staff", "super", "perm"}, "g_staff": {"sta
                 "g_qs": {"staff", "super"}, "g_coro": set(),
                 # Found by the third review (after 0.5.2): a guard returning
                 # an async generator was truthy and admitted everyone.
-                "g_agen": set()}
+                "g_agen": set(),
+                # Found by the fourth review (after 0.5.2): a guard returning a
+                # (sync) generator was truthy and admitted everyone.
+                "g_gen": set()}
 
 
 async def deny_async(who) -> bool:
@@ -1100,7 +1157,8 @@ def parent():
                         ("g_qs", db_guard(lambda who: who is not None and type(who.user)
                                           .objects.filter(pk=who.user.pk, is_staff=True))),
                         ("g_coro", db_guard(lambda who: deny_async(who))),
-                        ("g_agen", db_guard(lambda who: _agen_guard_result()))):
+                        ("g_agen", db_guard(lambda who: _agen_guard_result())),
+                        ("g_gen", db_guard(lambda who: (x for x in [True])))):
         mcp.tool(guarded, name=name, guards=[guard])
     mcp.resource("mmtest://staff-only", guards=[staff_required])(staff_doc)
     mcp.resource("mmtest://open")(open_doc)
@@ -1125,9 +1183,14 @@ def parent():
              "unsaved": make_view(xmcp, authenticate=unsaved_user),
              "unsaved_login": make_view(xmcp, login_required=True, authenticate=unsaved_user)}
     rmcp = MCP("relay", "1")
-    for fn in (relay_async, relay_sync, ident_sync):
+    for fn in (relay_async, relay_sync, relay_stream, ident_sync):
         rmcp.tool(fn)
     views["relay"] = make_view(rmcp)
+    lmcp = MCP("later", "1")
+    lmcp.tool(later_spawn)
+    lmcp.tool(later_task, task=True)
+    lmcp.tool(ident_sync)
+    views["later"] = make_view(lmcp, login_required=True, tasks=MemoryTaskStore())
     tmcp = MCP("timed", "1")
     for fn in (stuck, stuck_stream, outlasts_timeout):
         tmcp.tool(fn)
@@ -1412,8 +1475,10 @@ def parent():
                 r = call(anon, "ident_sync", path="/x/unsaved")
             check(f"[{k}] authenticate= returns an unsaved user: anonymous",
                   (r.status, (r.sc or {}).get("who", "missing")), (200, None))
-            check(f"[{k}]   with a warning on micromcp.django saying so",
-                  any("unsaved user" in m for m in warned), True)
+            # Fourth review (after 0.5.2): logged once per process, not per
+            # request (a client could flood the log). WSGI runs first.
+            check(f"[{k}]   with a warning on micromcp.django saying so, once per process",
+                  any("unsaved user" in m for m in warned), k == "WSGI")
             r = call(anon, "ident_sync", path="/x/unsaved_login")
             check(f"[{k}]   and under login_required, 401", r.status, 401)
         # Found by the second adversarial review (after 0.5.2): a server whose
@@ -1453,7 +1518,68 @@ def parent():
             r = call(caller(k, "plain"), "relay_async", {"target": "own"}, path="/x/relay")
             check(f"[{k}] a handler driving its own view's server in process: the same caller",
                   r.sc, {"status": 200, "who": {"sub": pk}})
+        # A streamed call's request lasts until its stream ends: under ASGI,
+        # after the view has returned. Its handler calls in process only once
+        # the test has the response object (the view has returned), and is
+        # still the request's caller then.
+        hdrs, raw = envelope("tools/call", {"name": "relay_stream",
+                                            "arguments": {"target": "own"}}, progress="p1")
+        c = caller("ASGI", "plain")
+        STREAM_GATE.clear()
+
+        async def streamed():
+            resp = await c.c.generic("POST", "/x/relay", data=raw,
+                                     content_type="application/json", headers=hdrs)
+            STREAM_GATE.set()
+            return resp, b"".join([x async for x in resp.streaming_content])
+        try:
+            resp, data = c._run(streamed())
+        finally:
+            STREAM_GATE.set()
+        r = Reply(resp.status_code, {k.lower(): v for k, v in resp.items()}, data)
+        check("[ASGI] a streamed call's handler driving its own server after the view "
+              "returned, while the stream is open: the same caller", (bool(r.frames), r.sc),
+              (True, {"status": 200, "who": {"sub": pk}}))
     section("section 7: a server reads only the requests it answers", other_servers)
+
+    def outlived():
+        # Found by the fourth review (after 0.5.2): the request's caller was
+        # in the context every task it started copies, so work that outlived
+        # the request and called the same server in process was answered as
+        # that request's user, from its stale user object (a user deactivated
+        # since was still served). The caller now ends with the request.
+        LATER_SERVER[:] = [views["later"].server]
+        want = {"status": 401, "who": None}
+        for k in KINDS:
+            # Under the WSGI handler the request's event loop ends with it, and
+            # a task or coroutine on it is cancelled: only a thread outlives it.
+            hows = ("thread",) if k == "WSGI" else ("thread", "coroutine", "task")
+            loop = ServerLoop() if k == "ASGI" else None
+            try:
+                c = Caller(k, U["plain"], loop=loop)
+                LATER_GATE.clear()
+                for how in hows:
+                    key = f"{k}-{how}"
+                    LATER_DONE[key] = threading.Event()
+                    if how == "task":
+                        r = call(c, "later_task", {"key": key}, path="/x/later", declare=True)
+                        got = (r.result or {}).get("resultType")
+                    else:
+                        r = call(c, "later_spawn", {"key": key, "how": how}, path="/x/later")
+                        got = r.sc
+                    check(f"[{k}] {how} started by a logged-in caller's request",
+                          got, "task" if how == "task" else {"started": True})
+                LATER_GATE.set()
+                for how in hows:
+                    key = f"{k}-{how}"
+                    LATER_DONE[key].wait(60)
+                    check(f"[{k}] {how} that calls its own login_required server in process "
+                          f"after the request returned: anonymous, 401", LATER.get(key), want)
+            finally:
+                LATER_GATE.set()
+                if loop is not None:
+                    loop.close()
+    section("section 7: work that outlives its request is not its caller", outlived)
 
     def wsgi_timeout():
         # Found by the third review (after 0.5.2): under Django's WSGI handler
@@ -1464,8 +1590,8 @@ def parent():
             t0 = time.monotonic()
             r = call(caller("WSGI"), tool, path="/x/timed", progress=progress)
             took = time.monotonic() - t0
-            check(f"[WSGI] {tool}: a call past the server's timeout is answered as micromcp's "
-                  f"WSGI Server answers it", r.error, (500, -32603, "Internal error"))
+            check(f"[WSGI] {tool}: a call waiting in asyncio past the server's timeout: "
+                  f"500 / -32603", r.error, (500, -32603, "Internal error"))
             # Not before the timeout ran out (no upper bound).
             check(f"[WSGI] {tool}:   no sooner than timeout seconds", took >= TIMED_TIMEOUT,
                   True)
@@ -1474,7 +1600,7 @@ def parent():
             check(f"[WSGI] {tool}:   and the handler is cancelled",
                   TIMED_ENDED[tool].wait(60), True)
         r = call(caller("ASGI"), "outlasts_timeout", path="/x/timed")
-        check("[ASGI] the server's timeout does not apply: a call outlasting it is served",
+        check("[ASGI] micromcp sets no bound: a call outlasting the server's timeout is served",
               (r.status, r.sc), (200, {"done": True}))
     section("section 6: the server's timeout under the WSGI handler", wsgi_timeout)
 
@@ -1515,6 +1641,26 @@ def parent():
         # Found by the third review (after 0.5.2), as g_agen.
         check("db_guard(an async generator function): TypeError at once",
               kind(raised(lambda: db_guard(async_gen_fn))), "TypeError")
+
+        # Found by the fourth review (after 0.5.2), as g_gen; a partial of
+        # an object with an async __call__ was accepted too.
+        def gen_fn(who):
+            yield True
+
+        class GenCall:
+            def __call__(self, who):
+                yield True
+
+        class AsyncCall:
+            async def __call__(self, who):
+                return True
+        for label, fn in (("a generator function", gen_fn),
+                          ("an object whose __call__ is a generator function", GenCall()),
+                          ("functools.partial of an async def", functools.partial(async_fn)),
+                          ("functools.partial of an object with an async __call__",
+                           functools.partial(AsyncCall()))):
+            check(f"db_guard({label}): TypeError at once",
+                  kind(raised(lambda f=fn: db_guard(f))), "TypeError")
         g = permission_required("auth.view_group")
         check("permission_required(...) is an async guard",
               inspect.iscoroutinefunction(g)
@@ -2094,6 +2240,16 @@ def case_e003_short():
           check_ids(msgs), ["micromcp.E003"])
     if not isinstance(msgs, Exception) and msgs:
         check("  saying it cannot be used", "cannot" in msgs[0].msg, True)
+    # Found by the fourth review (after 0.5.2): an empty SECRET_KEY (which
+    # Django raises on reading) made the check raise, and an int passed it
+    # (bytes(n) is n zero bytes). The jobs check is called alone: Django's
+    # own checks read these settings too.
+    from micromcp.django import checks as app_checks
+    for label, key, word in (("empty", "", "empty"), ("an int", 10 ** 6, "cannot")):
+        with override_settings(SECRET_KEY=key):
+            got = app_checks.check_job_secret()
+        check(f"E003: a SECRET_KEY that is {label}, not a crash",
+              [(m.id, word in m.msg) for m in got], [("micromcp.E003", True)])
 
 
 def case_e003_secret():
@@ -2139,6 +2295,21 @@ def case_e004():
               [(m.id, named in m.msg, "could not be examined" in m.msg) for m in got]
               if isinstance(got, list) else f"raised {type(got).__name__}",
               [("micromcp.W003", True, True)])
+
+    # Found by the fourth review (after 0.5.2): settings of unexpected types
+    # made checks raise. ROOT_URLCONF is read for the default MCP name.
+    class Unreadable:
+        def __bool__(self):
+            raise RuntimeError("unreadable")
+        __iter__ = __bool__
+    with override_settings(MIDDLEWARE=Unreadable()):
+        got = app_checks.check_login_possible()
+    check("a check that raises anyway: one E005 naming the check and the exception class",
+          [(m.id, "check_login_possible" in m.msg, "RuntimeError" in m.msg) for m in got],
+          [("micromcp.E005", True, True)])
+    with override_settings(ROOT_URLCONF=5):
+        got = raised(app_checks.check_settings) or app_checks.check_settings()
+    check("ROOT_URLCONF not a str: the settings check runs (no AttributeError)", got, [])
 
 
 def case_e004_subclass():

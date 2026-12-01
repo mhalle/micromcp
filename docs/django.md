@@ -117,8 +117,8 @@ the account was disabled, an `AUTHENTICATE` callable), as Django's
 `ModelBackend` refuses it. This holds also in a project that uses
 `AllowAllUsersModelBackend`. A user whose `pk` is `None` (an `AUTHENTICATE`
 that builds `User(username=...)` without saving it) is anonymous too, with a
-warning logged on `micromcp.django`: every such user would share one `sub`,
-and so one another's tasks.
+warning logged on `micromcp.django` (once per process): every such user
+would share one `sub`, and so one another's tasks.
 `get_user` in a queue worker does not recheck it (below). The app
 never calls `django.contrib.auth.authenticate()`, so `user_login_failed` is
 not sent for every anonymous request. Bearer tokens belong in middleware
@@ -170,7 +170,7 @@ decided by `LOGIN_REQUIRED` and the guards.
 | `staff_required` | a logged-in caller with `is_staff` |
 | `superuser_required` | a logged-in caller with `is_superuser` |
 | `permission_required("app.codename", ...)` | a logged-in caller with every permission named (`user.ahas_perms`) |
-| `db_guard(fn)` | what the sync guard `fn(who)` allows; it may query the database: it runs through `sync_to_async`, truth is taken on that thread, and an awaitable it returns is awaited (an `async def` or an async generator function is refused with `TypeError`; a returned async generator denies, logged). It relies on Django's request handling to close its connection: on a server driven outside a Django view (mounted raw) it runs on asgiref's one shared thread, whose connection is never closed, so write an `async def` guard there |
+| `db_guard(fn)` | what the sync guard `fn(who)` allows; it may query the database: it runs through `sync_to_async`, truth is taken on that thread, and an awaitable it returns is awaited (an `async def`, async generator, or generator function, or an object whose `__call__` is one, also inside a `functools.partial`, is refused with `TypeError`; a returned generator or async generator denies, logged). It relies on Django's request handling to close its connection: on a server driven outside a Django view (mounted raw) it runs on asgiref's one shared thread, whose connection is never closed, so write an `async def` guard there |
 
 A guard that denies hides the entry from the caller, as everywhere in
 micromcp.
@@ -192,6 +192,18 @@ token's user as the caller, exactly as for a session. The live suite
 client, under gunicorn and under uvicorn; its project,
 `tests/live/django_app_site/`, is the example below. It needs
 django-oauth-toolkit 3.4 or later (verified with 3.4.0 and 3.4.1).
+
+**Which tokens are accepted.** Steps 1 to 5 alone accept any valid access
+token the authorization server issued, whatever its scope and whichever
+client it was issued to: a token with scope `read` for an unrelated API
+client, or with no scope at all, is a caller, although the server advertises
+`scopes_supported: ["mcp"]`. Step 6 limits callers to tokens with the `mcp`
+scope; add it. Tokens are bound to this server by audience only in part:
+django-oauth-toolkit records the RFC 8707 `resource` a client asks for (MCP
+clients send it) and refuses a token restricted to another resource, but a
+token issued without one is valid for every resource. Run one authorization
+server per trust domain, and do not let it issue `mcp`-scoped tokens to
+clients you would not let call the server.
 
 A project adds, in this order:
 
@@ -303,6 +315,49 @@ MICROMCP = {
 }
 ```
 
+**6. Only tokens with the `mcp` scope.** An `AUTHENTICATE` callable
+validates the bearer token itself, requiring the scope, and leaves a
+request without a token to the session:
+
+```python
+# reports/auth.py
+from oauth2_provider.oauth2_backends import get_oauthlib_core
+from oauth2_provider.utils import parse_bearer_token
+
+from micromcp import Unauthorized
+
+SCOPE = "mcp"
+
+
+def mcp_token_user(request):
+    """A bearer token's user, only when the token carries the mcp scope;
+    without a token, the session's user. Sync: the app runs it on a thread,
+    where it may query."""
+    if not parse_bearer_token(request.headers.get("Authorization", "")):
+        return request.user                     # a browser session, or anonymous
+    valid, r = get_oauthlib_core().verify_request(request, scopes=[SCOPE])
+    if valid:
+        return r.user
+    if (getattr(r, "oauth2_error", None) or {}).get("error") == "insufficient_scope":
+        raise Unauthorized.insufficient_scope(SCOPE)    # 403, naming the scope
+    raise Unauthorized()                        # invalid, expired, revoked: 401
+```
+
+```python
+MICROMCP = {
+    ...,
+    "AUTHENTICATE": "reports.auth.mcp_token_user",
+}
+```
+
+A token without the scope is answered `403` with
+`WWW-Authenticate: Bearer ..., scope="mcp", error="insufficient_scope"`, so
+the client can ask for it. A token, valid or not, takes precedence over a
+session cookie on the same request. The middleware of step 2 is then not
+needed for the MCP endpoint; keep it if other views take bearer tokens.
+(Checked against django-oauth-toolkit 3.4.1 under both of Django's
+handlers; the live suite runs steps 1 to 5 only.)
+
 **What happens.** A client with no token is answered `401` with
 `WWW-Authenticate: Bearer resource_metadata="https://<site>/.well-known/oauth-protected-resource/mcp"`.
 The client reads that document, then the authorization server's metadata at
@@ -325,7 +380,10 @@ client exchanges the code for a token and a refresh token. From then on:
   the token issued from it;
 - a revoked or garbage token is `401` with the same challenge; the `mcp` SDK
   then signs the user in again (it does not try its refresh token after a
-  `401`).
+  `401`). Without step 6 that holds only for a request with no session: when
+  the request also carries a valid session cookie, django-oauth-toolkit's
+  middleware leaves the session's user in place, and that user is the
+  caller.
 
 A browser signed in to the site also counts as the user for a request
 without an `Origin` header; the same session cookie on a cross-origin
@@ -480,13 +538,14 @@ handler that loop ends with the request.
 
 | ID | level | when |
 |---|---|---|
-| `micromcp.E001` | error | `MICROMCP` is not a dict, has an unknown key, a value of the wrong type, a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
+| `micromcp.E001` | error | `MICROMCP` is not a dict, has an unknown key, a value of the wrong type (an `MCP` `name` or `version` not a str, a `SERVER` `timeout` not None or a finite number of seconds, ...), a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
 | `micromcp.E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
-| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` is shorter than 32 bytes or cannot be encoded as UTF-8 |
+| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` is empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode |
 | `micromcp.E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware |
 | `micromcp.W003` | warning | as E004, but `MIDDLEWARE` holds middleware of the project's or a third party's, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them. Silence it if one does |
 | `micromcp.W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and a tool, resource, or prompt has no guard; it names up to five |
 | `micromcp.W002` | warning | a tool on `jobs` uses a backend that cannot read results back, so it runs in the web process |
+| `micromcp.E005` | error | one of these checks raised (a setting it reads has a value of an unexpected type); it names the check and the exception class, and no check raises out of `manage.py check` |
 
 `E002` builds the server through `get_server()`, so `manage.py check` and the
 first request fail the same way.
@@ -504,23 +563,31 @@ first request fail the same way.
   other way is a handler of another view, calling this server in process:
   the request that view is answering, its rules, and its user are not lent
   to this server. (The same server called again from its own handler is the
-  same request's caller.)
+  same request's caller while that request is being answered. Work the
+  request leaves running after it (an in-process task, a coroutine or a
+  thread it started) is anonymous when it calls the server in process.)
 - **WSGI or ASGI.** One view serves both. Under WSGI (gunicorn, uWSGI)
   Django runs the async view on a loop that lasts one request, and a
   `Context` tool's progress arrives in one buffered response at the end.
   Under ASGI (uvicorn, daphne, `get_asgi_application()`) it streams as
   server-sent events.
   Under WSGI the server's `timeout` (`SERVER["timeout"]`, 300 s by default)
-  bounds each call as micromcp's own WSGI `Server` does: past it the call is
+  ends a call that is still waiting in asyncio when it runs out: the call is
   cancelled, an error is logged, and the answer is a `500` with JSON-RPC
-  `-32603`. Under ASGI it does not apply: the ASGI server's own timeouts do.
+  `-32603` (a buffered stream is closed). An async handler that is inside
+  Django's async ORM or anything else run through `sync_to_async` then, or
+  that ignores cancellation, is answered only when that code returns. A sync
+  handler is answered at the timeout, but its worker thread stays busy until
+  the handler returns: enough such calls fill the server's `workers` pool,
+  and other calls get `503`. The web server's own timeout (gunicorn's)
+  remains the real bound. Under ASGI micromcp sets no bound on a call at
+  all.
 - **Request timeouts.** A client that cannot poll holds its request open for
   up to `JOBS["wait"]` seconds. Keep it below the web server's own timeout
   (gunicorn kills a sync worker after 30 s by default; the app's default
-  wait is 20 s) and below any proxy's read timeout. Under WSGI, keep
-  `SERVER["timeout"]` (300 s by default) below the web server's too, so a
-  call that never ends is answered by the app rather than killed with its
-  worker.
+  wait is 20 s) and below any proxy's read timeout. Under WSGI keep it below
+  `SERVER["timeout"]` as well: a wait that outlasts the timeout is answered
+  `500`, not with the "still running" result.
 - **One `SECRET_KEY` everywhere.** Task IDs are signed with it (or with
   `JOBS["secret"]`), so every web process must have the same one.
 - **CSRF and origins.** The view is CSRF-exempt: MCP clients are not
