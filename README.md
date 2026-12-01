@@ -1306,6 +1306,13 @@ against your own store, the `401` challenge, and the RFC 9728 document are
 here; being an OAuth 2.1 authorization server (RFC 8414 / 7591, PKCE) is not
 600 lines and is not code to hand-roll.
 
+## Development
+
+`main` is the last release, so installing from git gets a released version.
+Development happens on the `dev` branch, and pull requests go there; a
+release merges `dev` into `main` and tags it. The changelog's "Unreleased"
+section, on `dev`, says what the next release will hold.
+
 ## Tests
 
 ```
