@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Core
+- **A task's slot is free before its end can be read.** An in-process task
+  was recorded as ended and only then gave back its `max_tasks` slot, so a
+  client that read `completed` (or `failed`, or `cancelled`) and started its
+  next task at once could be refused with `503` "server busy" for a task it
+  had just been told was over. The slot is now given back first.
+
+### Tests
+- More checks that depended on the machine's speed, in the task, ask, and
+  queue suites, now wait for the thing they read or hold the moment open
+  with an event. The slot fix above has a check that holds the task's final
+  write open and starts the next task in that gap.
+
 ## 0.5.1 — 2026-11-30
 
 Tests only: the library is the same as 0.5.0.

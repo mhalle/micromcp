@@ -4,6 +4,7 @@ over both transports. Covers the tables of docs/design/tasks.md (3.1, 3.2,
 5.3), sections 5.2 to 5.7 and 6.2, and checks every result shape against the
 vendored ext-tasks v2 schema."""
 import asyncio
+import datetime
 import io
 import json
 import logging
@@ -188,8 +189,9 @@ def get(client, tid, **k):
     return rpc(client, "tasks/get", {"taskId": tid}, **k)
 
 
-def wait_for(client, tid, statuses=("completed", "failed", "cancelled"), limit=5.0):
-    """Poll tasks/get until the task reaches one of `statuses`."""
+def wait_for(client, tid, statuses=("completed", "failed", "cancelled"), limit=60.0):
+    """Poll tasks/get until the task reaches one of `statuses`. The limit only
+    guards against hanging: a loaded machine can take seconds per task."""
     end = time.monotonic() + limit
     while True:
         r = result(get(client, tid)) or {}
@@ -198,7 +200,15 @@ def wait_for(client, tid, statuses=("completed", "failed", "cancelled"), limit=5
         time.sleep(0.02)
 
 
-def until(pred, limit=5.0):
+def run_ms(task):
+    """Milliseconds from a Task's createdAt to its lastUpdatedAt: for a finished
+    task, how long it ran, as the wire itself says."""
+    def at(t):
+        return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+    return (at(task["lastUpdatedAt"]) - at(task["createdAt"])) / datetime.timedelta(milliseconds=1)
+
+
+def until(pred, limit=60.0):
     end = time.monotonic() + limit
     while not pred() and time.monotonic() < end:
         time.sleep(0.01)
@@ -207,6 +217,7 @@ def until(pred, limit=5.0):
 
 # ── the tools ────────────────────────────────────────────────────────────────
 RELEASE = threading.Event()        # lets `gated` tasks finish
+DEAF = threading.Event()           # lets `syncdeaf` finish
 SEEN: dict = {}                    # what handlers observed
 
 
@@ -277,7 +288,7 @@ def build(max_result=None) -> MCP:
     def syncpoll(ctx: Context) -> str:
         """A sync handler that polls ctx.cancelled."""
         SEEN["syncpoll_thread"] = threading.current_thread().name
-        end = time.monotonic() + 5
+        end = time.monotonic() + 60     # only against hanging: a cancel ends it
         while not ctx.cancelled and time.monotonic() < end:
             time.sleep(0.01)
         SEEN["syncpoll_saw_cancel"] = ctx.cancelled
@@ -285,8 +296,9 @@ def build(max_result=None) -> MCP:
 
     @mcp.tool(task=True)
     def syncdeaf() -> str:
-        """A sync handler that never polls."""
-        time.sleep(0.4)
+        """A sync handler that never polls: it runs until the test lets it go."""
+        SEEN["syncdeaf_started"] = True
+        DEAF.wait(60)
         SEEN["syncdeaf_finished"] = True
         return "done anyway"
 
@@ -402,8 +414,11 @@ def suite(kind, make):
           "complete")
     check(T + "GetTaskResult (completed) fits the schema", valid("GetTaskResult", done), [])
     check(T + "GetTaskResult says resultType complete", done.get("resultType"), "complete")
+    # The run time is read from the task's own timestamps (millisecond ISO
+    # strings, so within rounding), not assumed short: a loaded machine can
+    # take seconds to run even this tool.
     check(T + "ttlMs once finished = run time + task_result_ttl",
-          abs(done["ttlMs"] - 3600 * 1000) < 2000 and done["ttlMs"] >= 3600 * 1000, True)
+          abs(done["ttlMs"] - 3600 * 1000 - run_ms(done)) <= 2, True)
 
     print(f"{T}5.2: bad calls are answered at once, never as tasks")
     reply = rpc(c, "tools/call", {"name": "nope", "arguments": {}})
@@ -471,12 +486,16 @@ def suite(kind, make):
           True)
     check(T + "  and the task ends cancelled", wait_for(c, tid).get("status"), "cancelled")
 
+    # The handler runs until the test lets it go, so the cancel is sure to
+    # reach it while it runs, however slow the machine.
+    DEAF.clear()
     h = start(c, "syncdeaf")
     tid = h["taskId"]
-    time.sleep(0.05)
+    until(lambda: SEEN.get("syncdeaf_started"))
     rpc(c, "tasks/cancel", {"taskId": tid})
     r = wait_for(c, tid)
     check(T + "a sync handler that never polls: cancelled", r.get("status"), "cancelled")
+    DEAF.set()
     until(lambda: SEEN.get("syncdeaf_finished"))
     time.sleep(0.05)
     check(T + "  its late result is discarded", result(get(c, tid)).get("status"), "cancelled")
@@ -490,10 +509,14 @@ def suite(kind, make):
         calls.append(message)
         return real(task_id, message, now)
     store.set_message = spy
+    SEEN.pop("chatty_took", None)      # the other transport's run left one
     h = start(c, "chatty")
     tid = h["taskId"]
     until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "m49", 30.0)
     check(T + "the latest message lands", result(get(c, tid)).get("statusMessage"), "m49")
+    # The handler records how long its loop took just after its last message,
+    # and on a slow machine that message can land first: wait for the record.
+    until(lambda: "chatty_took" in SEEN, 30.0)
     # The first message is written at once and the latest waiting one each
     # second after: two writes for a loop that takes a quarter second, and
     # one more for each whole second a slow machine stretches it to.
@@ -561,6 +584,44 @@ def suite(kind, make):
     check(T + "  a slot frees when a task ends", start(sc, "quick", {"x": 1}).get("resultType"),
           "task")
 
+    print(f"{T}4: a task's slot is free once its end can be read")
+
+    class SlowTail(MemoryTaskStore):
+        """Writes a task's end, then waits for the test before it returns:
+        holds open the gap a slow machine leaves between the record reading
+        ended and whatever the server does next."""
+        blocking = True                    # called off the event loop
+
+        def __init__(self):
+            super().__init__()
+            self.tail, self.gate = threading.Event(), threading.Event()
+
+        def transition(self, task_id, now, **kw):
+            done = super().transition(task_id, now, **kw)
+            if kw.get("status") in ("completed", "failed", "cancelled"):
+                self.tail.set()
+                self.gate.wait(60)         # only against hanging: the test opens it
+            return done
+    tail = SlowTail()
+    tl = make((Server if kind == "WSGI" else ASGIServer)(build(), tasks=tail, max_tasks=1))
+    for tool, args, want in (("quick", {"x": 1}, "completed"), ("rpcfail", None, "failed"),
+                             ("stubborn", None, "cancelled")):
+        tail.tail.clear()
+        tail.gate.clear()
+        tid = start(tl, tool, args)["taskId"]
+        if want == "cancelled":
+            rpc(tl, "tasks/cancel", {"taskId": tid})
+        until(tail.tail.is_set)
+        check(T + f"held just after its end is written, the task reads {want}",
+              result(get(tl, tid)).get("status"), want)
+        nxt = start(tl, "quick", {"x": 2})
+        check(T + "  and the next task starts at once, not 503 server busy",
+              nxt.get("resultType"), "task")
+        tail.gate.set()
+        # That task's own end passes the open gate; wait for it so the next
+        # round's hold point is its own.
+        wait_for(tl, nxt.get("taskId") or tid)
+
     timed = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore(), task_timeout=0.2)
     tc = make(timed)
     h = start(tc, "stubborn")
@@ -585,7 +646,15 @@ def suite(kind, make):
           ("failed", {"code": -32603, "message": "server shut down"}))
 
     print(f"{T}5.7: expiry and purge")
-    store = MemoryTaskStore()
+    class HeldStore(MemoryTaskStore):
+        """While `hold` is set, reads see the store as if no time had passed:
+        a finished task here lives 0.2 s, less than a loaded machine can take
+        between two polls, and the test must read it before it expires."""
+        hold = True
+
+        def get(self, task_id, now):
+            return super().get(task_id, float("-inf") if self.hold else now)
+    store = HeldStore()
     counts = {"purge": 0}
     real_purge = store.purge
 
@@ -598,10 +667,13 @@ def suite(kind, make):
     h = start(shc, "quick", {"x": 1})
     check(T + "task creation purges", counts["purge"], 1)
     r = wait_for(shc, h["taskId"])
-    check(T + "finished ttlMs is run time + task_result_ttl", 200 <= r["ttlMs"] < 1200, True)
+    check(T + "finished ttlMs is run time + task_result_ttl",
+          (r.get("status"), abs(r.get("ttlMs", 0) - 200 - run_ms(r)) <= 2), ("completed", True))
     for _ in range(3):
         get(shc, h["taskId"])
     check(T + "other task requests do not purge within 30 s", counts["purge"], 1)
+    # The 0.2 s began when the task ended, before the poll above saw it.
+    store.hold = False
     time.sleep(0.3)
     check(T + "expired: Task not found", error(get(shc, h["taskId"])),
           (400, -32602, "Task not found"))

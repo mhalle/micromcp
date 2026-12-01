@@ -26,7 +26,7 @@ import threading
 import time
 import traceback
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from jsonschema import Draft202012Validator
 
@@ -302,9 +302,10 @@ class Poll:
 STALLED = [False]          # a wait in this section already timed out
 
 
-def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=5.0, **kw):
+def wait_for(drv, tid, pred=lambda t: t.get("status") in TERMINAL, timeout=60.0, **kw):
     """Poll tasks/get until `pred(result)` holds or `timeout` passes. Every
-    reply is schema-checked as it arrives (recorded in `.bad`). Once one wait
+    reply is schema-checked as it arrives (recorded in `.bad`). The timeout
+    only guards against hanging: a loaded machine can take seconds. Once one wait
     in a section has timed out, later ones in that section wait only briefly,
     so a server whose tasks never finish cannot stretch the run for minutes."""
     if STALLED[0]:
@@ -372,7 +373,8 @@ def gate(key):
     return GATES.setdefault(key, threading.Event())
 
 
-async def held(key, limit=10.0):
+async def held(key, limit=60.0):
+    # The limit only guards against hanging; the test sets the gate.
     end = time.monotonic() + limit
     while not gate(key).is_set() and time.monotonic() < end:
         await asyncio.sleep(0.01)
@@ -382,7 +384,15 @@ def key():
     return uuid.uuid4().hex
 
 
-def seen(k, timeout=3.0):
+def started(k, timeout=60.0):
+    """Wait for the handler for `k` to start running: a cancel sent before it
+    starts would test something else."""
+    end = time.monotonic() + timeout
+    while k not in RUNS and time.monotonic() < end:
+        time.sleep(0.01)
+
+
+def seen(k, timeout=30.0):
     """What the handler for `k` recorded, waiting for it a little: a task's
     status may turn terminal before its handler has unwound."""
     end = time.monotonic() + timeout
@@ -444,6 +454,7 @@ def build(name="tasks-wire"):
     @mcp.tool(task=True)
     async def sleeper(k: str, secs: float = 5.0, ctx: Context = None) -> dict:
         """Async; sleeps in small steps, noting cancellation however it comes."""
+        RUNS[k] = RUNS.get(k, 0) + 1
         end = time.monotonic() + secs
         try:
             while time.monotonic() < end:
@@ -460,7 +471,8 @@ def build(name="tasks-wire"):
     @mcp.tool(task=True)
     def sync_poller(k: str, ctx: Context) -> dict:
         """Sync; polls ctx.cancelled and stops when it turns true."""
-        end = time.monotonic() + 5
+        RUNS[k] = RUNS.get(k, 0) + 1
+        end = time.monotonic() + 60     # only against hanging: a cancel ends it
         while time.monotonic() < end:
             if ctx.cancelled:
                 SEEN[k] = True
@@ -470,9 +482,11 @@ def build(name="tasks-wire"):
         return {"saw_cancel": False}
 
     @mcp.tool(task=True)
-    def sync_deaf(k: str, secs: float = 0.3) -> dict:
-        """Sync; never looks at cancellation."""
-        time.sleep(secs)
+    def sync_deaf(k: str) -> dict:
+        """Sync; never looks at cancellation, and runs until the test releases
+        its gate."""
+        RUNS[k] = RUNS.get(k, 0) + 1
+        gate(k).wait(60)
         SEEN[k] = "finished"
         return {"done": True}
 
@@ -536,6 +550,16 @@ def section(title, kinds=("wsgi", "asgi")):
         SECTIONS.append((title, fn, kinds))
         return fn
     return deco
+
+
+class HeldStore(MemoryTaskStore):
+    """While `hold` is set, reads see the store as if no time had passed: a
+    task that lives a fraction of a second once finished must still be there
+    when a loaded machine's poll first sees it finish."""
+    hold = True
+
+    def get(self, task_id, now):
+        return super().get(task_id, float("-inf") if self.hold else now)
 
 
 def with_server(kind, mcp=None, **opts):
@@ -665,6 +689,7 @@ def s_handle(kind):
     try:
         before = datetime.now(timezone.utc)
         r = tool(drv, "add", {"a": 1, "b": 2})
+        after = datetime.now(timezone.utc)
         h = r.result or {}
         check("answers 200", r.status, 200)
         check_schema("the handle", "CreateTaskResult", h)
@@ -677,8 +702,10 @@ def s_handle(kind):
         # time is ambiguous across hosts).
         check("createdAt carries a time zone", c is not None and c.tzinfo is not None, True)
         if c is not None and c.tzinfo is not None:
-            check("createdAt is close to now",
-                  abs((c - before).total_seconds()) < 5, True)
+            # Between the moments just before and after the call, however long
+            # it took; createdAt is cut to the millisecond.
+            check("createdAt is the time of the call",
+                  before - timedelta(milliseconds=1) <= c <= after, True)
         if c and u and c.tzinfo and u.tzinfo:
             check("lastUpdatedAt >= createdAt", u >= c, True)
         check("ttlMs is an integer", type(h.get("ttlMs")), int)
@@ -844,11 +871,13 @@ def s_lifecycle(kind):
 
 @section("5. tasks/get: cancelled and timed-out runs (design 5.3)")
 def s_lifecycle_end(kind):
-    drv = with_server(kind, task_timeout=0.3, task_result_ttl=30)
+    # The cancel runs on a server with a long task_timeout: under a short one
+    # a slow machine could reach the timeout before the cancel arrived.
+    drv = with_server(kind, task_timeout=30, task_result_ttl=30)
     try:
         k = key()
-        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 5})
-        time.sleep(0.05)
+        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 60})
+        started(k)
         check("tasks/cancel acknowledged", (cancel(drv, tid).result or {}).get("resultType"),
               "complete")
         p = wait_for(drv, tid)
@@ -856,15 +885,20 @@ def s_lifecycle_end(kind):
         check_schema("the cancelled task", "GetTaskResult", p.task)
         check("... no result and no error", ("result" in p.task, "error" in p.task),
               (False, False))
+    finally:
+        drv.close()
 
+    drv = with_server(kind, task_timeout=0.3, task_result_ttl=30)
+    try:
         k = key()
-        t0 = time.monotonic()
-        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 5})
-        p = wait_for(drv, tid, timeout=4)
+        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 60})
+        p = wait_for(drv, tid)
         check("runs past task_timeout -> failed", p.task.get("status"), "failed")
         check("... with -32603", (p.task.get("error") or {}).get("code"), INTERNAL_ERROR)
-        check("... soon after the timeout, not when the handler would end",
-              time.monotonic() - t0 < 3, True)
+        # The handler would run a minute; it records "ran-out" only if it got
+        # to its end, so its absence when the failure shows is the order.
+        check("... at the timeout, not when the handler would end",
+              SEEN.get(k) != "ran-out", True)
         check_schema("the timed-out task", "GetTaskResult", p.task)
         check("... the handler saw the timeout as a cancellation",
               seen(k) in ("flag", "cancelled-error"), True)
@@ -880,7 +914,7 @@ def s_context(kind):
     try:
         k = key()
         _, tid = started_task(drv, "progress", {"k": k})
-        p = wait_for(drv, tid, lambda t: t.get("statusMessage") == "halfway there", timeout=3)
+        p = wait_for(drv, tid, lambda t: t.get("statusMessage") == "halfway there")
         check("report_progress(message=) becomes statusMessage",
               p.task.get("statusMessage"), "halfway there")
         check("... while the task is still working", p.task.get("status"), "working")
@@ -890,7 +924,7 @@ def s_context(kind):
 
         k = key()
         _, tid = started_task(drv, "status", {"k": k})
-        p = wait_for(drv, tid, lambda t: t.get("statusMessage") == "phase A", timeout=3)
+        p = wait_for(drv, tid, lambda t: t.get("statusMessage") == "phase A")
         check("ctx.set_status sets statusMessage", p.task.get("statusMessage"), "phase A")
         gate(k).set()
         check("... and the task then completes", wait_for(drv, tid).task.get("status"),
@@ -907,21 +941,21 @@ def s_context(kind):
 
         k = key()
         _, tid = started_task(drv, "sync_poller", {"k": k})
-        time.sleep(0.05)
+        started(k)
         ack = cancel(drv, tid)
         check("cancel of a sync poller acknowledged", (ack.result or {}).get("resultType"),
               "complete")
-        p = wait_for(drv, tid, timeout=4)
+        p = wait_for(drv, tid)
         check("a sync handler sees ctx.cancelled turn true", seen(k), True)
         # ASSUMPTION: a handler that returns after the cancel request was
         # recorded ends `cancelled` (design 5.5: its result is discarded).
         check("... and the task ends cancelled", p.task.get("status"), "cancelled")
 
         k = key()
-        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 5})
-        time.sleep(0.05)
+        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 60})
+        started(k)
         cancel(drv, tid)
-        p = wait_for(drv, tid, timeout=4)
+        p = wait_for(drv, tid)
         check("an async handler is cancelled (CancelledError or ctx.cancelled)",
               seen(k) in ("flag", "cancelled-error"), True)
         check("... and the task ends cancelled", p.task.get("status"), "cancelled")
@@ -949,7 +983,7 @@ def s_cancel(kind):
               sorted(set(ack.result or {"x": 1}) - {"resultType", "_meta", "ttlMs", "cacheScope"}),
               [])
         check("... and carries no task fields", "status" in (ack.result or {}), False)
-        p = wait_for(drv, tid, timeout=4)
+        p = wait_for(drv, tid)
         check("the gated task ends cancelled", p.task.get("status"), "cancelled")
         ack2 = cancel(drv, tid)
         check("a second cancel of a cancelled task is still acknowledged or ignored",
@@ -967,13 +1001,19 @@ def s_cancel(kind):
               {"sum": 2})
 
         k = key()
-        _, tid = started_task(drv, "sync_deaf", {"k": k, "secs": 0.3})
-        time.sleep(0.05)
+        # The handler runs until its gate opens, after the cancel, so the
+        # cancel is sure to reach it running however slow the machine.
+        _, tid = started_task(drv, "sync_deaf", {"k": k})
+        started(k)
         cancel(drv, tid)
-        p = wait_for(drv, tid, timeout=4)
-        check("a sync handler that never polls runs to its end", seen(k), "finished")
-        check("... its result is discarded and the task ends cancelled (design 5.5)",
-              (p.task.get("status"), "result" in p.task), ("cancelled", False))
+        p = wait_for(drv, tid)
+        check("a sync handler that never polls: the task ends cancelled", p.task.get("status"),
+              "cancelled")
+        gate(k).set()
+        check("... the handler runs on to its end", seen(k), "finished")
+        g = get(drv, tid).result or {}
+        check("... its result is discarded and the task stays cancelled (design 5.5)",
+              (g.get("status"), "result" in g), ("cancelled", False))
 
         r = cancel(drv, "A" * 43)
         check("cancel of an unknown ID: -32602", r.code, INVALID_PARAMS)
@@ -1148,7 +1188,7 @@ def s_owner(kind):
         _, tid = started_task(drv, "gated", {"k": k}, auth="alice")
         r = cancel(drv, tid, auth="alice")
         check("the owner's cancel is acknowledged", (r.result or {}).get("resultType"), "complete")
-        check("... and honored", wait_for(drv, tid, auth="alice", timeout=4).task.get("status"),
+        check("... and honored", wait_for(drv, tid, auth="alice").task.get("status"),
               "cancelled")
 
         r = tool(drv, "add", {"a": 1, "b": 1}, auth="nosub")
@@ -1186,13 +1226,20 @@ def s_owner(kind):
 # 12 ─ expiry ────────────────────────────────────────────────────────────────
 @section("12. expiry")
 def s_expiry(kind):
-    drv = with_server(kind, task_result_ttl=0.3)
+    store = HeldStore()
+    drv = with_server(kind, task_result_ttl=0.3, tasks=store)
     try:
         _, tid = started_task(drv, "add", {"a": 1, "b": 2})
         p = wait_for(drv, tid)
         check("finished", p.task.get("status"), "completed")
         ttl = p.task.get("ttlMs")
-        check("ttlMs reflects the short task_result_ttl", isinstance(ttl, int) and ttl < 5000, True)
+        c, u = iso(p.task.get("createdAt")), iso(p.task.get("lastUpdatedAt"))
+        run_ms = (u - c).total_seconds() * 1000 if c and u else None
+        check("ttlMs reflects the short task_result_ttl (the run plus 300 ms)",
+              isinstance(ttl, int) and run_ms is not None and abs(ttl - (run_ms + 300)) <= 2,
+              True)
+        # The 0.3 s began when the task ended, before the poll above saw it.
+        store.hold = False
         time.sleep(0.6)
         r = get(drv, tid)
         check("after task_result_ttl the task is not found: -32602", r.code, INVALID_PARAMS)
@@ -1224,15 +1271,12 @@ def s_limits(kind):
         check("an inline call is not counted against max_tasks",
               (r.status, (r.result or {}).get("structuredContent")), (200, {"sum": 2}))
         gate(k1).set()
-        wait_for(drv, tid)
-        end, r = time.monotonic() + 2, None
-        while time.monotonic() < end:
-            r = tool(drv, "add", {"a": 1, "b": 1})
-            if r.status != 503:
-                break
-            time.sleep(0.02)
-        check("once it finishes, a new task is accepted", (r.result or {}).get("resultType"),
-              "task")
+        check("the first task ends", wait_for(drv, tid).task.get("status"), "completed")
+        # The slot is free by the time the end can be read: the next call is
+        # a task at the first try.
+        r = tool(drv, "add", {"a": 1, "b": 1})
+        check("once it finishes, a new task is accepted", (r.status, (r.result or {}).get("resultType")),
+              (200, "task"))
     finally:
         drv.close()
 
@@ -1262,17 +1306,25 @@ def s_legacy(kind):
 def s_wsgi(kind):
     drv = with_server(kind, timeout=0.2)
     try:
+        # The handlers run until the test opens their gates, so "before the
+        # handler ends" and "past timeout=" are orders the test sets, not
+        # durations a slow machine could stretch.
         k = key()
-        t0 = time.monotonic()
-        _, tid = started_task(drv, "sleeper", {"k": k, "secs": 1.0})
-        dt = time.monotonic() - t0
-        check("the creating request returns well before the handler ends", dt < 0.5, True)
+        _, tid = started_task(drv, "gated", {"k": k})
+        check("the creating request returns before the handler ends",
+              (tid is not None, (get(drv, tid).result or {}).get("status")), (True, "working"))
         check("... with a handle", tid is not None, True)
-        p = wait_for(drv, tid, timeout=5)
+        time.sleep(0.4)                 # past timeout=0.2
+        gate(k).set()
+        p = wait_for(drv, tid)
         check("a task outlives the WSGI timeout=", p.task.get("status"), "completed")
-        check("... running to its natural end", seen(k), "ran-out")
+        check("... running to its natural end",
+              (p.task.get("result") or {}).get("structuredContent"), {"released": True})
         k = key()
-        _, tid = started_task(drv, "sync_deaf", {"k": k, "secs": 0.5})
+        _, tid = started_task(drv, "sync_deaf", {"k": k})
+        started(k)
+        time.sleep(0.4)                 # past timeout=0.2
+        gate(k).set()
         check("a sync task outlives timeout= too", wait_for(drv, tid).task.get("status"),
               "completed")
     finally:

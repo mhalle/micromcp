@@ -2423,6 +2423,15 @@ class _Core:
         running past `task_timeout` fails it with -32603."""
         store, name = run.store, entry["name"]
         fields = {}
+        held = True
+
+        def release():
+            nonlocal held
+            if held:
+                held = False
+                with self._task_lock:
+                    self._active -= 1
+
         try:
             try:
                 async with asyncio.timeout(max(0.0, deadline - time.time())):
@@ -2464,6 +2473,11 @@ class _Core:
                 fields["message"] = fields["error"]["message"]
             elif pending is not None and status == "completed":
                 fields["message"] = pending
+            # The slot is given back before the end is recorded, not after:
+            # the handler is done, and a client that reads "completed" and
+            # starts its next task at once must not be refused as busy for a
+            # task it has just been told is over.
+            release()
             now = time.time()
             try:
                 await self._sc(store, "transition", run.task_id, now, expect=_TASK_RUNNING,
@@ -2478,7 +2492,7 @@ class _Core:
             with self._task_lock:
                 if self._runs.get(run.task_id) is run:
                     del self._runs[run.task_id]
-                self._active -= 1
+            release()
 
     async def _task_method(self, method, params, principal):
         """`tasks/get`, `tasks/cancel`, and `tasks/update`. An unknown, expired,
