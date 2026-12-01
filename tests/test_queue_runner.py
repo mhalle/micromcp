@@ -740,9 +740,12 @@ def suite(kind, make):
     me, qe = build(FakeQueue(secret=SECRET, max_age=0.5))
     appe = Srv(me)
     ce = make(appe)
+    before = time.time()
     he = call(ce, "add", {"a": 1})
     check(T + "ttlMs is max_age", he.get("ttlMs"), 500)
-    created = qe._tokens().read(he["taskId"], time.time())[1]
+    # Read at the time the call was sent, not now: on a slow machine the half
+    # second may already have passed, and the token would read as expired.
+    created = qe._tokens().read(he["taskId"], before)[1]
     rec = qe.get(appe, he["taskId"], created + 0.499)
     check(T + "get just before max_age: the record", (type(rec).__name__, rec.status),
           ("TaskRecord", "working"))
@@ -920,11 +923,12 @@ check("wait is exposed, as a float", (FakeQueue(secret=SECRET, wait=2).wait,
 
 
 def finish_next(q, state):
-    """Play the worker: give the next job enqueued `state`."""
+    """Play the worker: give the next job enqueued `state`. The deadline only
+    keeps a lost job from leaving this thread behind for long."""
     n = len(q.jobs)
 
     def run():
-        end = time.monotonic() + 5
+        end = time.monotonic() + 60
         while len(q.jobs) <= n and time.monotonic() < end:
             time.sleep(0.01)
         with q.lock:
@@ -934,7 +938,11 @@ def finish_next(q, state):
 
 
 for label, Client, App in (("WSGI", WsgiClient, Server), ("ASGI", AsgiClient, ASGIServer)):
-    mcp, q = build(FakeQueue(secret=SECRET, wait=5))
+    # A wait far longer than any machine needs to enqueue and finish a job:
+    # the call returns at the first poll after the job ends, so a long wait
+    # costs nothing, and a short one would make a slow machine's answer the
+    # timeout instead of the result.
+    mcp, q = build(FakeQueue(secret=SECRET, wait=60))
     c = Client(App(mcp))
     finish_next(q, JobState("done", value={"sum": 5}))
     r = call(c, "add", {"a": 2, "b": 3}, declare=False)

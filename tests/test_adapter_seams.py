@@ -76,8 +76,9 @@ def errors_logged(since):
     return sum(r.levelno >= logging.ERROR for r in CAPTURE.records[since:])
 
 
-def until(pred, limit=5.0):
-    """Poll `pred` until it is true or `limit` seconds pass; its last value."""
+def until(pred, limit=30.0):
+    """Poll `pred` until it is true or `limit` seconds pass; its last value.
+    The limit only guards against hanging: a slow machine may need seconds."""
     end = time.monotonic() + limit
     while True:
         v = pred()
@@ -154,7 +155,7 @@ class AsgiClient:
             await self.app(scope, receive, send)
             return (msgs[0]["status"], {k.decode(): v.decode() for k, v in msgs[0]["headers"]},
                     b"".join(m.get("body", b"") for m in msgs[1:]))
-        return asyncio.run_coroutine_threadsafe(go(), self.loop).result(15)
+        return asyncio.run_coroutine_threadsafe(go(), self.loop).result(120)
 
 
 def rpc(client, method, params=None, **k):
@@ -176,7 +177,7 @@ def call(client, tool, args=None, **k):
     return result(reply) or reply[1]
 
 
-def wait_task(client, tid, limit=5.0):
+def wait_task(client, tid, limit=30.0):
     end = time.monotonic() + limit
     while True:
         r = result(rpc(client, "tasks/get", {"taskId": tid}, declare=True)) or {}
@@ -191,7 +192,7 @@ threading.Thread(target=LOOP.run_forever, daemon=True).start()
 
 
 def run(coro):
-    return asyncio.run_coroutine_threadsafe(coro, LOOP).result(15)
+    return asyncio.run_coroutine_threadsafe(coro, LOOP).result(120)
 
 
 def answer(reply):
@@ -839,12 +840,39 @@ for cls_name, module, kw in (("DjangoTasks", "django", {}),
 
 POOL = concurrent.futures.ThreadPoolExecutor(16)
 
+# The delays the server asks to sleep between polls, as the polls' own
+# timestamps cannot show them on a loaded machine (a 50 ms sleep there can
+# last seconds). Passed through unchanged; the server's only asyncio.sleep is
+# the waited call's pause between polls, and nothing else in this suite
+# sleeps on a loop while a call is being measured.
+SLEEPS: list = []
+_real_sleep = asyncio.sleep
+
+
+async def _recording_sleep(delay, *a, **k):
+    SLEEPS.append(delay)
+    return await _real_sleep(delay, *a, **k)
+
+
+asyncio.sleep = _recording_sleep
+
+# Long enough for any machine to enqueue, poll, and finish a job: a waited
+# call answers at the first poll after its job ends, so a long wait costs
+# nothing unless the job never ends, and a short one would turn a slow
+# machine's result into the timeout. Only the timeout checks use a short one.
+LONG = 60.0
+
 
 def later(client, tool, args=None, **k):
     """A tools/call sent from another thread: (future, monotonic start)."""
     t0 = time.monotonic()
     return POOL.submit(rpc, client, "tools/call", {"name": tool, "arguments": args or {}},
                        **k), t0
+
+
+def answered(fut):
+    """The reply of a call sent with `later`; the timeout guards against hanging."""
+    return fut.result(120)
 
 
 def text_of(r):
@@ -861,7 +889,7 @@ def section_10_3(kind, make):
     Srv = Server if kind == "WSGI" else ASGIServer
     _, qi, inline_app = queue_server(Srv, None)
     ci = make(inline_app)
-    _, q, app = queue_server(Srv, 2.0)
+    _, q, app = queue_server(Srv, LONG)
     c = make(app)
 
     print(f"{T}10.3: wait=None changes nothing")
@@ -873,7 +901,7 @@ def section_10_3(kind, make):
           (len(in_web(since)), qi.calls[n:]), (1, []))
 
     print(f"{T}10.3: the job's result, as an inline call would have answered")
-    since = len(RAN)
+    since, slept = len(RAN), len(SLEEPS)
     fut, t0 = later(c, "add", {"a": 2, "b": 3})
     check(T + "the job is enqueued", bool(until(lambda: q.enqueued())), True)
     jid = q.enqueued()[-1][3]
@@ -882,7 +910,8 @@ def section_10_3(kind, make):
     check(T + "the call is still waiting while the job is queued",
           (fut.done(), len(q.lookups(jid)) >= 2), (False, True))
     q.work(jid)
-    got = fut.result(10)
+    got = answered(fut)
+    first_sleep = SLEEPS[slept] if len(SLEEPS) > slept else None
     ran = RAN[since:]
     want = rpc(ci, "tools/call", {"name": "add", "arguments": {"a": 2, "b": 3}})
     check(T + "the answer equals the inline answer (structuredContent included)",
@@ -895,30 +924,41 @@ def section_10_3(kind, make):
     fut, _ = later(c, "shout", {"text": "hi"})
     until(lambda: len(q.enqueued()) >= 2)
     q.work(q.enqueued()[-1][3])
-    got = result(fut.result(10))
+    got = result(answered(fut))
     check(T + "a str-returning tool: the inline answer too",
           got, result(rpc(ci, "tools/call", {"name": "shout", "arguments": {"text": "hi"}})))
 
     print(f"{T}10.3: the poll cadence")
+    # Wall-clock times give only lower bounds here (a poll cannot come before
+    # its pause ends, but on a loaded machine it can come long after); the
+    # pauses themselves are read from what the server asked to sleep.
     lk = q.lookups(jid)
     enq_t = [x for x in q.enqueued() if x[3] == jid][0][4]
     gaps = [b[4] - a[4] for a, b in zip(lk, lk[1:])]
     check(T + "the first poll is not before ~50 ms after enqueueing",
           lk[0][4] - enq_t >= 0.04, True)
-    check(T + "  nor long after (under 0.3 s)", lk[0][4] - enq_t < 0.3, True)
+    check(T + "  the pause before it is 50 ms", first_sleep, 0.05)
     check(T + "  the next interval is longer than the first",
           len(gaps) >= 1 and gaps[0] > 0.05, True)
     q2 = FakeQueue(secret=SECRET, wait=1.6)
     _, _, capp = queue_server(Srv, None, runner=q2)
     cc = make(capp)
+    slept = len(SLEEPS)
     fut, _ = later(cc, "add", {"a": 1})
-    r = fut.result(10)
-    lk = q2.lookups()
+    r = answered(fut)
+    lk, pauses = q2.lookups(), SLEEPS[slept:]
     gaps = [b[4] - a[4] for a, b in zip(lk, lk[1:])]
-    check(T + "over 1.6 s: polls growing by half, at most a second apart (5 to 8 polls)",
-          (5 <= len(lk) <= 8, all(g <= 1.2 for g in gaps)), (True, True))
-    check(T + "  intervals grow (each at least the one before, give or take 30 ms)",
-          all(b >= a - 0.03 for a, b in zip(gaps, gaps[1:])), True)
+    # Each pause is half again the one before, capped at a second; only the
+    # last may be cut short, to what was left of the wait.
+    grown = [min(0.05 * 1.5 ** i, 1.0) for i in range(len(pauses))]
+    check(T + "over 1.6 s: pauses of 50 ms growing by half, at most a second, one poll "
+              "after each",
+          (len(pauses) >= 1, all(abs(p - g) < 1e-9 for p, g in zip(pauses[:-1], grown)),
+           0 < pauses[-1] <= grown[-1] + 1e-9 if pauses else False, len(lk) == len(pauses)),
+          (True, True, True, True))
+    check(T + "  so no more than 8 polls in 1.6 s", len(lk) <= 8, True)
+    check(T + "  no poll comes before its pause has passed (give or take 10 ms)",
+          all(g >= p - 0.01 for g, p in zip(gaps, pauses[1:])), True)
     check(T + "  and that call timed out", text_of(result(r)), still_running("add", 1.6))
 
     print(f"{T}10.3: a failed, a cancelled, and a lost job")
@@ -926,7 +966,7 @@ def section_10_3(kind, make):
     until(lambda: q.enqueued()[-1][1] == "boom")
     jb = q.enqueued()[-1][3]
     q.set(jb, JobState("failed", error="KeyError"))
-    r = result(fut.result(10))
+    r = result(answered(fut))
     check(T + "failed: isError 'boom failed: KeyError'", (r.get("isError"), text_of(r)),
           (True, "boom failed: KeyError"))
     check(T + "  the same as the core's tool_error",
@@ -936,7 +976,7 @@ def section_10_3(kind, make):
     fut, _ = later(c, "add", {"a": 1})
     until(lambda: len(q.enqueued()) > n)
     q.set(q.enqueued()[-1][3], JobState("cancelled"))
-    r = result(fut.result(10))
+    r = result(answered(fut))
     check(T + "cancelled: isError 'add was cancelled'", (r.get("isError"), text_of(r)),
           (True, "add was cancelled"))
     n, since = len(q.enqueued()), len(CAPTURE.records)
@@ -945,7 +985,7 @@ def section_10_3(kind, make):
     jl = q.enqueued()[-1][3]
     until(lambda: q.lookups(jl))
     q.lose(jl)
-    r = result(fut.result(10))
+    r = result(answered(fut))
     check(T + "lost (lookup returns None): isError 'add failed'", (r.get("isError"), text_of(r)),
           (True, "add failed"))
     check(T + "  and an error is logged", errors_logged(since) >= 1, True)
@@ -963,7 +1003,7 @@ def section_10_3(kind, make):
     finally:
         q.lookup_raises = False
     q.work(ju)
-    r = result(fut.result(10))
+    r = result(answered(fut))
     check(T + "a later result is returned", r.get("structuredContent"), {"sum": 7})
 
     print(f"{T}10.3: the timeout")
@@ -971,11 +1011,13 @@ def section_10_3(kind, make):
     ct = make(tapp)
     since = len(RAN)
     fut, t0 = later(ct, "add", {"a": 1})
-    r = result(fut.result(10))
+    r = result(answered(fut))
     took = time.monotonic() - t0
     check(T + "isError with the spec's text", (r.get("isError"), text_of(r)),
           (True, still_running("add", 0.5)))
-    check(T + "  after about wait seconds (0.45 to 1.6)", 0.45 <= took <= 1.6, True)
+    # Not before the wait ran out. (No upper bound: the text above names the
+    # half second, and a loaded machine may answer much later.)
+    check(T + "  no sooner than wait seconds", took >= 0.5, True)
     check(T + "  the job was not stopped", (qt.stops(), qt.jobs[qt.enqueued()[-1][3]]["state"]
                                              .state), ([], "queued"))
     check(T + "  nothing ran in the web process", in_web(since), [])
@@ -994,11 +1036,13 @@ def section_10_3(kind, make):
           error(rpc(c, "tools/call", {"name": "must", "arguments": {"x": 1}}))[:2],
           (400, -32021))
     n = len(q.enqueued())
-    t0 = time.monotonic()
     h = call(c, "add", {"a": 1}, declare=True)
+    jd = q.enqueued()[-1][3] if len(q.enqueued()) > n else None
+    # "At once": the handle came back while the job was still queued, and
+    # without a single poll of it (a waited call polls before it answers).
     check(T + "a client that declares the extension: a task handle at once",
-          (h.get("resultType"), h.get("status"), time.monotonic() - t0 < 1.0),
-          ("task", "working", True))
+          (h.get("resultType"), h.get("status"), q.lookups(jd),
+           jd and q.jobs[jd]["state"].state), ("task", "working", [], "queued"))
     check(T + "  (enqueued once)", len(q.enqueued()) - n, 1)
     n, since = len(q.calls), len(CAPTURE.records)
     q.enqueue_raises = True
@@ -1015,33 +1059,34 @@ def section_10_3(kind, make):
 
     def authenticate(headers):
         return {"sub": "alice"}
-    _, qo, oapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=2.0),
+    _, qo, oapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=LONG),
                                authenticate=authenticate)
     co = make(oapp)
     fut, _ = later(co, "add", {"a": 1}, token="alice")
     until(lambda: qo.enqueued())
     qo.work(qo.enqueued()[-1][3])
-    r = result(fut.result(10))
+    r = result(answered(fut))
     check(T + "an authenticated caller still gets the result", r.get("structuredContent"),
           {"sum": 1})
     check(T + "  start got owner None", qo.owners, [None])
 
     print(f"{T}10.3: max_tasks is not consumed")
-    _, qm, mapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=3.0),
+    _, qm, mapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=LONG),
                                max_tasks=1)
     cm = make(mapp)
     f1, _ = later(cm, "add", {"a": 1})
     f2, _ = later(cm, "add", {"a": 2})
-    until(lambda: len(qm.enqueued()) >= 2, 3)
+    until(lambda: len(qm.enqueued()) >= 2)
     for x in qm.enqueued():
         qm.work(x[3])
     check(T + "two waited calls at once with max_tasks=1 both answer",
-          sorted([(f.result(10)[0], (result(f.result(10)) or {}).get("structuredContent",
-                                                                     {}).get("sum"))
+          sorted([(answered(f)[0], (result(answered(f)) or {}).get("structuredContent",
+                                                                   {}).get("sum"))
                   for f in (f1, f2)]), [(200, 1), (200, 2)])
 
     print(f"{T}10.3: the waiting holds no worker thread")
-    _, qw, wapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=3.0), workers=1)
+    _, qw, wapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=LONG),
+                               workers=1)
     cw = make(wapp)
     fut, _ = later(cw, "add", {"a": 9})
     until(lambda: qw.enqueued())
@@ -1050,14 +1095,20 @@ def section_10_3(kind, make):
     pings = []
     for _ in range(3):
         reply = rpc(cw, "tools/call", {"name": "ping", "arguments": {}})
-        if reply[0] == 503:              # landed on a poll's own moment on the one thread
+        # A 503 is a ping that landed on a poll's own moment on the one
+        # thread (a loaded machine can stretch that moment). A waiting call
+        # that held the thread would refuse every one of these tries.
+        for _ in range(20):
+            if reply[0] != 503:
+                break
+            time.sleep(0.01)
             reply = rpc(cw, "tools/call", {"name": "ping", "arguments": {}})
         pings.append((reply[0], text_of(result(reply))))
     check(T + "workers=1: a plain sync call answers while a waited call is pending",
           (pings, fut.done()), ([(200, "pong")] * 3, False))
     qw.work(jw)
     check(T + "  and the waited call then gets its result",
-          (result(fut.result(10)) or {}).get("structuredContent"), {"sum": 9})
+          (result(answered(fut)) or {}).get("structuredContent"), {"sum": 9})
 
     print(f"{T}10.3: a TaskRunner without a wait attribute behaves as wait=None")
 
@@ -1094,14 +1145,14 @@ section_10_3("ASGI", AsgiClient)
 print("10.3: a 2025-era call (legacy='stateless') waits too")
 for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
     T = f"[{Srv.__name__}] "
-    _, ql, lapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=2.0),
+    _, ql, lapp = queue_server(Srv, None, runner=FakeQueue(secret=SECRET, wait=LONG),
                                legacy="stateless")
     cl = make(lapp)
     since = len(RAN)
     fut, _ = later(cl, "add", {"a": 5, "b": 6}, legacy=True)
     check(T + "the job is enqueued", bool(until(lambda: ql.enqueued())), True)
     ql.work(ql.enqueued()[-1][3])
-    reply = fut.result(10)
+    reply = answered(fut)
     r = result(reply) or {}
     check(T + "the job's result, as a 2025-era result",
           (reply[0], r.get("structuredContent"), "resultType" in r), (200, {"sum": 11}, False))
@@ -1109,11 +1160,11 @@ for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
     n = len(ql.enqueued())
     fut, _ = later(cl, "must", {"x": 2}, legacy=True)
     check(T + "a required tool (inline for this era today) is enqueued and waited for too",
-          bool(until(lambda: len(ql.enqueued()) > n, 2)), True)
+          bool(until(lambda: len(ql.enqueued()) > n)), True)
     if len(ql.enqueued()) > n:
         ql.work(ql.enqueued()[-1][3])
     check(T + "  and answers with its result",
-          (result(fut.result(10)) or {}).get("structuredContent"), {"x": 2})
+          (result(answered(fut)) or {}).get("structuredContent"), {"x": 2})
 
 POOL.shutdown(wait=False)
 logging.getLogger("micromcp").handlers.clear()

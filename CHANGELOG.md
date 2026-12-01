@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Tests
+- **Checks that depended on the machine's speed no longer do.** One check
+  in the Django app's suite failed in two of the three CI runs of 0.5.0: an
+  in-process task "completed" only when it happened to finish before the
+  request that started it returned, because the test gave each request an
+  event loop of its own. It now runs on a loop that outlives the request,
+  as under a real ASGI server, and the task waits on an event the test
+  sets. A search for the same kind of fault, with the suites run on a
+  deliberately starved machine, found more in `test_django_app.py`,
+  `test_adapter_seams.py`, and `test_queue_runner.py`: upper bounds on
+  wall-clock time, short waits a slow machine could outlast, and one token
+  read after it had expired. Each is now a statement about order or cause,
+  or a lower bound that follows from the code; deadlines that remain only
+  guard against hanging. No change to the library.
+
 ## 0.5.0 — 2026-11-30
 
 A Django app, and the three additions to the core it is built on.

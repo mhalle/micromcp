@@ -104,8 +104,9 @@ def kind(e):
     return None if e is None else type(e).__name__
 
 
-def wait_until(pred, timeout=10.0, step=0.02):
-    """Poll `pred` until true or the deadline; returns its last value."""
+def wait_until(pred, timeout=30.0, step=0.02):
+    """Poll `pred` until true or the deadline; returns its last value. The
+    deadline only guards against hanging: a slow machine may need seconds."""
     deadline = time.monotonic() + timeout
     while True:
         got = pred()
@@ -471,10 +472,14 @@ if HAVE_TASKS:
     from django.utils.json import normalize_json
 
     class QueueBackend(DummyBackend):
-        """Results in one process-wide dict, readable from any thread."""
+        """Results in one process-wide dict, readable from any thread. A job
+        whose task is named in HANDOFF is enqueued and then run by the worker
+        before `enqueue` returns: it has finished before the app can poll for
+        it, however slow the machine."""
         supports_get_result = True
         STORE: dict = {}
         ENQUEUED: list = []
+        HANDOFF: set = set()
         COND = threading.Condition()
 
         def _store_result(self, result):
@@ -483,6 +488,9 @@ if HAVE_TASKS:
                 self.STORE[result.id] = result
                 self.ENQUEUED.append(result.id)
                 self.COND.notify_all()
+                if result.task.name in self.HANDOFF:
+                    self.COND.wait_for(lambda: result.status in (TaskResultStatus.SUCCESSFUL,
+                                                                 TaskResultStatus.FAILED), 60)
 
         def get_result(self, result_id):
             with self.COND:
@@ -527,6 +535,8 @@ if HAVE_TASKS:
                     object.__setattr__(r, "status", TaskResultStatus.RUNNING)
             for r in ready:
                 run_job(r)
+            with cond:
+                cond.notify_all()          # wakes a HANDOFF enqueue waiting for its job
 
     def start_worker():
         threading.Thread(target=worker_loop, name="test-queue-worker", daemon=True).start()
@@ -607,8 +617,14 @@ def open_prompt() -> str:
     return "hello"
 
 
+# Opened by the test. Until then local_task is still running, so it is sure
+# to outlast the request that started it.
+LOCAL_GATE = threading.Event()
+
+
 def local_task() -> dict:
-    """An in-process task tool."""
+    """An in-process task tool that finishes when the test lets it."""
+    LOCAL_GATE.wait(60)
     return {"done": True}
 
 
@@ -705,11 +721,37 @@ class Reply:
         return f"Reply({self.status}, {self.raw[:300]!r})"
 
 
+class ServerLoop:
+    """An event loop that runs in a thread of its own until closed, as an
+    ASGI server's does: what a request leaves on it keeps running between
+    requests."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name="test-server-loop",
+                                       daemon=True)
+        self.thread.start()
+
+    def run(self, coro, timeout=60):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(10)
+        if not self.thread.is_alive():
+            self.loop.close()
+
+
 class Caller:
     """One of Django's test clients, optionally logged in."""
 
-    def __init__(self, kind, user=None, csrf=False):
-        self.kind = kind
+    def __init__(self, kind, user=None, csrf=False, loop=None):
+        # `loop`: a ServerLoop, one event loop running for every request this
+        # caller makes, as a real ASGI server has. Without it each request
+        # runs on a loop of its own that ends with the request (asyncio.run),
+        # which is all most checks need: nothing they check outlives the
+        # request on that loop.
+        self.kind, self.loop = kind, loop
         if kind == "WSGI":
             self.c = Client(enforce_csrf_checks=csrf, raise_request_exception=False)
             if user is not None:
@@ -717,7 +759,10 @@ class Caller:
         else:
             self.c = AsyncClient(enforce_csrf_checks=csrf, raise_request_exception=False)
             if user is not None:
-                asyncio.run(self.c.aforce_login(user))
+                self._run(self.c.aforce_login(user))
+
+    def _run(self, coro):
+        return asyncio.run(coro) if self.loop is None else self.loop.run(coro)
 
     def http(self, method, path, body=b"", headers=None):
         headers = dict(headers or {})
@@ -739,7 +784,7 @@ class Caller:
                 if r.is_async:
                     return r, b"".join([c async for c in r.streaming_content])
                 return r, b"".join(r.streaming_content)
-            resp, data = asyncio.run(go())
+            resp, data = self._run(go())
         return Reply(resp.status_code, {k.lower(): v for k, v in resp.items()}, data)
 
 
@@ -778,7 +823,8 @@ def names(reply, key, field="name"):
     return sorted(e[field] for e in (reply.result or {}).get(key, []))
 
 
-def poll_task(caller, tid, timeout=15.0, **k):
+def poll_task(caller, tid, timeout=60.0, **k):
+    # The deadline only guards against hanging; a finished task ends the loop.
     deadline = time.monotonic() + timeout
     while True:
         r = rpc(caller, "tasks/get", {"taskId": tid}, declare=True, **k)
@@ -789,7 +835,7 @@ def poll_task(caller, tid, timeout=15.0, **k):
         time.sleep(0.05)
 
 
-def asgi_run(app, method, path, headers=None, body=b"", timeout=20.0):
+def asgi_run(app, method, path, headers=None, body=b"", timeout=60.0):
     """Drive an ASGI app (Django's ASGIHandler or a micromcp ASGIServer) with a
     hand-built scope; the client never disconnects early."""
     async def go():
@@ -1546,6 +1592,11 @@ def case_wait_small():
     HOLD.add("job_held")
     start_worker()
     check("JOBS['wait']: jobs.wait", app.jobs.wait, 0.5)
+    # job_where is handed off: the worker has run it before enqueue returns,
+    # so it finishes within the half second however slow the machine is.
+    # (Left to the worker's own pace, a loaded machine could take longer than
+    # the wait, and the answer would be the timeout instead.)
+    QueueBackend.HANDOFF.add("job_where")
     for k in KINDS:
         r = call(Caller(k), "job_where", {"x": 9})
         check(f"[{k}] a job that finishes within wait: its result", r.sc,
@@ -1558,7 +1609,9 @@ def case_wait_small():
               ((r.result or {}).get("isError"), r.text()),
               (True, "job_held is still running after 0.5 seconds; it was not stopped, and "
                      "this client cannot collect its result later"))
-        check(f"[{k}]   answered after about wait seconds", 0.45 <= took < 5, True)
+        # Not before the wait ran out. (No upper bound: the text above already
+        # names the 0.5 seconds, and a loaded machine may take much longer.)
+        check(f"[{k}]   answered no sooner than wait seconds", took >= 0.5, True)
         res = QueueBackend.STORE[QueueBackend.ENQUEUED[-1]]
         check(f"[{k}]   the job is not stopped: still queued", str(res.status), "READY")
         release("job_held")
@@ -1595,23 +1648,46 @@ def case_store():
     check("SERVER['tasks'] given: no E002", check_ids(micromcp_checks()), [])
     check("W001 silent with --deploy when everything is guarded",
           check_ids(micromcp_checks(deploy=True)), [])
+    # An in-process task runs on the event loop of the request that started
+    # it. A real ASGI server runs one loop for every request; the ASGI caller
+    # here is given one too (ServerLoop). On a loop of the request's own
+    # (asyncio.run) the task would be cancelled when the request returned,
+    # unless it happened to finish first, which made "completes" depend on
+    # the machine's speed. LOCAL_GATE keeps the task running until the test
+    # has seen it outlive its request, so that race cannot be won by luck.
     for k in KINDS:
-        c = Caller(k, U["plain"])
-        r = call(c, "local_task", declare=True)
-        check(f"[{k}] an in-process task tool gets a handle from the given store",
-              (r.result or {}).get("resultType"), "task")
         if k == "WSGI":
             # The design is silent here. An in-process task runs on the server's
             # event loop, and under Django's WSGI handler that loop lasts one
-            # request (README, Tasks), so the task is cancelled with it.
+            # request (README, Tasks), so the task is cancelled with it. The
+            # gate is open: nothing here waits on it.
+            LOCAL_GATE.set()
+            r = call(Caller(k, U["plain"]), "local_task", declare=True)
+            check(f"[{k}] an in-process task tool gets a handle from the given store",
+                  (r.result or {}).get("resultType"), "task")
             skip("[WSGI]   completion of an in-process task under the WSGI handler: the "
                  "request's loop ends with the request (design silent)")
             continue
-        g = poll_task(c, (r.result or {}).get("taskId", ""))
-        check(f"[{k}]   and completes", ((g.result or {}).get("status"),
-                                          ((g.result or {}).get("result") or {})
-                                          .get("structuredContent")),
-              ("completed", {"done": True}))
+        LOCAL_GATE.clear()
+        server_loop = ServerLoop()
+        try:
+            c = Caller(k, U["plain"], loop=server_loop)
+            r = call(c, "local_task", declare=True)
+            check(f"[{k}] an in-process task tool gets a handle from the given store",
+                  (r.result or {}).get("resultType"), "task")
+            tid = (r.result or {}).get("taskId", "")
+            g = rpc(c, "tasks/get", {"taskId": tid}, declare=True)
+            check(f"[{k}]   it is still working after its request returned",
+                  (g.result or {}).get("status"), "working")
+            LOCAL_GATE.set()
+            g = poll_task(c, tid)
+            check(f"[{k}]   and completes", ((g.result or {}).get("status"),
+                                              ((g.result or {}).get("result") or {})
+                                              .get("structuredContent")),
+                  ("completed", {"done": True}))
+        finally:
+            LOCAL_GATE.set()
+            server_loop.close()
 
 
 def case_e002():
@@ -1693,14 +1769,20 @@ def case_bad_conf():
 # ═════════════════════════════════════════════════════════════════════════════
 # Dispatch
 # ═════════════════════════════════════════════════════════════════════════════
+# Only a guard against a hung child: on a starved machine, with the others
+# running beside it, a child that takes a second here can take minutes.
+CHILD_TIMEOUT = 900
+
+
 def run_child(name):
     try:
         p = subprocess.run([sys.executable, HERE, "--child", name], capture_output=True,
-                           text=True, timeout=150, stdin=subprocess.DEVNULL, env=dict(os.environ))
+                           text=True, timeout=CHILD_TIMEOUT, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ))
         return name, p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-        return name, None, out, "timed out after 150 s"
+        return name, None, out, f"timed out after {CHILD_TIMEOUT} s"
 
 
 def collect(name, code, out, err):
