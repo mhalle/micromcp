@@ -17,6 +17,7 @@ plays its worker by setting each job's `JobState`. No Django, no Celery
 import asyncio
 import concurrent.futures
 import contextlib
+import functools
 import io
 import json
 import logging
@@ -1210,8 +1211,8 @@ def given_mcp():
 
 
 # Valid JSON Schema that registered and then failed every call, or let a
-# forbidden value through, before the fixes found by the fourth review of
-# 95c2a09: a type list, a draft-07 `#/definitions/` reference, a reference to
+# forbidden value through, before fixes found by adversarial review after
+# 0.5.2: a type list, a draft-07 `#/definitions/` reference, a reference to
 # the root, boolean subschemas, a nested `$defs` (hoisting it once replaced
 # the root's entry of the same name), and patterns in another regex dialect
 # or that backtrack (an `input_schema=`'s patterns are not enforced).
@@ -1259,14 +1260,28 @@ def takes_who(who: Principal, **arguments):
     return {}
 
 
-# Found by adversarial review of 95c2a09: the injected value silently
-# replaced the argument the client sent under that name.
+# Found by adversarial review after 0.5.2: the injected value silently
+# replaced the argument the client sent under that name; and a client's
+# value replaced a keyword bound with functools.partial, also behind
+# functools.wraps.
 check("input_schema= with a property named as the injected parameter: TypeError",
       raises(lambda: MCP("c", "1").tool(takes_who, input_schema={
           "type": "object", "properties": {"who": {"type": "string"}}}), TypeError),
       "TypeError")
+_bound = functools.partial(lambda street="", db="": {}, db="prod")
 
-# Found by the fourth review of 95c2a09: the published schema shared nested
+
+@functools.wraps(_bound)
+def _wrapped_bound(**kw):
+    return _bound(**kw)
+
+
+check("  and with a property named as a partial's keyword, behind functools.wraps: TypeError",
+      raises(lambda: MCP("c", "1").tool(_wrapped_bound, name="w", input_schema={
+          "type": "object", "properties": {"db": {"type": "string"}}}), TypeError),
+      "TypeError")
+
+# Found by adversarial review after 0.5.2: the published schema shared nested
 # dicts with the caller's, and registration popped the caller's nested $defs.
 mine = {"type": "object", "properties": {"n": {"type": "integer", "maximum": 10},
                                          "p": {"$defs": {"Q": {}}, "$ref": "#/$defs/Q"}},

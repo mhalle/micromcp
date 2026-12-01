@@ -14,7 +14,7 @@ from ._constants import _NAME_RE, INVALID_PARAMS, SKILLS_EXT, TASKS_EXT, log
 
 from .docstrings import _parse_doc
 from .errors import Error, Unauthorized
-from .schema import _fname, _hints, _input_schema, _output_schema
+from .schema import _fname, _hints, _input_schema, _output_schema, _unwrap
 from .skills import build_skill
 
 _LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
@@ -227,7 +227,9 @@ _BOOL = {"1": True, "true": True, "yes": True, "0": False, "false": False, "no":
 
 
 def _coerce(value: str, ann):
-    """Coerce a string from the wire to the handler's declared type."""
+    """Coerce a string from the wire to the handler's declared type (through
+    Annotated[]: `Annotated[int, ...]` was passed on as the string)."""
+    ann = _unwrap(ann)
     if ann is int:
         if not _INT_RE.match(value):
             raise ValueError(f"{value!r} is not an integer")
@@ -423,9 +425,7 @@ class MCP:
 
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
-            # A runner's function gets the JSON itself, unconverted, so
-            # every pattern of its schema is enforced by the check.
-            schema, inject = _input_schema(f, input_schema, converted=runner is None)
+            schema, inject = _input_schema(f, input_schema)
             if runner is not None and inject["context"]:
                 # A Context talks to this request or to an in-process task;
                 # a function run by a runner has neither.
@@ -444,10 +444,9 @@ class MCP:
                 "_task": task, "_runner": runner, "_reserved": inject["reserved"],
                 # A given schema describes a handler that validates its own
                 # input, often in another regex dialect: its `pattern`s are
-                # published but not enforced here. Of a derived one, those
-                # a pydantic model enforces when the argument is converted
-                # are skipped (see `_input_schema`).
-                "_patterns": False if input_schema is not None else inject["patterns"],
+                # published but not enforced here. A derived one's are all
+                # enforced, with Python's re (compiled at registration).
+                "_patterns": input_schema is None,
             }
             if title:
                 entry["title"] = title
@@ -501,7 +500,14 @@ class MCP:
         """
         def wrap(f):
             rx, params = _compile_template(uri)
-            _schema_unused, inject = _input_schema(f)
+            _schema_unused, inject = _input_schema(f, derive=False)
+            clash = [p for p in params if p in inject["reserved"]]
+            if clash:
+                # The URI's value would replace a keyword bound with
+                # functools.partial, or be replaced by an injected one.
+                raise TypeError(f"resource template {uri!r}: {{{clash[0]}}} names a parameter "
+                                f"the handler gets from functools.partial or by injection, "
+                                f"never from a client; rename it")
             mime = mime_type or (_APP_MIME if uri.startswith("ui://") else "text/plain")
             if uri.startswith("ui://"):
                 if guards:
@@ -544,7 +550,7 @@ class MCP:
         def wrap(f):
             n = _wire_name("prompt", name, f, self.prompts, replace)
             desc, docs = _parse_doc(inspect.getdoc(f))
-            _schema_unused, inject = _input_schema(f)
+            _schema_unused, inject = _input_schema(f, derive=False)
             # A keyword bound with functools.partial is no argument either.
             skip = {inject["principal"], inject["context"], "self"} | inject["reserved"]
             args = []

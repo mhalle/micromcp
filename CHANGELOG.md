@@ -81,9 +81,8 @@ each finding reproduced before it was fixed).
   `TypeError` when wrapped.
 - A body refused by Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` is answered `413`
   naming that limit, not the server's `max_body`.
-- Under the WSGI handler, a streamed (`Context`) handler sees the request
-  being answered, and Django no longer warns that it must consume an async
-  iterator.
+- Under the WSGI handler, a streamed (`Context`) reply no longer makes
+  Django warn that it must consume an async iterator.
 
 ### Core
 - `mcp.tool(input_schema=...)`: a tool whose input schema is given instead
@@ -91,112 +90,160 @@ each finding reproduced before it was fixed).
   sent. It is deep-copied and published as given, its `$ref`s resolve from
   its root, and its `pattern`s are published but not enforced (its handler
   validates, and such patterns are often Rust or ECMAScript syntax). A
-  property named as the handler's injected parameter is refused at
-  registration. Its root may also be typed `["object"]`, or be a `$ref` to
-  an object schema (a pydantic recursive model's).
-- **Schema checking is linear, never exponential.** `anyOf`/`oneOf` between
-  two recursive object types (what pydantic publishes for
-  `Optional[Union[A, B]]` of two recursive models) cost 2^depth checks: a
-  459-byte body took 3.7 million, on the event loop. A verdict reached
-  through a `$ref` whose target lies on a cycle of references is memoized
-  per check (only such a target can be reached again as the value goes
-  deeper; memoizing every target cost 1.7 GB for a 3.75 MB list of a
-  30-model discriminated union), and the verdicts kept count as work, paths and messages are built only
-  for the failure reported, an `enum` is hashed once per check, and a work
-  budget refuses what is over it ("too complex to check"). A value nested
-  past `MAX_DEPTH` (64 levels), or a run of more than 64
-  `$ref`/`anyOf`/`oneOf`/`allOf`, ends the whole check ("nested too
-  deeply"). Argument conversion runs off the event loop for a large body,
-  as the check does.
+  property named as a parameter the handler gets by injection or from
+  `functools.partial` is refused at registration. Its root may also be
+  typed `["object"]`, or be a `$ref` to an object schema (a pydantic
+  recursive model's).
+- **Behavior change: how much work a check does, and where.** 0.5.2 tried
+  every `anyOf`/`oneOf` alternative to the bottom, so two recursive models
+  (what pydantic publishes for `Optional[Union[A, B]]`) cost 2^depth: a
+  459-byte body took 3.7 million checks, on the event loop. Now each
+  subschema runs its cheap keywords first (`type`, `const`, `enum`, bounds,
+  lengths, `required`, the closed-object name check), then the subschemas
+  for the same value, then an object's scalar properties before its arrays
+  and objects, so a union branch whose `kind` does not match fails before it
+  descends. A verdict for an array or object against a `$ref` target is kept
+  for the rest of the check when it took at least 32 visits to reach (a
+  cheaper one is recomputed), up to 100,000 per check. Work is bounded by a
+  budget, 1,000,000 visits plus the value's size times the schema's: a
+  value over it is refused, "too complex to check" (0.5.2 had no bound). A
+  check on the event loop (a body under `offload_bytes`) gets 50,000 visits;
+  over that it is run again from the start on the worker pool, so a small
+  body can now be answered `503` "server busy" when the pool is full.
+  Argument conversion follows the same rule, and runs on the pool whenever
+  the check did, answering `503` when the pool is full (it ran on the event
+  loop for every body in 0.5.2); an output check over the inline budget
+  waits for a worker thread instead (the handler has already run). The verdict
+  never depends on the order; which failure is reported can differ from
+  0.5.2's.
+- **Behavior change:** a value nested more than 64 levels deep is refused,
+  "nested too deeply", wherever the check meets it, including inside an
+  array with `uniqueItems`, an `enum` or a `const` (0.5.2 compared those
+  with `json.dumps` at any depth); and 64 levels count the value only, no
+  longer each `$ref`/`anyOf` on the way. A run of more than 64
+  `$ref`/`anyOf`/`oneOf`/`allOf` with no value in between is refused at
+  registration.
 - **The checker never raises.** A schema `properties: {"x": true}` made
   every call a JSON-RPC 500; anything unexpected inside the checker now
-  refuses the value instead.
+  refuses the value, and is logged in one line, without a traceback.
 - Boolean subschemas (`true`, `false`), `"type"` as a list, and `$ref` to
-  `"#"` or any local JSON pointer (`#/definitions/...`) are supported.
-  `false` was skipped before, so a forbidden value reached the handler.
+  `"#"` or any local JSON pointer (`#/definitions/...`, percent-decoded
+  before it is split, RFC 6901) are supported.
+- **Behavior change:** a `false` subschema is enforced (0.5.2 skipped it, so
+  a forbidden value reached the handler), and keywords beside a `$ref` apply
+  (JSON Schema 2020-12; 0.5.2 ignored them).
 - **Behavior change:** a schema the checker could not apply is refused at
   registration (`TypeError`; `ValueError` for `output_schema=`), naming the
   keyword: an unresolvable `$ref`, an unknown type, a keyword value of the
   wrong kind, a self-reference with no value in between (found on any
   path), a run of more than 64 `$ref`/`anyOf`/`oneOf`/`allOf` with no value
-  in between, a `$id` on a subschema. Such a schema used to register and then fail every call.
-- **Behavior change:** a `pattern` this server enforces (in
-  `output_schema=`, a derived output schema, or the derived input of a tool
-  with `runner=`) is compiled at registration, and one Python's `re` cannot
-  compile is refused there (it used to answer a 500 on every call). A
-  `pattern` pydantic itself enforces on a model's field (`Field(pattern=)`,
-  `constr`, `StringConstraints`: found in the model's core schema, matched
-  by model, field and pattern) in the input of a tool without `runner=` is
-  not run by the server's check: pydantic enforces it when the argument is
-  converted, in linear time. Python's `re` backtracks: `^(a|aa)+$` took two
-  seconds on 37 characters. A pattern a model only publishes
-  (`json_schema_extra`, `WithJsonSchema`, `__get_pydantic_json_schema__`)
-  is enforced by the check like any other.
+  in between, a `$id` on a subschema. Such a schema used to register and
+  then fail every call.
+- **Behavior change:** every `pattern` of a derived schema (a parameter's,
+  a pydantic model's fields included, with or without `runner=`), of a
+  derived output schema and of `output_schema=` is compiled with Python's
+  `re` at registration, and one it cannot compile (pydantic accepts Rust
+  syntax such as `\p{L}`) is a `TypeError` (`ValueError` for
+  `output_schema=`) naming where it is; it registered in 0.5.2, and every
+  call was a 500. Patterns are enforced with `re.search`, as in 0.5.2.
 - **Behavior change:** `output_schema=` is deep-copied at registration and
   published as given. Nested `$defs` are no longer hoisted (hoisting let a
-  nested entry replace the root's entry of the same name).
-- **Behavior change:** keywords beside a `$ref` now apply too (JSON Schema
-  2020-12); they were ignored. Derived schemas never put a validating
-  keyword beside a `$ref` (a recursive pydantic model's root is its `$ref`
-  alone, closed in `$defs`).
-- `output_schema=` is refused when any subschema the checker can reach
-  carries a keyword it does not enforce, including a `$ref` target anywhere
-  in the document; an unreferenced `$defs` entry no longer counts.
-- `uniqueItems`, `const` and `enum` use JSON equality: `[1, 1.0]` and
-  `[[1], [1.0]]` repeat an item, and `false` is not `0` inside an array or
-  object (`{"const": [false, 2]}` accepted `[0, 2]`).
-- A TypedDict or dataclass that refers to itself is published once in
-  `$defs` (registration raised `RecursionError`). A TypedDict key marked
-  `Required[]`/`NotRequired[]` gets its schema and is converted (any value
-  passed before).
-- `minLength`, `maxLength`, `minItems`, `maxItems` accept an integral number
-  such as `1.0`, and a `$ref` pointer is percent-decoded before it is split
-  (RFC 6901).
-- Derived schemas: two models' same-named inner classes in one schema keep a
-  definition each (`Inner`, `Inner_2`); one used to replace the other.
+  nested entry replace the root's entry of the same name). It is refused
+  when a subschema the checker can reach, through a `$ref` to any pointer
+  included, carries a keyword it does not enforce; an unreferenced `$defs`
+  entry no longer counts.
+- **Behavior change:** `uniqueItems`, `const` and `enum` use JSON equality:
+  `[1, 1.0]` and `[[1], [1.0]]` repeat an item (0.5.2 compared `json.dumps`
+  text), and `false` is not `0` inside an array or object
+  (`{"const": [false, 2]}` accepted `[0, 2]`).
+- **Behavior change:** `multipleOf` is exact for an integer multiple:
+  `1e20` passed as a multiple of 3, and `1e300` of `10**20`. A float
+  multiple is decided by the quotient as jsonschema does (`0.5` is a
+  multiple of `0.1`). `minLength`, `maxLength`, `minItems` and `maxItems`
+  accept an integral number such as `1.0`.
+- An object schema with `patternProperties` (which this server publishes
+  and does not enforce) no longer refuses the properties a `false`
+  `additionalProperties` beside it would: which ones are additional depends
+  on the patterns. 0.5.2 refused them.
+- `uniqueItems` and `enum` key numbers by their canonical text, whose hash
+  is randomized: 16,000 ints `1 + i * (2**61 - 1)` all collided (seconds,
+  quadratic, on the event loop for a 64 KB body).
+- A failure's text names at most five unexpected keys ("and N more"), cuts a
+  name or a path segment at 64 characters, and the whole text at 1000:
+  300,000 unknown keys made a 3.6 MB message. A result that fails its
+  `outputSchema` names up to five of the handler's own unexpected keys to
+  the client.
 - **Behavior change: an error result is not held to the tool's
   `outputSchema`.** A tool with an output schema that returned
   `result(..., is_error=True)` had its error replaced by "result does not
   match its outputSchema". The error now reaches the client as returned.
-- **Behavior change:** `Annotated[str, Field(pattern=...)]`, or any pydantic
-  or annotated-types constraint in an `Annotated[]` on a tool parameter
-  (also inside `list[]`, `Optional[]` and the like; not in a pydantic
-  model's own fields) (`Ge(0)`, `StringConstraints`, a validator), is a
-  `TypeError` at registration, as a `Field()` default already was: the
-  constraint was dropped silently, published nowhere and enforced by
-  nothing. A `Field()` with no constraint (a description) is accepted.
-- **Behavior change:** a keyword bound with `functools.partial`, `self`, or
-  an injected `Principal`/`Context` parameter is refused as "unexpected"
-  when a client passes it, whatever the schema says. With `**kwargs` or an
-  `input_schema=` the schema was open, and a call's keyword replaced the
-  partial's: `partial(handler, db="prod-conn")` ran with the client's `db`.
-  A prompt no longer lists a partial's bound keyword as an argument.
+- **Behavior change:** constraints in `Annotated[]` from pydantic or
+  annotated-types (`PositiveInt`, `conint()`, `confloat()`, `constr()`,
+  `conlist()`, `Field(ge=..., pattern=..., min_length=...)`,
+  `Gt`/`Ge`/`Lt`/`Le`, `Interval`, `MultipleOf`, `MinLen`/`MaxLen`/`Len`,
+  `StringConstraints`) on a parameter, a dataclass or TypedDict field, and
+  through `Optional`, `Union`, `list`, `tuple`, `dict`, `NewType` and `type`
+  aliases, are published as JSON Schema keywords and enforced by the check;
+  0.5.2 dropped them silently, so values they forbid are now refused, in
+  input and in derived output schemas. `Strict...` types and `FiniteFloat`
+  are accepted with no effect. A `Field()`'s `description` and `title`, and
+  a `Doc()`, are published. Metadata that changes validation in a way JSON
+  Schema cannot say (validators, `Predicate`, `Timezone`, `UUID4`,
+  `FilePath` and the other path types, `Json[...]`, `Base64Str`,
+  `WithJsonSchema`, `PlainSerializer`, `strip_whitespace`, `max_digits`, a
+  length on a dict, or metadata from those packages this library does not
+  know) is a `TypeError` at registration naming the parameter (and field)
+  and the `Annotated[]` form: in 0.5.2 such a tool registered and the
+  metadata was dropped.
+- Prompt and resource-template arguments are coerced through `Annotated[]`:
+  `Annotated[int, ...]` was passed on as the string. Their constraints are
+  not applied, and their parameters' types no longer go through the tool
+  schema derivation at registration.
+- **Behavior change (security):** a keyword bound with `functools.partial`
+  could be replaced by the client: through `prompts/get` (0.5.2 listed it
+  as a prompt argument), and through `tools/call` when `**kwargs` or an
+  `input_schema=` left the schema open (`partial(handler, db="prod-conn")`
+  ran with the client's `db`). Such a keyword, `self`, and an injected
+  `Principal`/`Context` parameter are now refused as "unexpected" whatever
+  the schema says, for partials of partials and behind `functools.wraps`
+  too; a prompt does not list them; and a resource template variable of
+  such a name (which the URI's value set, or the injection replaced) is a
+  `TypeError` at registration. A callable object that forwards `**kwargs`
+  to a partial it holds is not covered.
+- **Behavior change:** `Server(timeout=)` must be None or a finite number of
+  seconds, 0 or more (0: no limit); anything else (`"x"`, `-1`, `True`) is a
+  `ValueError` at construction. It made every request under the WSGI
+  handler a 500.
+- Derived schemas: a TypedDict or dataclass that refers to itself is
+  published once in `$defs` (registration raised `RecursionError`), and so
+  is one used in more than one place in a schema (each use was expanded
+  again: a dataclass shared by two fields at each of 16 levels made 8 MB of
+  schema and took 9 s to register). Two models' same-named inner classes
+  keep a definition each (`Inner`, `Inner_2`), and so do two classes of
+  one name from two modules (`a.Node` and `b.Node`), in input and output
+  schemas; one used to replace the other.
+- **Behavior change:** a TypedDict key marked `Required[]`/`NotRequired[]`
+  gets its schema and is converted (any value passed before), and a
+  dataclass's `InitVar` fields are arguments of an input schema (they were
+  left out of a closed schema, so every call failed).
+- **Behavior change:** converting a `Union` argument: a member pydantic
+  refuses passes the value to the next member (0.5.2 failed the
+  conversion), and a value no member takes is refused (0.5.2 handed the
+  handler the raw JSON). Members are chosen under the conversion's budget.
 - **Behavior change:** a `set`/`frozenset` argument in which more than 32
   members share one Python hash is refused at conversion. Python's hash of
-  an int is predictable, and building such a set is quadratic.
-- `uniqueItems` and `enum` key numbers by their canonical text, whose hash
-  is randomized: 16,000 ints `1 + i * (2**61 - 1)` all collided (seconds,
-  quadratic, on the event loop for a 64 KB body).
+  an int is predictable, and building such a set is quadratic. A set or
+  dict inside a pydantic model is built by pydantic and not covered.
 - Converting a `list[Literal[...]]` (or a Union with a Literal or Enum
   member) looks each element up in a table built once per type: it compared
   every element with every member (80,000 elements of a 1000-code Literal:
   21 s).
-- `multipleOf` is exact for an integer multiple: `1e20` passed as a multiple
-  of 3, and `1e300` of `10**20`. A float multiple is decided by the quotient
-  as jsonschema does (`0.5` is a multiple of `0.1`).
-- A failure's text names at most five unexpected keys ("and N more"), cuts a
-  name or a path segment at 64 characters, and the whole text at 1000:
-  300,000 unknown keys made a 3.6 MB message.
-- Derived schemas: two classes of one name (`a.Node` and `b.Node`, referring
-  to each other) get a `$defs` name each, in input and output schemas; they
-  shared one, and the references of one went to the other.
-- A dataclass's `InitVar` fields are arguments of an input schema: they were
-  left out of a closed schema, so every call failed.
 - A ready JSON Schema given to an elicitation form is vetted as a tool's is
   (`"minLength": "3"` is a `ValueError` when the question is made): the
   check failed inside and the question was asked again forever.
-- A guard that returns a generator (written with `yield`, sync or async)
-  denies: a generator is truthy, and it allowed everyone.
+- **Behavior change:** a guard that returns a generator (written with
+  `yield`, sync or async) denies: a generator is truthy, and it allowed
+  everyone.
 
 
 ## 0.5.2 — 2026-11-30

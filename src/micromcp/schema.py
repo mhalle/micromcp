@@ -179,48 +179,64 @@ def _marker_subclass(ann):
     return None
 
 
+
+
 # ---------------------------------------------------------------- hints -> schema
 class _Derive:
-    """One derivation's state. `open`: the TypedDicts and dataclasses being
-    expanded, each with the `$defs` name it is published under once a field
-    refers back to it (None until then). `patterns`: the id()s of the nodes
-    whose `pattern` came from a pydantic model, which pydantic enforces when
-    the argument is converted (see `_input_schema`). `names`: the `$defs`
-    name of each class that has one, one per class object: two classes
-    named alike (`a.Node` and `b.Node`) once shared one, and the references
-    of one went to the other. `output`: an output schema (a dataclass's
-    InitVars are constructor arguments, not part of what it returns)."""
+    """One derivation's state. `defs`: the `$defs` of the schema being
+    derived, shared with `_localize`, so a class's name and a pydantic
+    model's inner names never collide. `open`: the TypedDicts and
+    dataclasses being expanded. `inlined`: each one expanded once already,
+    with the dict it was expanded into; reached again, that dict becomes a
+    `$ref` and its content moves to `$defs` (every use was expanded again,
+    so a class shared at each level doubled the schema per level: 16 levels,
+    8 MB). `names`: the `$defs` name of each class that has one, one per
+    class object (two classes named alike, `a.Node` and `b.Node`, once
+    shared one). `made`: those names, in order. `output`: an output schema
+    (a dataclass's InitVars are constructor arguments, not part of what it
+    returns). `who` and `path` say where an error is."""
 
-    def __init__(self, output=False):
-        self.open: dict = {}
+    def __init__(self, who="", output=False):
+        self.defs: dict = {}
+        self.open: set = set()
+        self.inlined: dict = {}
         self.names: dict = {}
-        self.output = output
-        self.patterns: set = set()
-        self.keep: list = []          # the models' schemas, so no id() is reused meanwhile
+        self.made: list = []
+        self.output, self.who, self.path = output, who, []
 
     def name(self, cls) -> str:
         if cls not in self.names:
             base = getattr(cls, "__name__", None) or "Self"
-            n, i, taken = base, 2, set(self.names.values())
-            while n in taken:
+            n, i = base, 2
+            while n in self.defs:
                 n, i = f"{base}_{i}", i + 1
             self.names[cls] = n
+            self.defs[n] = {}            # reserved; filled when known
+            self.made.append(n)
         return self.names[cls]
 
-    def copied(self, old, new):
-        """`new` replaces `old` in the schema being derived."""
-        if id(old) in self.patterns:
-            self.keep.append(old)
-            self.patterns.add(id(new))
-        return new
+    def where(self) -> str:
+        if self.output:
+            what = "the return type" + (f", field {'.'.join(self.path)}" if self.path else "")
+        elif self.path:
+            what = f"parameter {self.path[0]!r}" + (
+                f", field {'.'.join(self.path[1:])}" if self.path[1:] else "")
+        else:
+            what = "a type"
+        return f"{self.who}: {what}" if self.who else what
+
+    def finish(self):
+        """Pull the `$defs` of pydantic models inside the classes moved to
+        `$defs` up to the root, as `_localize` does for everything else."""
+        for n in list(self.made):
+            self.defs[n] = _localize(self.defs[n], f"{n}__", self.defs)
 
 
 def _close(node):
     """additionalProperties:false on an object schema. Never beside a `$ref`
     or on a schema that is not an object's: keywords beside a `$ref` apply
     too, so a closed `{"$ref": ..., "additionalProperties": false}` allowed
-    no property at all (every call to a tool taking a recursive pydantic
-    model was refused, in the 2026-12 rewrite)."""
+    no property at all."""
     if isinstance(node, dict) and node.get("type") == "object" and "$ref" not in node:
         node.setdefault("additionalProperties", False)
 
@@ -229,7 +245,16 @@ def _schema(ann, closed=False, ctx=None) -> dict:
     """Map a type annotation to a JSON Schema fragment. `closed` adds
     additionalProperties:false to nested objects (used for inputs)."""
     ctx = ctx if ctx is not None else _Derive()
-    ann = _unwrap(ann)
+    while True:
+        origin = typing.get_origin(ann)
+        if origin is typing.Annotated:
+            return _annotated_schema(ann, closed, ctx)
+        if origin in _KEY_MARKERS:
+            ann = typing.get_args(ann)[0]
+        elif type(ann).__name__ == "TypeAliasType" and hasattr(ann, "__value__"):
+            ann = ann.__value__
+        else:
+            break
     if ann is inspect.Parameter.empty or ann is None or ann is typing.Any \
             or isinstance(ann, str):
         return {}
@@ -261,9 +286,6 @@ def _schema(ann, closed=False, ctx=None) -> dict:
                 defs = out.get("$defs")
                 for d in (defs.values() if isinstance(defs, dict) else ()):
                     _close(d)
-            ctx.keep.append(out)
-            if callable(getattr(ann, "model_validate", None)):
-                ctx.patterns.update(id(n) for n in _enforced_nodes(ann, out))
             return out
     if typing.is_typeddict(ann) or dataclasses.is_dataclass(ann):
         return _object_schema(ann, closed, ctx)
@@ -299,105 +321,135 @@ def _schema(ann, closed=False, ctx=None) -> dict:
     return {}
 
 
-# What pydantic's core schema holds that it does not validate with: a
-# `json_schema_extra`, `WithJsonSchema` or `__get_pydantic_json_schema__`
-# publishes a pattern from "metadata", which pydantic never runs.
-_UNVALIDATED = frozenset({"metadata", "serialization", "json_schema_input_schema"})
-_MODEL_KINDS = ("model", "dataclass", "typed-dict")
+# ---------------------------------------------------------------- Annotated[] metadata
+# What an Annotated[] carries from pydantic or annotated-types, recognized by
+# class name (neither package is imported). A constraint JSON Schema can say
+# is published and enforced by the check; one that cannot be said is refused
+# at registration; one that changes nothing about which JSON is valid
+# (Strict, AllowInfNan: JSON has no inf or nan) is accepted as it is.
+_META_PACKAGES = ("pydantic", "pydantic_core", "annotated_types")
+_BOUNDS = {"Gt": ("gt", "exclusiveMinimum"), "Ge": ("ge", "minimum"),
+           "Lt": ("lt", "exclusiveMaximum"), "Le": ("le", "maximum")}
+_NO_EFFECT = frozenset({"Strict", "AllowInfNan"})
+_GENERAL_OK = frozenset({"strict", "allow_inf_nan"})     # a Field()'s other settings
 
 
-def _enforced_patterns(model) -> set:
-    """(model or dataclass title, field name, pattern) for each `str`
-    pattern in `model`'s pydantic core schema: the patterns pydantic runs
-    when it validates. A field is named by its name and its alias."""
-    out, stack = set(), [(getattr(model, "__pydantic_core_schema__", None), (), ())]
-    while stack:
-        node, titles, field = stack.pop()
-        if isinstance(node, (list, tuple)):             # a union's choices may be pairs
-            stack.extend((x, titles, field) for x in node)
-            continue
-        if not isinstance(node, dict):
-            continue
-        kind = node.get("type")
-        if kind in _MODEL_KINDS and "cls" in node:
-            config = node.get("config") if isinstance(node.get("config"), dict) else {}
-            own = getattr(node["cls"], "model_config", None) \
-                or getattr(node["cls"], "__pydantic_config__", None)
-            extra = own.get("json_schema_extra") if isinstance(own, dict) else None
-            titles = tuple(t for t in (getattr(node["cls"], "__name__", None), config.get("title"),
-                                       extra.get("title") if isinstance(extra, dict) else None)
-                           if isinstance(t, str))
-            field = ()
-        elif kind == "dataclass-field":
-            field = _field_names(node.get("name"), node)
-        if kind == "str" and isinstance(node.get("pattern"), str):
-            out.update((t, f, node["pattern"]) for t in titles for f in field or (None,))
-        for k, x in node.items():
-            if k in _UNVALIDATED:
-                continue
-            if k == "fields" and isinstance(x, dict):        # a model's or a TypedDict's
-                stack.extend((f, titles, _field_names(name, f)) for name, f in x.items())
-            else:
-                stack.append((x, titles, field))
-    return out
+class _Unsaid(Exception):
+    """An Annotated[] metadata object this library cannot express."""
 
 
-def _field_names(name, field) -> tuple:
-    """A field's name and its aliases: a str, or AliasChoices' one-step paths."""
-    alias = field.get("validation_alias") if isinstance(field, dict) else None
-    choices = alias if isinstance(alias, list) else [alias]
-    return tuple(n for n in [name, *(c[0] if isinstance(c, list) and len(c) == 1 else c
-                                     for c in choices)] if isinstance(n, str))
-
-
-def _enforced_nodes(model, published) -> list:
-    """The nodes of `model`'s published JSON schema whose `pattern` pydantic
-    itself enforces for that field: the same pattern, in the same model (its
-    root, or a `$defs` entry, by title), on the same field (the nearest
-    property name above it). Any other pattern there (one only published)
-    is the check's to run. Every pydantic `pattern` used to be skipped, and
-    a `json_schema_extra` one then reached the handler unchecked."""
-    enforced = _enforced_patterns(model)
-    if not enforced or not isinstance(published, dict):
+def _constraints(m) -> list:
+    """(kind, value) pairs for one metadata object, kind one of "min",
+    "max", "xmin", "xmax", "multipleOf", "minLen", "maxLen", "pattern", or
+    raises _Unsaid with the reason."""
+    name = m.__name__ if isinstance(m, type) else type(m).__name__
+    if name in _BOUNDS:
+        attr, key = _BOUNDS[name]
+        return [(key, getattr(m, attr, None))]
+    if name == "Interval":
+        return [(key, getattr(m, attr)) for attr, key in _BOUNDS.values()
+                if getattr(m, attr, None) is not None]
+    if name == "MultipleOf":
+        return [("multipleOf", m.multiple_of)]
+    if name in ("MinLen", "MaxLen", "Len"):
+        out = []
+        if getattr(m, "min_length", None) is not None:
+            out.append(("minLen", m.min_length))
+        if getattr(m, "max_length", None) is not None:
+            out.append(("maxLen", m.max_length))
+        return out
+    if name in _NO_EFFECT:
         return []
-    defs = published.get("$defs")
-    scopes = [published, *(defs.values() if isinstance(defs, dict) else ())]
-    found, titles = [], {t for t, _f, _p in enforced}
-    for scope in scopes:
-        title = scope.get("title") if isinstance(scope, dict) else None
-        if title not in titles:
-            # Titled by something the core schema does not hold (a callable
-            # json_schema_extra, a title generator): matched by field alone.
-            enforced = enforced | {(title, f, p) for _t, f, p in enforced}
-        stack = [(scope, None)]
-        while stack:
-            node, field = stack.pop()
-            if isinstance(node, list):
-                stack.extend((x, field) for x in node)
-                continue
-            if not isinstance(node, dict):
-                continue
-            if isinstance(node.get("pattern"), str) and (title, field, node["pattern"]) in enforced:
-                found.append(node)
-            for k, x in node.items():
-                if k == "properties" and isinstance(x, dict):
-                    stack.extend((sub, name) for name, sub in x.items())
-                elif k not in ("$defs", "const", "enum", "default", "examples"):
-                    stack.append((x, field))
-    return found
+    if name == "StringConstraints":
+        changes = [k for k in ("strip_whitespace", "to_upper", "to_lower", "ascii_only")
+                   if getattr(m, k, None)]
+        if changes:
+            raise _Unsaid(f"{', '.join(changes)} changes or restricts the value in a way "
+                          f"JSON Schema cannot say")
+        return [(k, v) for k, v in (("minLen", m.min_length), ("maxLen", m.max_length),
+                                    ("pattern", m.pattern)) if v is not None]
+    if name == "_PydanticGeneralMetadata":
+        out = []
+        for k, v in vars(m).items():
+            if k == "pattern":
+                out.append(("pattern", v))
+            elif k not in _GENERAL_OK:
+                raise _Unsaid(f"{k}= is not a constraint JSON Schema can express")
+        return out
+    raise _Unsaid("it is not a constraint JSON Schema can express")
 
 
-def _nodes(tree):
-    """Every dict and list in a JSON-like tree, the root included."""
-    stack = [tree]
-    while stack:
-        x = stack.pop()
-        if isinstance(x, dict):
-            yield x
-            stack.extend(x.values())
-        elif isinstance(x, list):
-            yield x
-            stack.extend(x)
+_KEYWORDS = {"string": {"minLen": "minLength", "maxLen": "maxLength", "pattern": "pattern"},
+             "array": {"minLen": "minItems", "maxLen": "maxItems"},
+             "integer": {k: k for k in ("minimum", "maximum", "exclusiveMinimum",
+                                        "exclusiveMaximum", "multipleOf")}}
+_KEYWORDS["number"] = _KEYWORDS["integer"]
+
+
+def _constrain(s: dict, kind, value) -> dict:
+    """`s` with one constraint added (a copy), or raises _Unsaid. Through an
+    Optional's anyOf, each non-null member gets it, as pydantic applies it."""
+    if "anyOf" in s and "type" not in s:
+        members = [m if m == {"type": "null"} else _constrain(m, kind, value)
+                   for m in s["anyOf"]]
+        if all(m == {"type": "null"} for m in members):
+            raise _Unsaid("it has no value to apply to")
+        return {**s, "anyOf": members}
+    t = s.get("type")
+    key = _KEYWORDS.get(t, {}).get(kind) if isinstance(t, str) else None
+    if key is None:
+        raise _Unsaid(f"it does not apply to {'a ' + t if isinstance(t, str) else 'this'} "
+                      f"value in JSON Schema")
+    if key == "pattern":
+        ok = isinstance(value, str)
+    elif key in ("minLength", "maxLength", "minItems", "maxItems"):
+        ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    else:
+        ok = _is_number(value) and value == value and abs(value) != float("inf") \
+            and (key != "multipleOf" or value > 0)
+    if not ok:
+        raise _Unsaid(f"its value {value!r} is not one JSON Schema's {key} can hold")
+    if key in s:
+        # A second constraint of one kind: both apply.
+        return {**s, "allOf": [*s.get("allOf", ()), {key: value}]}
+    return {**s, key: value}
+
+
+def _annotated_schema(ann, closed, ctx) -> dict:
+    """The schema of an Annotated[] type: its type's, with what its metadata
+    says. Refused with a TypeError naming where it is: metadata from
+    pydantic or annotated-types that changes validation in a way JSON
+    Schema cannot express (a validator, a predicate, a UUID version...),
+    which the server would otherwise drop silently."""
+    s = _schema(typing.get_args(ann)[0], closed, ctx)
+    todo = list(ann.__metadata__)
+    while todo:
+        m = todo.pop(0)
+        if m is None or isinstance(m, str):
+            continue
+        cls = m if isinstance(m, type) else type(m)
+        name = cls.__name__
+        if name in ("Doc", "DocInfo") and isinstance(getattr(m, "documentation", None), str):
+            s = {**s, "description": m.documentation}
+            continue
+        if (cls.__module__ or "").split(".")[0] not in _META_PACKAGES:
+            continue                       # someone else's metadata: not a pydantic rule
+        if name == "FieldInfo":
+            for attr in ("title", "description"):
+                if isinstance(getattr(m, attr, None), str):
+                    s = {**s, attr: getattr(m, attr)}
+            todo[:0] = list(getattr(m, "metadata", None) or ())
+            continue
+        try:
+            for kind, value in _constraints(m):
+                s = _constrain(s, kind, value)
+        except _Unsaid as why:
+            raise TypeError(
+                f"{ctx.where()}: {ann!r} carries {m!r}, which micromcp cannot apply: {why}. "
+                f"Move the parameter into a pydantic model (pydantic then applies it when "
+                f"the argument is converted), or check it in the handler") from None
+    return s
+
 
 
 def _fields(ann, initvars=False):
@@ -428,31 +480,45 @@ def _fields(ann, initvars=False):
 
 
 def _object_schema(ann, closed=False, ctx=None) -> dict:
-    """Build an object schema from a TypedDict or dataclass. One that refers
-    to itself, through a field at any depth, is published once in `$defs`
-    and referred to with a `$ref` (it raised RecursionError at registration,
-    up to 0.5.2)."""
+    """Build an object schema from a TypedDict or dataclass. One reached
+    again in the same derivation (it refers to itself, or two fields share
+    it) is published once in `$defs` and referred to with a `$ref`: the
+    dict its first use was expanded into becomes that `$ref`."""
     ctx = ctx if ctx is not None else _Derive()
-    if ann in ctx.open:
-        if ctx.open[ann] is None:
-            ctx.open[ann] = ctx.name(ann)
-        return {"$ref": "#/$defs/" + ctx.open[ann]}
-    ctx.open[ann] = None
+    if ann in ctx.open or ann in ctx.names:
+        return {"$ref": "#/$defs/" + ctx.name(ann)}
+    first = ctx.inlined.get(ann)
+    if first is not None:
+        n = ctx.name(ann)
+        ctx.defs[n] = dict(first)
+        first.clear()
+        first["$ref"] = "#/$defs/" + n
+        return {"$ref": "#/$defs/" + n}
+    ctx.open.add(ann)
     try:
         fields, optional = _fields(ann, initvars=not ctx.output)
-        out = {"type": "object",
-               "properties": {k: _schema(v, closed, ctx) for k, v in fields.items()}}
+        props = {}
+        for k, v in fields.items():
+            ctx.path.append(k)
+            try:
+                props[k] = _schema(v, closed, ctx)
+            finally:
+                ctx.path.pop()
     finally:
-        name = ctx.open.pop(ann)
+        ctx.open.discard(ann)
+    out = {"type": "object", "properties": props}
     required = [k for k in fields if k not in optional]
     if required:
         out["required"] = required
     if closed:
         out["additionalProperties"] = False
-    if name is not None:
-        # As pydantic publishes a recursive model: the root is a `$ref`, and
-        # `_localize` moves the `$defs` to the schema's root.
-        return {"$ref": "#/$defs/" + name, "$defs": {name: out}}
+    if ann in ctx.names:
+        # It referred to itself while it was expanded: as pydantic publishes
+        # a recursive model, its uses are `$ref`s (registration raised
+        # RecursionError up to 0.5.2).
+        ctx.defs[ctx.names[ann]] = out
+        return {"$ref": "#/$defs/" + ctx.names[ann]}
+    ctx.inlined[ann] = out
     return out
 
 
@@ -465,8 +531,7 @@ def _localize(node, prefix: str, defs: dict, scope=None):
     if isinstance(node, dict):
         block = node.pop("$defs", None)
         if isinstance(block, dict):
-            # A block nested in another sees the outer block's names too
-            # (a recursive dataclass inside another refers to both).
+            # A block nested in another sees the outer block's names too.
             scope = dict(scope or {})
             for k in block:
                 n, i = prefix + k, 2
@@ -486,12 +551,13 @@ def _localize(node, prefix: str, defs: dict, scope=None):
     return node
 
 
-def _hoist_defs(schema: dict, prefix: str = "") -> dict:
-    """A derived schema with every `$defs` block in it gathered at its root."""
-    defs: dict = {}
-    schema = _localize(schema, prefix, defs)
-    if defs:
-        schema["$defs"] = defs
+def _standalone(ann, closed=False, output=False, who="") -> dict:
+    """The schema of one type with every `$defs` entry it needs at its root."""
+    ctx = _Derive(who, output)
+    schema = _localize(_schema(ann, closed, ctx), "", ctx.defs)
+    ctx.finish()
+    if ctx.defs:
+        schema = {**schema, "$defs": ctx.defs}
     return schema
 
 
@@ -565,53 +631,39 @@ def _given_input_schema(fn, given) -> tuple[dict, dict]:
     return given, _object_root(given)
 
 
-def _unapplied(ann, depth=0):
-    """The first pydantic or annotated-types metadata in an Annotated[] of
-    `ann` (through Optional, Union, list and the like, not into classes),
-    which this library would drop; a pydantic Field() that only describes
-    (no constraint: description, title, discriminator) is not one."""
-    if depth > MAX_DEPTH:
-        return None
-    if type(ann).__name__ == "TypeAliasType" and hasattr(ann, "__value__"):
-        return _unapplied(ann.__value__, depth + 1)
-    if typing.get_origin(ann) is typing.Annotated:
-        for m in ann.__metadata__:
-            if (type(m).__module__ or "").split(".")[0] in ("pydantic", "annotated_types") \
-                    and not (type(m).__name__ == "FieldInfo" and not getattr(m, "metadata", ())):
-                return m
-        return _unapplied(typing.get_args(ann)[0], depth + 1)
-    if typing.get_origin(ann) is typing.Literal:
-        return None
-    for a in typing.get_args(ann):
-        hit = _unapplied(a, depth + 1)
-        if hit is not None:
-            return hit
-    return None
+def _bound_keywords(fn) -> set:
+    """The keywords bound with functools.partial anywhere along `fn`'s chain:
+    partials of partials, and through `__wrapped__` (functools.wraps around
+    a partial). A client may never set one: a call's keyword replaces it."""
+    out, seen = set(), set()
+    while fn is not None and id(fn) not in seen:
+        seen.add(id(fn))
+        if isinstance(fn, functools.partial):
+            out.update(fn.keywords)
+            fn = fn.func
+        else:
+            fn = getattr(fn, "__wrapped__", None)
+    return out
 
 
-def _input_schema(fn, given=None, *, converted=True) -> tuple[dict, dict]:
+def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
     """Return (inputSchema, inject) where inject records the Principal/Context
-    parameter names and the resolved hints used to deserialize arguments.
-    With `given` (the tool's `input_schema=`), that schema is the answer: the
-    signature is read only for the injected parameters, and there are no
-    hints, so arguments reach the handler as the JSON the client sent.
-
-    inject["patterns"] is what `_check` is to enforce of the schema's
-    `pattern`s: True, or (when `converted`, the arguments being converted
-    before the handler runs) the id()s of the nodes whose pattern a pydantic
-    model published, which that model enforces itself, in linear time, when
-    the argument is converted. Python's `re` backtracks, so running a pattern
-    written for pydantic's engine on client input could cost exponential
-    time (`^(a|aa)+$`, 37 characters: two seconds)."""
+    parameter names, the names a client may never pass ("reserved"), and the
+    resolved hints used to deserialize arguments. With `given` (the tool's
+    `input_schema=`), that schema is the answer: the signature is read only
+    for the injected parameters, and there are no hints, so arguments reach
+    the handler as the JSON the client sent. Without `derive` (a prompt's or
+    a resource template's arguments, which are strings coerced by type), no
+    schema is derived: the answer is only `inject`."""
     root = None
     if given is not None:
         given, root = _given_input_schema(fn, given)
     hints = _hints(fn)
     _desc, docs = _parse_doc(inspect.getdoc(fn))
-    bound = set(fn.keywords) if isinstance(fn, functools.partial) else set()
-    props, required, defs = {}, [], {}
-    inject = {"principal": None, "context": None, "hints": hints, "patterns": True}
-    ctx = _Derive()
+    bound = _bound_keywords(fn)
+    props, required = {}, []
+    inject = {"principal": None, "context": None, "hints": hints}
+    ctx = _Derive(_fname(fn))
     var_kw = False
     sig = inspect.signature(fn)
     if given is None and sig.parameters and all(
@@ -648,40 +700,37 @@ def _input_schema(fn, given=None, *, converted=True) -> tuple[dict, dict]:
             raise TypeError(f"{_fname(fn)}: annotation {ann!r} on parameter {name!r} "
                             f"does not resolve at runtime; import micromcp."
                             f"{_string_marker(ann)} normally, or rename your own class")
-        if given is not None:
+        if given is not None or not derive:
             continue
-        meta = _unapplied(ann)
-        if meta is not None:
-            # As for a Field() default below: the constraint would be
-            # published nowhere and enforced by nothing, silently.
-            raise TypeError(f"{_fname(fn)}: parameter {name!r} is annotated with {meta!r}, "
-                            f"which micromcp does not apply; put the constraint in a "
-                            f"pydantic model parameter, or give the tool an input_schema=")
-        s = _localize(_schema(ann, closed=True, ctx=ctx), f"{name}__", defs)
+        ctx.path = [name]
+        s = _localize(_schema(ann, closed=True, ctx=ctx), f"{name}__", ctx.defs)
         if name in docs:
-            s = ctx.copied(s, {**s, "description": docs[name]})
+            s = {**s, "description": docs[name]}
         if type(p.default).__name__ == "FieldInfo" \
                 and type(p.default).__module__.startswith("pydantic"):
             # `x: int = Field(default=3, ge=0)` works in pydantic-based
             # servers. Here the handler would receive the FieldInfo object
-            # itself when the argument is omitted, and the constraints would
-            # be dropped, so it is refused rather than half-honored.
+            # itself when the argument is omitted, so it is refused; the
+            # same Field() inside Annotated[] is applied.
             raise TypeError(f"{_fname(fn)}: parameter {name!r} defaults to a pydantic Field(); "
-                            f"give it a plain default (and a pydantic model parameter for "
-                            f"constraints)")
+                            f"write it as Annotated[{getattr(ann, '__name__', ann)}, Field(...)] "
+                            f"with a plain default")
         if p.default is inspect.Parameter.empty:
             required.append(name)
         else:
             d = _jsonable_default(p.default)
             if d is not _MISSING:
-                s = ctx.copied(s, {**s, "default": d})
+                s = {**s, "default": d}
         props[name] = s
+    ctx.path = []
+    ctx.finish()
     # Names a client may never pass, whatever the schema allows: a keyword
     # bound with functools.partial (a call-time keyword replaced it, so an
     # open schema let the client choose `db=`), `self`, an injected one.
     inject["reserved"] = frozenset(
         bound | {n for n in sig.parameters if n == "self"}
         | {inject[k] for k in ("principal", "context") if inject[k] is not None})
+    defs = ctx.defs
     if given is not None:
         inject["hints"] = {}
         props, defs = root.get("properties", {}), {k: v for k, v in given.items()
@@ -695,12 +744,14 @@ def _input_schema(fn, given=None, *, converted=True) -> tuple[dict, dict]:
         raise TypeError(f"{_fname(fn)}: the input schema carries 'x-mcp-header', which this "
                         f"server does not validate; remove the annotation")
     if given is not None:
-        for kind in ("principal", "context"):
-            if inject[kind] is not None and inject[kind] in props:
-                # The injected value would silently replace the client's.
-                raise TypeError(f"{_fname(fn)}: input_schema has a property "
-                                f"{inject[kind]!r}, which is the handler's injected "
-                                f"{kind} parameter; rename the parameter")
+        clash = sorted(k for k in props if k in inject["reserved"])
+        if clash:
+            # The bound or injected value would silently replace the
+            # client's, or the client's would replace a partial's.
+            raise TypeError(f"{_fname(fn)}: input_schema has the propert"
+                            f"{'y' if len(clash) == 1 else 'ies'} {', '.join(map(repr, clash))}, "
+                            f"which the handler gets from functools.partial or by injection, "
+                            f"never from a client; rename it")
         return out, inject
     if required:
         out["required"] = required
@@ -708,16 +759,11 @@ def _input_schema(fn, given=None, *, converted=True) -> tuple[dict, dict]:
         out["additionalProperties"] = False
     if defs:
         out["$defs"] = defs
-    # Only nodes of the published schema, which lives as long as the tool.
-    skip = frozenset(id(n) for n in _nodes(out) if id(n) in ctx.patterns) \
-        if converted and ctx.patterns else frozenset()
-    problem = _vet(out, "inputSchema", patterns=True, skip=skip)
+    problem = _vet(out, "inputSchema", patterns=True)
     if problem:
         # Derived from the handler's own annotations (a pydantic Field's
         # pattern, say): a schema `_check` could not apply would fail calls.
         raise TypeError(f"{_fname(fn)}: {problem}")
-    if skip:
-        inject["patterns"] = skip
     return out, inject
 
 
@@ -745,7 +791,7 @@ def _output_schema(fn, explicit):
         return explicit
     ret = _hints(fn).get("return")
     if ret is not None and (typing.is_typeddict(ret) or dataclasses.is_dataclass(ret)):
-        out = _hoist_defs(_object_schema(ret, ctx=_Derive(output=True)))
+        out = _standalone(ret, output=True, who=_fname(fn))
         if "$ref" in out and "type" not in out:
             # A recursive type: the root is its object schema itself, as an
             # outputSchema's must be.
@@ -812,7 +858,7 @@ def _alt_schema(ann) -> dict:
     if hit is None or hit[0] is not ann:
         if len(_ALT_SCHEMAS) >= 1024:
             _ALT_SCHEMAS.clear()
-        hit = _ALT_SCHEMAS[id(ann)] = (ann, _hoist_defs(_schema(ann, closed=True)))
+        hit = _ALT_SCHEMAS[id(ann)] = (ann, _standalone(ann, closed=True))
     return hit[1]
 
 
@@ -871,11 +917,22 @@ def _flood_checked(items: list) -> list:
     return items
 
 
-def _from_json(v, ann, depth=0):
+class _Refusal(ValueError):
+    """Arguments refused while they were converted, with a text a client may
+    read ("too complex to check", "nested too deeply")."""
+
+
+def _from_json(v, ann, depth=0, work=None):
     """Inverse of `_schema`: turn validated JSON into what the handler declared
-    (dates, paths, enums, sets, tuples, dataclasses, pydantic models)."""
+    (dates, paths, enums, sets, tuples, dataclasses, pydantic models).
+    `work` is the conversion's budget (`_Budget`), shared by every check a
+    Union makes to choose its member; a check over it, or a value nested
+    too deeply, raises (`_TooComplex`, `_TooDeep`, or `_Overflow` for an
+    inline budget), and never picks a member."""
+    if work is None:
+        work = _Budget(None, None, limit=CHECK_WORK)
     if depth > MAX_DEPTH:
-        raise ValueError("nested too deeply")
+        raise _TooDeep
     ann = _unwrap(ann)
     if ann is int and isinstance(v, float) and v.is_integer():
         return int(v)                        # 5.0 passed the schema as an integer
@@ -883,7 +940,7 @@ def _from_json(v, ann, depth=0):
             or isinstance(ann, str) or isinstance(ann, type) and ann in _PRIM:
         return v                             # (hashing a Literal hashes every member)
     if hasattr(ann, "__supertype__"):
-        return _from_json(v, ann.__supertype__, depth)
+        return _from_json(v, ann.__supertype__, depth, work)
     if isinstance(ann, type):
         if issubclass(ann, enum.Enum):
             return ann(v)
@@ -897,45 +954,52 @@ def _from_json(v, ann, depth=0):
             return ann.model_validate(v)
         if (dataclasses.is_dataclass(ann) or typing.is_typeddict(ann)) and isinstance(v, dict):
             fields, _opt = _fields(ann, initvars=True)
-            out = {k: _from_json(x, fields.get(k), depth + 1) for k, x in v.items()}
+            out = {k: _from_json(x, fields.get(k), depth + 1, work) for k, x in v.items()}
             return ann(**out) if dataclasses.is_dataclass(ann) else out
         return v
     origin, args = typing.get_origin(ann), typing.get_args(ann)
     if origin is typing.Literal:
-        return _literal_members(ann).get(_key(v), v)
+        return v if isinstance(v, (list, dict)) else _literal_members(ann).get(_key(v), v)
     if origin in (typing.Union, types.UnionType):
         alts = [a for a in args if a is not type(None)]
         if len(alts) == 1:
             # Optional[X]: the value passed the whole check and is not None,
             # so it is an X; checking it again per element bought nothing.
-            return _from_json(v, alts[0], depth)
-        failed = None
+            return _from_json(v, alts[0], depth, work)
+        failed, plain = None, True
         for a in alts:
             # The first member the value matches, as the check's anyOf found
             # it. A plain JSON type is decided by its type; anything else by
-            # its own schema, patterns aside: a pydantic member enforces its
-            # own when it converts, and one that refuses passes the value on.
+            # its own schema, checked under this conversion's budget.
             u = _unwrap(a)
             if isinstance(u, type) and u in _PRIM:
                 if _CHECKS[_PRIM[u]](v):
-                    return _from_json(v, u, depth)
+                    return _from_json(v, u, depth, work)
                 continue
+            plain = plain and u is typing.Any
             if typing.get_origin(u) is typing.Literal \
                     or isinstance(u, type) and issubclass(u, enum.Enum):
                 # Its schema is an `enum`: looked up, not checked per element
                 # (a 1000-code Literal in a Union cost 250 us an element).
-                if _key(v) not in _literal_members(u):
+                if isinstance(v, (list, dict)) or _key(v) not in _literal_members(u):
                     continue
             else:
                 sch = _alt_schema(a)
-                if not _may_match(v, sch) or _check(v, sch, patterns=False) is not None:
+                if not _may_match(v, sch) or work.check(v, sch, depth) is not None:
                     continue
             try:
-                return _from_json(v, a, depth)
+                return _from_json(v, a, depth, work)
+            except (_TooComplex, _TooDeep, _Overflow, _Refusal):
+                raise
             except Exception as exc:          # noqa: BLE001 - the next member may take it
-                failed = exc
+                failed = exc                  # (a pydantic member that refuses it)
         if failed is not None:
             raise failed
+        if not plain:
+            # No member took it: never hand the handler the raw JSON for a
+            # declared class (it did, when every member's check was over
+            # its budget).
+            raise ValueError("the value matches none of the union's types")
         return v
     if origin is list and args:
         kind = _plain_kind(args[0])
@@ -943,22 +1007,40 @@ def _from_json(v, ann, depth=0):
             return v
         if kind == "int":
             return [_plain_value(x) for x in v]
-        return [_from_json(x, args[0], depth + 1) for x in v]
+        return [_from_json(x, args[0], depth + 1, work) for x in v]
     if origin in (set, frozenset):
-        items = [_from_json(x, args[0], depth + 1) if args else x for x in v]
+        items = [_from_json(x, args[0], depth + 1, work) if args else x for x in v]
         return origin(_flood_checked(items))
     if origin is tuple:
         if args and args[-1] is not Ellipsis:
-            return tuple(_from_json(x, a, depth + 1) for x, a in zip(v, args, strict=False))
-        return tuple(_from_json(x, args[0], depth + 1) if args else x for x in v)
+            return tuple(_from_json(x, a, depth + 1, work) for x, a in zip(v, args, strict=False))
+        return tuple(_from_json(x, args[0], depth + 1, work) if args else x for x in v)
     if origin is dict and len(args) == 2:
         kind = _plain_kind(args[1])
         if kind == "same":
             return v
         if kind == "int":
             return {k: _plain_value(x) for k, x in v.items()}
-        return {k: _from_json(x, args[1], depth + 1) for k, x in v.items()}
+        return {k: _from_json(x, args[1], depth + 1, work) for k, x in v.items()}
     return v
+
+
+def _convert(kwargs: dict, hints: dict, schema, *, inline=False) -> dict:
+    """A tools/call's checked arguments, converted to the handler's types.
+    One budget covers the whole conversion: `CHECK_WORK` plus the value's
+    size times the input schema's, or `INLINE_WORK` with `inline` (over it,
+    `_Overflow` is raised and the caller runs this again off the event
+    loop). Over the budget, or nested too deeply, is a `_Refusal`."""
+    work = _Budget(schema, kwargs, inline=inline)
+    out = {}
+    for k, v in kwargs.items():
+        try:
+            out[k] = _from_json(v, hints.get(k), 0, work)
+        except _TooComplex:
+            raise _Refusal(f"{_clip(k)} is too complex to check") from None
+        except _TooDeep:
+            raise _Refusal(f"{_clip(k)} is nested too deeply") from None
+    return out
 
 
 # ---------------------------------------------------------------- validator
@@ -975,15 +1057,23 @@ _CHECKS = {
     "object": lambda v: isinstance(v, dict),
     "null": lambda v: v is None,
 }
-# Work one `_check` may do before it refuses the value: node visits, each a
-# (value, subschema) pair, and memoized verdicts. Only a `$ref` can bring the
-# checker back to a subschema it has been at, and a verdict reached through
-# a `$ref` whose target lies on a cycle of references is memoized, so a value
-# of V nodes against a schema of S nodes needs about V*S visits; the budget
-# is that plus CHECK_WORK. A schema with no cycle is checked once per path
-# to each subschema, which only a hand-built nest of anyOf/oneOf over shared
-# `$defs` makes large: the budget refuses that as too complex to check.
+# The work one check may do, counted in node visits (a value part against a
+# subschema). A check refuses what is over its budget ("too complex to
+# check"): CHECK_WORK plus the value's size times the schema's. A check run
+# on the event loop (a body under the server's offload_bytes) gets
+# INLINE_WORK instead; over it, the check is abandoned and run again from
+# the start on the worker pool with the full budget. INLINE_WORK visits
+# take tens of milliseconds at most.
 CHECK_WORK = 1_000_000
+INLINE_WORK = 50_000
+# Verdicts kept per check: that of a container value against a `$ref`
+# target, when reaching it took at least MEMO_MIN visits (one cheaper to
+# reach is as cheap to reach again, and keeping it costs ~200 bytes), and
+# while the memo holds fewer than MEMO_CAP entries (each failure kept counts
+# one more per step of its path). Past the cap nothing is added; the budget
+# decides.
+MEMO_MIN = 32
+MEMO_CAP = 100_000
 _NUMBER_KEYS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
 _COUNT_KEYS = ("minLength", "maxLength", "minItems", "maxItems")
 _INPLACE = ("anyOf", "oneOf", "allOf")          # subschemas applied to the same value
@@ -991,13 +1081,27 @@ _INPLACE = ("anyOf", "oneOf", "allOf")          # subschemas applied to the same
 # a pattern is compiled once, and one Python's `re` cannot compile is refused
 # then, not met by every call.
 _PATTERNS: dict = {}
-_SCALARS = (str, int, float, bool, type(None))
 
 
-def _key(v):
+class _TooComplex(Exception):
+    pass
+
+
+class _TooDeep(Exception):
+    pass
+
+
+class _Overflow(Exception):
+    """A check or conversion run on the event loop went over INLINE_WORK:
+    the caller runs it again on the worker pool."""
+
+
+def _key(v, depth=0):
     """A hashable key for a JSON value under JSON equality: numbers equal by
     value share one (1, 1.0 and, as numbers, 0 and -0.0), a boolean is never
-    a number, and arrays and objects compare member by member.
+    a number, and arrays and objects compare member by member. `depth` is
+    the value's own depth: past MAX_DEPTH it raises _TooDeep, as the check
+    does (a value nested 600 deep in a set raised RecursionError).
 
     A number is keyed by its canonical text, not by itself: Python's int
     hash is predictable (1 + i * (2**61 - 1) all hash alike), so a set of
@@ -1013,25 +1117,41 @@ def _key(v):
         return (2, hex(int(v)) if isinstance(v, int) or v.is_integer() else repr(v))
     if isinstance(v, str):
         return (3, v)
+    if depth > MAX_DEPTH:
+        raise _TooDeep
     if isinstance(v, list):
-        return (4, tuple(_key(x) for x in v))
+        return (4, tuple(_key(x, depth + 1) for x in v))
     if isinstance(v, dict):
-        return (5, frozenset((k, _key(x)) for k, x in v.items()))
+        return (5, frozenset((k, _key(x, depth + 1)) for k, x in v.items()))
     return (6, type(v).__name__, repr(v))   # not JSON: equal only to its own kind
 
 
-def _same(a, b) -> bool:
-    """JSON equality: numbers compare by value (1.0 is 1, as JSON Schema says
-    of `const` and `enum`), a boolean is never a number, arrays and objects
-    compare member by member, and nothing else crosses types."""
-    ta, tb = type(a), type(b)
-    if ta in _SCALARS and tb in _SCALARS:
-        if ta is bool or tb is bool:
-            return a is b
-        if ta in (int, float) and tb in (int, float):
-            return a == b
-        return ta is tb and a == b
-    return _key(a) == _key(b)
+def _same(a, b, depth=0) -> bool:
+    """JSON equality, `a` the value and `b` from the schema: numbers compare
+    by value (1.0 is 1, as JSON Schema says of `const` and `enum`), a
+    boolean is never a number, arrays and objects compare member by member
+    and stop at the first difference, and nothing else crosses types."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if _is_number(a) and _is_number(b):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return False
+        if depth > MAX_DEPTH:
+            raise _TooDeep
+        return all(_same(x, y, depth + 1) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return False
+        if depth > MAX_DEPTH:
+            raise _TooDeep
+        return all(_same(a[k], b[k], depth + 1) for k in a)
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b
+    if a is None or b is None:
+        return a is b
+    return type(a) is type(b) and a == b
 
 
 @functools.lru_cache(maxsize=256)
@@ -1088,66 +1208,6 @@ def _inplace_edges(root, node):
     return out
 
 
-_FOLLOWED = ("anyOf", "oneOf", "allOf", "items", "prefixItems", "additionalProperties")
-_CYCLES: dict = {}
-
-
-def _ref_cycles(root) -> frozenset:
-    """The id()s of the `$ref` targets in `root` that lie on a cycle of
-    references: the only ones `_Checking` memoizes. Found once per schema
-    and kept with it (a bounded cache that holds the schema, so its id()s
-    stay its own); a schema changed after its first check keeps the answer,
-    which costs time at worst, never a wrong verdict."""
-    hit = _CYCLES.get(id(root))
-    if hit is not None and hit[0] is root:
-        return hit[1]
-
-    def refs_under(node):
-        """The targets of the `$ref`s `_check` can meet below `node` before
-        it meets another target."""
-        out, stack, seen = [], [node], set()
-        while stack:
-            x = stack.pop()
-            if isinstance(x, list):
-                stack.extend(x)
-                continue
-            if not isinstance(x, dict) or id(x) in seen:
-                continue
-            seen.add(id(x))
-            if "$ref" in x:
-                t = _resolve(root, x["$ref"])
-                if isinstance(t, dict):
-                    out.append(t)
-            stack.extend(x[k] for k in _FOLLOWED if k in x)
-            if isinstance(x.get("properties"), dict):
-                stack.extend(x["properties"].values())
-        return out
-
-    edges, todo = {}, refs_under(root)
-    while todo:
-        t = todo.pop()
-        if id(t) not in edges:
-            below = refs_under(t)
-            edges[id(t)] = [id(u) for u in below]
-            todo.extend(u for u in below if id(u) not in edges)
-    cyclic = set()
-    for start in edges:
-        stack, seen = list(edges[start]), set()
-        while stack:
-            t = stack.pop()
-            if t == start:
-                cyclic.add(start)
-                break
-            if t not in seen:
-                seen.add(t)
-                stack.extend(edges.get(t, ()))
-    cyclic = frozenset(cyclic)
-    if len(_CYCLES) >= 1024:
-        _CYCLES.clear()
-    _CYCLES[id(root)] = (root, cyclic)
-    return cyclic
-
-
 def _multiple(v, mult) -> bool:
     """Whether `v` is a multiple of `mult`, as jsonschema decides it. An
     integer multiple is tested exactly (a float is a rational number):
@@ -1171,8 +1231,7 @@ class _Refused(Exception):
     pass
 
 
-def _vet(schema, where: str, *, patterns: bool, unchecked: bool = False,
-         skip=frozenset()) -> str | None:
+def _vet(schema, where: str, *, patterns: bool, unchecked: bool = False) -> str | None:
     """What would make `_check` fail on every call against `schema`, as
     "<where>.<path>: <problem>", or None. Run when a tool is registered, over
     every subschema `_check` can reach: every `$ref` must resolve, every type
@@ -1180,9 +1239,8 @@ def _vet(schema, where: str, *, patterns: bool, unchecked: bool = False,
     subschema may refer back to itself without a value in between, and no
     run of `$ref`/anyOf/oneOf/allOf without a value in between may be longer
     than MAX_DEPTH (the checker's own limit, so a schema that registers can
-    be checked). With `patterns`, each `pattern` is compiled (and kept) now,
-    except on the nodes in `skip`, which `_check` will not run. With
-    `unchecked`, a keyword `_check` does not implement is refused too."""
+    be checked). With `patterns`, each `pattern` is compiled (and kept) now.
+    With `unchecked`, a keyword `_check` does not implement is refused too."""
     root, seen, reached = schema, set(), []
     todo = [(schema, where)]
     while todo:                       # every reachable subschema, once
@@ -1239,12 +1297,15 @@ def _vet(schema, where: str, *, patterns: bool, unchecked: bool = False,
             p = node["pattern"]
             if not isinstance(p, str):
                 return f"{at}.pattern: must be a string"
-            if patterns and id(node) not in skip and p not in _PATTERNS:
+            if patterns and p not in _PATTERNS:
                 try:
                     _PATTERNS[p] = re.compile(p)
                 except (re.error, RecursionError) as e:
-                    return (f"{at}.pattern: {p!r} is not a Python regular expression "
-                            f"({e}), so it cannot be enforced")
+                    return (f"{at}.pattern: {p!r} is not a Python regular expression ({e}). "
+                            f"This server enforces patterns with Python's re, which does not "
+                            f"accept everything pydantic (Rust regex) or ECMAScript does, such "
+                            f"as \\p{{L}}: write the pattern in the syntax both accept, or "
+                            f"validate the value in the handler")
         for key in _INPLACE:
             if key in node:
                 subs = node[key]
@@ -1320,27 +1381,56 @@ def _tree_size(tree) -> int:
     return n
 
 
-class _TooComplex(Exception):
-    pass
+class _Budget:
+    """The work a check (or a whole conversion) may do, in visits. `inline`:
+    INLINE_WORK, and going over it raises _Overflow. Otherwise CHECK_WORK at
+    first; past that, the value's size times the schema's is added once
+    (counting both is work, done only for a check that needs it), and going
+    over that raises _TooComplex. A given `limit` is final."""
 
+    def __init__(self, root, value, inline=False, limit=None):
+        self.root, self.value, self.inline = root, value, inline
+        self.visits = 0
+        self.sized = inline or limit is not None
+        self.limit = limit if limit is not None else INLINE_WORK if inline else CHECK_WORK
 
-class _TooDeep(Exception):
-    pass
+    def over(self):
+        if self.inline:
+            raise _Overflow
+        if self.sized:
+            raise _TooComplex
+        self.sized = True
+        self.limit = CHECK_WORK + _tree_size(self.value) * _tree_size(self.root)
+        if self.visits > self.limit:
+            raise _TooComplex
+
+    def check(self, value, schema, depth=0):
+        """`value` against `schema` (another root) under what is left of
+        this budget: a `_Fail`, or None."""
+        if not self.sized:
+            self.sized = True
+            self.limit = CHECK_WORK + _tree_size(self.value) * _tree_size(self.root)
+        run = _Checking(schema, value, True, self.inline, max(self.limit - self.visits, 0))
+        try:
+            return run.c(value, schema, depth, 0)
+        finally:
+            self.visits += run.visits
 
 
 class _Fail:
     """A failed check, relative to the value it was found in: `steps`, the
     keys and indexes down to the part that failed (a linked list, outermost
-    first), and what failed. Its text is written only for the failure that
-    is reported: anyOf discards most of them, and a path or an `enum`'s repr
-    built per element made a large body quadratic (or 34 GB) to check."""
-    __slots__ = ("steps", "kind", "arg")
+    first, `n` of them), and what failed. Its text is written only for the
+    failure that is reported: anyOf discards most of them, and a path or an
+    `enum`'s repr built per element made a large body quadratic (or 34 GB)
+    to check."""
+    __slots__ = ("steps", "kind", "arg", "n")
 
-    def __init__(self, kind, arg=None, steps=None):
-        self.kind, self.arg, self.steps = kind, arg, steps
+    def __init__(self, kind, arg=None, steps=None, n=0):
+        self.kind, self.arg, self.steps, self.n = kind, arg, steps, n
 
     def under(self, step):
-        return _Fail(self.kind, self.arg, (step, self.steps))
+        return _Fail(self.kind, self.arg, (step, self.steps), self.n + 1)
 
     def text(self, path: str) -> str:
         s = self.steps
@@ -1356,10 +1446,10 @@ class _Fail:
             a = int(a)
         if kind == "extra":
             # The client's own names, so a few of them, each cut short.
-            first = heapq.nsmallest(_NAMES_SHOWN, a, key=lambda k: (not isinstance(k, str), str(k)))
+            first, count = a
             names = repr([_clip(k) if isinstance(k, str) else k for k in first])
-            if len(a) > _NAMES_SHOWN:
-                names = f"{names[:-1]}, and {len(a) - _NAMES_SHOWN} more]"
+            if count > len(first):
+                names = f"{names[:-1]}, and {count - len(first)} more]"
             return f"unexpected {prefix and prefix[:-1] + ': '}{names}"
         if kind == "missing":
             return f"missing required {prefix}{_clip(a) if isinstance(a, str) else a}"
@@ -1374,6 +1464,13 @@ _NAMES_SHOWN, _NAME_CHARS, _MESSAGE_CHARS = 5, 64, 1000
 def _clip(text, limit=_NAME_CHARS):
     text = str(text)
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _extra(names) -> _Fail:
+    """The unexpected keys, as the first _NAMES_SHOWN of them and their
+    count: a kept failure holds no more of the client's names than that."""
+    first = heapq.nsmallest(_NAMES_SHOWN, names, key=lambda k: (not isinstance(k, str), str(k)))
+    return _Fail("extra", (first, len(names)))
 
 
 _TEXTS = {
@@ -1405,56 +1502,51 @@ _ANY = _Fail("anyOf")
 
 
 class _Enum:
-    """An `enum`, as keys hashed once per check (it was scanned, and its repr
-    built, per element: a list of a 1000-code Literal took minutes)."""
-    __slots__ = ("keys", "lists", "dicts")
+    """An `enum`: its scalar members as keys hashed once per check (it was
+    scanned, and its repr built, per element: a list of a 1000-code Literal
+    took minutes), its arrays and objects compared one by one, so the work
+    is bounded by the enum, not by the value."""
+    __slots__ = ("keys", "boxes")
 
     def __init__(self, members):
-        self.keys = {_key(m) for m in members}
-        self.lists = any(isinstance(m, list) for m in members)
-        self.dicts = any(isinstance(m, dict) for m in members)
+        self.keys = {_key(m) for m in members if not isinstance(m, (list, dict))}
+        self.boxes = [m for m in members if isinstance(m, (list, dict))]
 
-    def has(self, v) -> bool:
-        if isinstance(v, list) and not self.lists or isinstance(v, dict) and not self.dicts:
-            return False
+    def has(self, v, depth) -> bool:
+        if isinstance(v, (list, dict)):
+            return any(_same(v, m, depth) for m in self.boxes)
         return _key(v) in self.keys
 
 
-class _Checking:
-    """One top-level `_check`: the memo of verdicts, and the work it has done.
+class _Checking(_Budget):
+    """One top-level `_check`: its budget, its memo of verdicts, and the
+    enums and `$ref`s it has looked up.
 
-    anyOf/oneOf try every alternative, and a failing one is followed to the
-    bottom, so two alternatives that both recurse (pydantic publishes that
-    for `Optional[Union[A, B]]` of two recursive models) cost 2**depth
-    without a memo. Only a `$ref` can bring the checker back to a subschema
-    for a part of the value it has checked there before (without one, a
-    schema is a tree), and only a `$ref` target on a cycle of references
-    can be reached again and again as the value goes deeper, so the verdict
-    for one part of the value against such a target is decided once, and
-    nothing else is remembered (every target was, until a discriminated
-    union of 30 models cost 1.7 GB for a 3.75 MB body). The value
-    is not changed while it is checked, so `id()` pairs are stable keys. A
-    verdict does not depend on the path or the depth: a failure is relative
-    to the part of the value it was found in, and passing a depth limit ends
-    the whole check (`_TooDeep`), as the work budget does."""
+    Each subschema runs its own cheap keywords first (type, const, enum,
+    bounds, lengths, required, the closed-object name check), then the
+    subschemas applied to the same value ($ref, anyOf, oneOf, allOf), then
+    an object's properties whose values are scalars, and last those whose
+    values are arrays or objects. Which part fails first may change what is
+    reported, never the verdict. So an anyOf branch whose discriminator
+    (a `kind` literal) does not match fails before it descends.
 
-    def __init__(self, root, value, patterns):
-        self.root, self.value = root, value
+    The memo: anyOf/oneOf try every alternative, and alternatives that
+    share a sub-model check the same part of the value against the same
+    `$ref` target again. The verdict for (a container value, a `$ref`
+    target) is kept when reaching it took at least MEMO_MIN visits; a
+    cheaper one is recomputed. The value is not changed while it is
+    checked, so `id()` pairs are stable keys. A verdict does not depend on
+    the path or the depth: a failure is relative to the part of the value
+    it was found in, and passing a depth limit ends the whole check
+    (`_TooDeep`), as the work budget does."""
+
+    def __init__(self, root, value, patterns=True, inline=False, limit=None):
+        super().__init__(root, value, inline, limit)
         self.patterns = patterns is not False
-        self.skip = patterns if isinstance(patterns, (set, frozenset)) else ()
         self.memo: dict = {}
-        self.cyclic = None                   # the root's `_ref_cycles`, on the first `$ref`
+        self.room = MEMO_CAP
         self.refs: dict = {}
         self.enums: dict = {}
-        self.visits, self.limit, self.sized = 0, CHECK_WORK, False
-
-    def over(self):
-        if self.sized:
-            raise _TooComplex
-        self.sized = True
-        self.limit = CHECK_WORK + _tree_size(self.value) * _tree_size(self.root)
-        if self.visits > self.limit:
-            raise _TooComplex
 
     def check(self, value, schema, path="", depth=0):
         """The problem with `value` as text, or None."""
@@ -1478,25 +1570,11 @@ class _Checking:
         self.visits += 1
         if self.visits > self.limit:
             self.over()
+        fail = self.own(v, s, depth)
+        if fail is not None:
+            return fail
         if "$ref" in s:
-            ref = s["$ref"]
-            target = self.refs.get(ref, _MISSING) if isinstance(ref, str) else _MISSING
-            if target is _MISSING:
-                target = _resolve(self.root, ref)
-                if target is _MISSING:
-                    return _Fail("ref", ref)
-                self.refs[ref] = target
-            if self.cyclic is None:
-                self.cyclic = _ref_cycles(self.root)
-            if id(target) in self.cyclic:
-                key = (id(v), id(target))
-                fail = self.memo.get(key, _MISSING)
-                if fail is _MISSING:
-                    fail = self.c(v, target, depth, run + 1)
-                    self.memo[key] = fail
-                    self.visits += 1             # a verdict kept is work too
-            else:
-                fail = self.c(v, target, depth, run + 1)
+            fail = self.ref(v, s["$ref"], depth, run)
             if fail is not None:
                 return fail
             # (Keywords beside `$ref` apply too, as in JSON Schema 2020-12.)
@@ -1506,7 +1584,6 @@ class _Checking:
                     break
             else:
                 return _ANY
-            # (A value that matched goes on: keywords beside `anyOf` apply too.)
         if "oneOf" in s:
             hits = 0
             for sub in s["oneOf"]:
@@ -1520,14 +1597,66 @@ class _Checking:
                 fail = self.c(v, sub, depth, run + 1)
                 if fail is not None:
                     return fail
-        if "const" in s and not _same(v, s["const"]):
-            return _Fail("const", s["const"])
-        if "enum" in s:
-            members = self.enums.get(id(s))
-            if members is None:
-                members = self.enums[id(s)] = _Enum(s["enum"])
-            if not members.has(v):
-                return _Fail("enum", s["enum"])
+        if isinstance(v, list):
+            pre, items = s.get("prefixItems", ()), s.get("items")
+            if pre or items is not None:
+                n = len(pre)
+                for i, x in enumerate(v):
+                    sub = pre[i] if i < n else items
+                    if sub is None:
+                        break
+                    fail = self.c(x, sub, depth + 1, 0)
+                    if fail is not None:
+                        return fail.under(i)
+            if s.get("uniqueItems") and len(v) > 1:
+                # After the items: an item nested too deeply is found there.
+                # JSON equality, hashed: [1, 1.0] and [[1], [1.0]] repeat an
+                # item (compared as json.dumps text, they passed).
+                seen = set()
+                for x in v:
+                    k = _key(x, depth + 1)
+                    if k in seen:
+                        return _Fail("unique")
+                    seen.add(k)
+        elif isinstance(v, dict):
+            props = s.get("properties", {})
+            extra = s.get("additionalProperties")
+            if "patternProperties" in s:
+                extra = None             # (see `own`)
+            if props or extra is not None:
+                for boxes in (False, True):      # scalar values first
+                    for k, x in v.items():
+                        if isinstance(x, (list, dict)) is not boxes:
+                            continue
+                        sub = props[k] if k in props else extra
+                        if sub is None:
+                            continue
+                        fail = self.c(x, sub, depth + 1, 0)
+                        if fail is not None:
+                            return fail.under((k,))
+        return None
+
+    def ref(self, v, ref, depth, run):
+        target = self.refs.get(ref, _MISSING) if isinstance(ref, str) else _MISSING
+        if target is _MISSING:
+            target = _resolve(self.root, ref)
+            if target is _MISSING:
+                return _Fail("ref", ref)
+            self.refs[ref] = target
+        if not isinstance(v, (list, dict)) or not isinstance(target, dict):
+            return self.c(v, target, depth, run + 1)
+        key = (id(v), id(target))
+        fail = self.memo.get(key, _MISSING)
+        if fail is _MISSING:
+            before = self.visits
+            fail = self.c(v, target, depth, run + 1)
+            if self.visits - before >= MEMO_MIN and self.room > 0:
+                self.memo[key] = fail
+                self.room -= 1 if fail is None else 1 + fail.n
+        return fail
+
+    def own(self, v, s, depth):
+        """The keywords of `s` that read `v` alone, none of its parts."""
         t = s.get("type")
         if t is not None:
             ts = [t] if isinstance(t, str) else t
@@ -1536,12 +1665,20 @@ class _Checking:
                 return _Fail("typename", t)
             if not any(_CHECKS[x](v) for x in ts):
                 return _Fail("type", " or ".join(ts))
+        if "const" in s and not _same(v, s["const"], depth):
+            return _Fail("const", s["const"])
+        if "enum" in s:
+            members = self.enums.get(id(s))
+            if members is None:
+                members = self.enums[id(s)] = _Enum(s["enum"])
+            if not members.has(v, depth):
+                return _Fail("enum", s["enum"])
         if isinstance(v, str):
             if "minLength" in s and len(v) < s["minLength"]:
                 return _Fail("minLength", s["minLength"])
             if "maxLength" in s and len(v) > s["maxLength"]:
                 return _Fail("maxLength", s["maxLength"])
-            if "pattern" in s and self.patterns and id(s) not in self.skip:
+            if "pattern" in s and self.patterns:
                 p = s["pattern"]
                 rx = _PATTERNS.get(p) if isinstance(p, str) else None
                 rx = rx or _pattern(p)
@@ -1556,8 +1693,7 @@ class _Checking:
                     parser(v)
                 except ValueError:
                     return _Fail("format", fmt)
-            return None
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
             for key in _NUMBER_KEYS:
                 if key in s:
                     bound = s[key]
@@ -1566,85 +1702,59 @@ class _Checking:
                             if key == "exclusiveMinimum" else v < bound):
                         return _Fail(key, bound)
             mult = s.get("multipleOf")
-            if mult:
-                ok = _multiple(v, mult)
-                if not ok:
-                    return _Fail("multipleOf", mult)
-            return None
-        # Array and object keywords apply to any array or object, whether or not
-        # this (sub)schema names the type itself: beside `anyOf`, say.
-        if isinstance(v, list):
+            if mult and not _multiple(v, mult):
+                return _Fail("multipleOf", mult)
+        # Array and object keywords apply to any array or object, whether or
+        # not this (sub)schema names the type itself: beside `anyOf`, say.
+        elif isinstance(v, list):
             if "minItems" in s and len(v) < s["minItems"]:
                 return _Fail("minItems", s["minItems"])
             if "maxItems" in s and len(v) > s["maxItems"]:
                 return _Fail("maxItems", s["maxItems"])
-            if s.get("uniqueItems") and len(v) > 1:
-                # JSON equality, hashed: [1, 1.0] and [[1], [1.0]] repeat an
-                # item (compared as json.dumps text, they passed).
-                seen = set()
-                for x in v:
-                    k = _key(x)
-                    if k in seen:
-                        return _Fail("unique")
-                    seen.add(k)
-            pre, items = s.get("prefixItems", ()), s.get("items")
-            if pre or items is not None:
-                n = len(pre)
-                for i, x in enumerate(v):
-                    sub = pre[i] if i < n else items
-                    if sub is None:
-                        break
-                    fail = self.c(x, sub, depth + 1, 0)
-                    if fail is not None:
-                        return fail.under(i)
-            return None
-        if isinstance(v, dict):
+        elif isinstance(v, dict):
             for k in s.get("required", ()):
                 if k not in v:
                     return _Fail("missing", k)
-            props = s.get("properties", {})
-            extra = s.get("additionalProperties")
-            if "patternProperties" in s:
-                # Not enforced here, so which other properties are
-                # "additional" is not known: they are left to the handler.
-                extra = None
-            if extra is False:
-                unknown = v.keys() - props.keys()
+            # With patternProperties (not enforced here) which properties
+            # are "additional" is not known: they are left to the handler.
+            if s.get("additionalProperties") is False and "patternProperties" not in s:
+                props = s.get("properties", {})
+                unknown = [k for k in v if k not in props]
                 if unknown:
-                    return _Fail("extra", unknown)
-            if props or extra is not None:
-                for k, x in v.items():
-                    sub = props[k] if k in props else extra
-                    if sub is None:
-                        continue
-                    fail = self.c(x, sub, depth + 1, 0)
-                    if fail is not None:
-                        return fail.under((k,))
+                    return _extra(unknown)
         return None
 
 
-def _check(value, schema, path="", *, patterns=True, stats=None) -> str | None:
+def _check(value, schema, path="", *, patterns=True, stats=None, inline=False) -> str | None:
     """Validate `value` against JSON Schema: the subset `_schema` emits plus the
     value constraints pydantic emits. Unknown constructs fail closed.
 
     Returns a human-readable problem, or None when the value conforms. Never
-    raises: a value the checker cannot finish (over its work budget, nested
-    past MAX_DEPTH, or an unexpected failure) is refused. `patterns=False`
-    publishes `pattern` but does not enforce it (an `input_schema=`, whose
-    handler validates); a set of node id()s skips those nodes' patterns
-    (ones a pydantic model enforces when the argument is converted).
-    `stats`, a dict, receives the number of node visits as "visits".
+    raises, but with `inline` (a check on the event loop, INLINE_WORK) it
+    raises `_Overflow` when it goes over that, for the caller to run it again
+    off the loop. A value the checker cannot finish (over its work budget,
+    nested past MAX_DEPTH, or an unexpected failure) is refused.
+    `patterns=False` publishes `pattern` but does not enforce it (an
+    `input_schema=`, whose handler validates). `stats`, a dict, receives the
+    number of node visits as "visits" and of verdicts kept as "memo".
     """
-    run = _Checking(schema, value, patterns)
+    run = _Checking(schema, value, patterns, inline)
     try:
         problem = run.check(value, schema, path, 0)
+    except _Overflow:
+        raise
     except _TooComplex:
         problem = f"{path or 'value'} is too complex to check"
     except _TooDeep:
         problem = f"{path or 'value'} is nested too deeply"
-    except Exception:            # RecursionError included: fail closed, never a 500
-        log.warning("schema check failed; refusing the value", exc_info=True)
+    except Exception as e:       # RecursionError included: fail closed, never a 500
+        # One line, never a traceback: whatever a client's value can set off
+        # here, it must not be able to fill the log (a value nested 600 deep
+        # wrote 174 KB of traceback per request).
+        log.warning("schema check failed, value refused: %s",
+                    _clip(f"{type(e).__name__}: {e}", 200))
         problem = f"{path or 'value'} could not be checked against its schema"
-    if stats is not None:
-        stats["visits"], stats["memo"] = run.visits, len(run.memo)
+    finally:
+        if stats is not None:
+            stats["visits"], stats["memo"] = run.visits, len(run.memo)
     return problem if problem is None else _clip(problem, _MESSAGE_CHARS)

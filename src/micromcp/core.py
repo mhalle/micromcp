@@ -40,7 +40,7 @@ from .skills import read_contents
 from .tasks import (_TASK_RUNNING, TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore,
                     TaskTokens, _runner_wait)
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
-from .schema import _check, _from_json
+from .schema import _check, _convert, _Overflow, _Refusal
 
 _SENTINEL_RE = re.compile(r"^=\?base64\?(.*)\?=$")
 _CARD_NAME_RE = re.compile(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$")   # Server Card `name`
@@ -1166,6 +1166,11 @@ class _Core:
         self.authenticate = authenticate
         self.path = _norm_path(path) if path else None
         self.max_body = max_body
+        if timeout is not None and (isinstance(timeout, bool)
+                                    or not isinstance(timeout, (int, float))
+                                    or not 0 <= timeout < float("inf")):
+            raise ValueError("timeout must be None or a finite number of seconds, 0 or more "
+                             "(0: no limit)")
         self.timeout = timeout or None
         self.stream_budget = stream_budget
         self.keepalive = keepalive
@@ -1711,9 +1716,8 @@ class _Core:
             return _BadArguments(f"Invalid arguments for tool {name}: unexpected {names!r}")
         # An `input_schema=`'s `pattern`s are published, not enforced: its
         # handler validates (registry.tool).
-        check = functools.partial(_check, kwargs, entry["inputSchema"],
-                                  patterns=entry.get("_patterns", True))
-        problem = await self.offload(check) if big else check()
+        problem, pooled = await self._bounded(functools.partial(
+            _check, kwargs, entry["inputSchema"], patterns=entry.get("_patterns", True)), big)
         if problem:
             return _BadArguments(f"Invalid arguments for tool {name}: {problem}")
         if entry.get("_runner") is not None:
@@ -1721,20 +1725,36 @@ class _Core:
             # what crosses to its queue must be JSON, and the function must
             # see the same values whether it runs there or inline here.
             return kwargs
-        hints = entry["_hints"]
-
-        def convert():
-            return {k: _from_json(v, hints.get(k)) for k, v in kwargs.items()}
         try:
-            # Off the loop for a large body, as the check is: converting
-            # every element of a 4 MB list took seconds.
-            return await self.offload(convert) if big else convert()
+            # A value whose check needed the pool is converted there too: the
+            # conversion calls pydantic and constructors, whose work no
+            # budget here counts.
+            return (await self._bounded(functools.partial(
+                _convert, kwargs, entry["_hints"], entry["inputSchema"]), pooled))[0]
         except Error:
             raise                                # the pool is full: 503, as for the check
+        except _Refusal as exc:
+            return _BadArguments(f"Invalid arguments for tool {name}: {exc}")
         except Exception:
             # Constructor/validator text can carry server-side detail; keep it here.
             log.info("argument conversion for tool %r failed", name, exc_info=True)
             return _BadArguments(f"Invalid arguments for tool {name}")
+
+    async def _bounded(self, work, big, queue=None):
+        """`work(inline=...)`, a check or a conversion of a request's value,
+        and whether it ran on the pool: on the event loop with the small
+        INLINE_WORK budget, and if it goes over that, again from the start
+        on the worker pool with the full budget, where a large body (`big`)
+        goes at once. The pool refuses when full (503), or with `queue` (a
+        pool) waits for a thread."""
+        if not big:
+            try:
+                return work(inline=True), False
+            except _Overflow:
+                pass
+        if queue is not None:
+            return await self._queue_on(queue, work), True
+        return await self.offload(work), True
 
     # -- dispatch ---------------------------------------------------------
     async def _queue_on(self, pool, fn, *args):
@@ -1790,9 +1810,12 @@ class _Core:
             return _error_result(str(exc))
         except Exception as exc:
             return _error_result(str(exc))
-        return self._shape(entry, value)
+        # The handler has run: an output check over the inline budget waits
+        # for a worker thread rather than answering 503 for work done.
+        return (await self._bounded(functools.partial(self._shape, entry, value), False,
+                                    queue=pool or self._pool))[0]
 
-    def _shape(self, entry, value) -> dict:
+    def _shape(self, entry, value, *, inline=False) -> dict:
         """What a tool returned, as a CallToolResult: content conversion and
         the `outputSchema` check. The one tail shared by inline calls,
         in-process tasks, and `tool_result` (task runners), so no two of them
@@ -1809,7 +1832,7 @@ class _Core:
             # value of the declared shape: the schema does not apply to it.
             sc = result.get("structuredContent")
             problem = ("no structuredContent returned" if sc is None
-                       else _check(sc, entry["outputSchema"]))
+                       else _check(sc, entry["outputSchema"], inline=inline))
             if problem:
                 return _error_result(f"tool {name!r} result does not match "
                                      f"its outputSchema: {problem}")

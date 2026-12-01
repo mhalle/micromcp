@@ -70,43 +70,62 @@ name or a list), `enum`, `const`, `$ref`, `anyOf`, `oneOf`, `allOf`,
 `minItems`, `maxItems`, `uniqueItems`, `minimum`, `maximum`,
 `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`,
 `maxLength`, boolean subschemas, and the `date-time`, `date`, and `time`
-formats (as Python's `fromisoformat` reads them, which is looser than RFC
-3339: `2020-01-01` is a valid `date-time`). OpenAPI 3.0's `nullable` is not
-JSON Schema and is ignored: write `"type": ["string", "null"]`. Everything else is published and left to the handler, which is the
+formats as Python's `fromisoformat` reads them: looser than RFC 3339 in
+some ways (`2020-01-01` is a valid `date-time`, and so are a space or no
+separators, week dates, and no offset) and stricter in others (a lowercase
+`z` and a leap second, `23:59:60`, are refused). OpenAPI 3.0's `nullable` is
+not JSON Schema and is ignored: write `"type": ["string", "null"]`.
+Everything else is published and left to the handler, which is the
 validator: `pattern` (often written for another regex dialect), other
 `format`s, `not`, `if`/`then`/`else`, `dependentRequired`,
-`dependentSchemas`, `propertyNames`, `patternProperties`, `minProperties`,
-`maxProperties`, `contains`, and the `unevaluated*` keywords. A schema the
+`dependentSchemas`, `propertyNames`, `patternProperties` (whose presence
+also means the properties it does not name are not checked against a
+`false` `additionalProperties`), `minProperties`, `maxProperties`,
+`contains`, and the `unevaluated*` keywords. A property named as a
+parameter the handler gets from `functools.partial` or by injection is a
+`TypeError` at registration. A schema the
 checker could not apply (a `$ref` that does not resolve, an unknown type, a
 keyword with a value of the wrong kind, a subschema that refers to itself with
 no value in between, or a run of more than 64 `$ref`/`anyOf`/`oneOf`/`allOf`
 with no value in between) is a `TypeError` at registration.
 
-Where this server runs a `pattern` (an `output_schema=`, a derived output
-schema, the derived input of a tool with `runner=`; never an `input_schema=`,
-`runner=` or not; an elicitation form does not allow `pattern`), it is a
-Python regular expression applied with `re.search`, not ECMAScript's. So
-`^[a-z]+$` also matches `"abc\n"` (write `\Z` for the very end), and `\d` and
-`\w` match non-ASCII digits and letters unless the pattern starts with `(?a)`.
-It is compiled when the tool is registered, and one Python's `re` cannot
-compile is refused there. Python's engine backtracks: a pattern such as
-`^(a|aa)+$` takes time exponential in the length of a string that almost
-matches it. Keeping the patterns this server runs free of that is up to you.
-A `pattern` pydantic itself enforces on a field of a model (`Field(pattern=...)`,
-`constr`, `StringConstraints`), in the input of a tool without `runner=`, is
-not run by this server: pydantic enforces it, in linear time and in its own
-syntax (`\p{L}` is fine), when the argument is converted. A pattern a model
-only publishes (`json_schema_extra`, `WithJsonSchema`, a custom
-`__get_pydantic_json_schema__`) is not enforced by pydantic, so this server
-runs it like any other. On a tool with `runner=`, a pydantic model's
-`patternProperties` is published and not enforced. Checking memoizes where a
-schema refers back to itself, so its work grows with the size of the
-arguments times the size of the schema, never exponentially in the depth of
-the value (only a hand-built nest of `anyOf`/`oneOf` over shared `$defs` can
-multiply it). A value past that bound is refused as too complex to check,
-and so is one nested more than 64 levels deep. `multipleOf` is exact for an integer multiple (`1e20` is
-not a multiple of 3) and, as jsonschema decides it, by the quotient for a
-float one (`0.5` is a multiple of `0.1`).
+Every other schema's `pattern`s are enforced: a schema derived from the
+signature (pydantic models' fields included, with or without `runner=`), a
+derived output schema, and `output_schema=`. They are Python regular
+expressions, compiled when the tool is registered and applied with
+`re.search`; they are not ECMAScript's, and not pydantic's (which uses Rust's
+`regex`). So `^[a-z]+$` also matches `"abc\n"` (write `\Z` for the very end),
+`\d` and `\w` match non-ASCII digits and letters unless the pattern starts
+with `(?a)`, and a pattern Python cannot compile (`\p{L}`, which pydantic
+accepts) is a `TypeError` at registration (`ValueError` for
+`output_schema=`) naming where it is: write it in the syntax both accept, or
+validate that value in the handler. Python's engine backtracks: a pattern
+such as `^(a|aa)+$` takes time exponential in the length of a string that
+almost matches it, even where pydantic would run the same pattern in linear
+time. The patterns your types carry are yours to keep free of that.
+
+Checking does each subschema's cheap keywords first (`type`, `const`,
+`enum`, bounds, lengths, `required`, the closed-object name check), then the
+subschemas for the same value, then an object's scalar properties before its
+arrays and objects, so a union branch whose `kind` literal does not match
+fails before it descends. Which failure is reported can depend on that
+order; the verdict never does. A verdict for an array or object against a
+`$ref` target is kept for the rest of the check when it took at least 32
+visits to reach (one cheaper is recomputed), up to 100,000 kept per check.
+That keeps unions over shared or recursive models from multiplying the work,
+but it is no promise of linear time: the work is bounded by a budget,
+1,000,000 visits plus the arguments' size times the schema's, and a value
+over it is refused as too complex to check, as is one nested more than 64
+levels deep. A check on the event loop (a body under `offload_bytes`) gets
+50,000 visits; over that it is abandoned and run again from the start on
+the worker pool, with the full budget and the pool's `503` when it is full.
+Converting the arguments follows the same rule, and runs on the pool
+whenever the check did; an output check over the inline budget waits for a
+worker thread, since the handler has already run.
+`multipleOf` is exact for an integer multiple (`1e20` is not a multiple of
+3) and, as jsonschema decides it, by the quotient for a float one (`0.5` is
+a multiple of `0.1`). `uniqueItems`, `const` and `enum` use JSON equality:
+`[1, 1.0]` repeats an item, and `false` is not `0` anywhere in a value.
 
 A tool whose guard denies the caller is left out of `tools/list` and answers a
 call exactly as a missing tool does (see Auth below). A handler that raises
@@ -122,46 +141,80 @@ included. A call that is itself malformed, such as `arguments` that is not an
 object, is still `-32602`, and so is any call to a tool the caller may not use,
 whatever its arguments. Validated JSON is then
 converted to what the signature declares — `date`, `Enum`, `set`, `tuple`,
-`Path`, dataclass, pydantic model — so the handler receives real objects, not
-strings and lists. A dataclass's `InitVar` fields are arguments too. A
-`set` argument in which more than 32 members share one Python hash is refused
-(Python's hash of an int is predictable, and such a set costs quadratic time
-to build). Types this library does not model (`uuid.UUID`, `Decimal`,
-`typing.Sequence`, generic dataclasses) publish an open schema `{}`, and the
-handler receives the JSON value as it came. Dict key types are not
-constrained or converted: `dict[Literal["a"], int]` accepts any key, and
-`int` and `Enum` keys arrive as `str`. A `float` parameter may receive an
-`int`. When a tool declares an `outputSchema`, its
-`structuredContent` is checked against it and a mismatch is an in-band
-`isError`; dataclass and pydantic return values are converted to dicts first.
+`Path`, dataclass, TypedDict, pydantic model — so the handler receives those
+objects rather than strings and lists, except where this says otherwise: a
+tool with `input_schema=` or `runner=` gets the JSON values, and so does a
+type this library does not model. A `Union` takes the first member the
+value matches (a member pydantic refuses passes it to the next), under the
+check's budget; a value no member takes is refused. A dataclass's `InitVar`
+fields are arguments too. A `set` argument in which more than 32 members
+share one Python hash is refused (Python's hash of an int is predictable,
+and such a set costs quadratic time to build); a set, frozenset or dict
+inside a pydantic model is built by pydantic, which this cap does not
+cover, and costs quadratic time there under such a flood. Types
+this library does not model (`uuid.UUID`, `Decimal`, `typing.Sequence`,
+generic dataclasses, pydantic's `HttpUrl` and other non-model classes)
+publish an open schema `{}`, and the handler receives the JSON value as it
+came. Dict key types are not constrained or converted:
+`dict[Literal["a"], int]` accepts any key, and `int` and `Enum` keys arrive
+as `str`. A `float` parameter may receive an `int`. When a tool declares an
+`outputSchema`, its `structuredContent` is checked against it and a
+mismatch is an in-band `isError` (naming up to five of the result's own
+unexpected keys); an `isError` result the handler returns is not held to
+it. Dataclass and pydantic return values are converted to dicts first.
 Defaults that are not JSON (dates, enums, paths) are rendered as strings.
 `Literal`, `Enum`, `tuple[int, str]`, `set[str]`, `dict[str, int]`, `NewType`,
 dates, paths, and pydantic models all map to the right schema, and the
 validator enforces what those schemas say — including the `minimum`,
-`const`, `format`, `pattern`, and `$ref` constraints pydantic emits (a
-`pattern` pydantic enforces itself is left to it, when the argument is
-converted), with nested `$defs`
-namespaced per parameter so two models' inner classes cannot collide. A
-TypedDict or dataclass that contains itself is published once in `$defs` and
-referred to by `$ref`. A conversion error is answered with a constant `isError` text
-(`Invalid arguments for tool <name>`); the validator's text stays in the
-server log. A Google- or
-NumPy-style `Args:` section in the docstring becomes per-parameter
-`description`s and is removed from the tool description the model reads.
+`const`, `format`, `pattern`, and `$ref` constraints pydantic emits, with
+nested `$defs` namespaced per parameter so two models' inner classes cannot
+collide. A TypedDict or dataclass that contains itself, or is used in more
+than one place, is published once in `$defs` and referred to by `$ref`. A
+conversion error is answered with a constant `isError` text (`Invalid
+arguments for tool <name>`); the validator's text stays in the server log.
+A Google- or NumPy-style `Args:` section in the docstring becomes
+per-parameter `description`s and is removed from the tool description the
+model reads.
+
+Constraints in an `Annotated[]` from pydantic or annotated-types are
+applied wherever this library derives the schema itself: on a parameter, a
+dataclass or TypedDict field, and through `Optional`, `Union`, `list`,
+`tuple`, `dict`, `NewType` and `type` aliases. `PositiveInt`,
+`NonNegativeInt`, `conint()`, `confloat()`, `constr()`, `conlist()`,
+`Field(ge=..., pattern=..., min_length=...)`, `Gt`/`Ge`/`Lt`/`Le`,
+`Interval`, `MultipleOf`, `MinLen`/`MaxLen`/`Len` and `StringConstraints`
+are published as `minimum`, `exclusiveMinimum`, `multipleOf`, `minLength`,
+`minItems`, `pattern` and so on, and enforced by the check. `Strict...`
+types are accepted and change nothing (JSON types are already checked
+strictly, except that a `float` parameter accepts an `int`), and so is
+`FiniteFloat` (JSON has no infinity or NaN). A `Field()`'s `description`
+and `title` and a `Doc()` are published; its `default`, `alias`,
+`examples`, `json_schema_extra` and `discriminator` are accepted and
+ignored. Metadata that would change validation in a way JSON Schema cannot
+say (`AfterValidator` and the other validators, `Predicate`, `Timezone`,
+`UUID4`'s version, `FilePath` and the path types, `Json[...]`,
+`Base64Str`, `WithJsonSchema`, `PlainSerializer`, `strip_whitespace`, a
+`max_digits`, a length on a dict) is a `TypeError` at registration naming
+the parameter (and field) and the `Annotated[]` form: move that parameter
+into a pydantic model, whose own validation then runs it. Inside a pydantic
+model, pydantic's own rules apply when the argument is converted, after the
+check of its published schema. Prompt and resource-template arguments are
+strings coerced by type (through `Annotated[]`); constraints on them are not
+applied.
 
 Registration is strict where silence would hurt: a duplicate name raises
 unless you pass `replace=True`, a name outside `[A-Za-z0-9_-]{1,64}` (the
 grammar LLM tool-calling APIs enforce) raises, positional-only parameters
 raise, and `*args`/`**kwargs` are left out of the schema. A pydantic
-`Field()` as a default, and pydantic or annotated-types constraints in an
-`Annotated[]` on a tool parameter (outside a pydantic model's own fields:
-`Annotated[str, Field(pattern=...)]`, `list[Annotated[int, Ge(0)]]`), raise
-`TypeError`: this library would drop them, so put the constraint in a
-pydantic model parameter, or give the tool an `input_schema=`. A `Field()`
-that only describes (no constraint) is accepted and ignored. A keyword bound
-with `functools.partial`, and `self` or an injected parameter, can never be
-passed by the client, even when `**kwargs` or an `input_schema=` leaves the
-schema open: such a call is answered "unexpected".
+`Field()` as a default raises `TypeError` (write `Annotated[int, Field(...)]`
+with a plain default). A keyword bound with `functools.partial` (on the
+handler itself, a partial of a partial, or behind `functools.wraps`), and
+`self` or an injected parameter, can never be passed by the client, even
+when `**kwargs` or an `input_schema=` leaves the schema open: such a call is
+answered "unexpected", a prompt does not list it, and a resource template
+variable of that name is a `TypeError` at registration. A callable object
+that forwards `**kwargs` to a partial it holds is opaque to this: its own
+signature is the one published.
 
 ### Images and other content
 

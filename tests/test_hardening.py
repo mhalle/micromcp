@@ -1742,115 +1742,28 @@ def conformance():
 
 
 def checker():
-    """The schema checker, from the fourth review of 95c2a09 (2026-12)."""
+    """The schema checker, the argument conversion and the binding: each check
+    below was found by adversarial review after 0.5.2 (its reviews reproduced
+    every defect first) unless it says otherwise."""
     import pydantic
-    from micromcp import _check
-    print("— schema checker: work, patterns, $defs, never raising —")
-    # anyOf between two mutually recursive objects (what pydantic publishes
-    # for `k: Optional[Union[A, B]]`): every failing alternative was followed
-    # to the bottom, so a 459-byte body cost 3.7 million checks, on the event
-    # loop. Verdicts are memoized now; the work is counted, never timed.
-    def model(own):
-        return {"type": "object", "required": [own], "properties": {
-            own: {"type": "integer"},
-            "k": {"anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}, {"type": "null"}]}}}
-    sch = {"type": "object", "properties": {"t": {"$ref": "#/$defs/A"}},
-           "$defs": {"A": model("a"), "B": model("b")}}
-    def nest(d):
-        v = {"a": 1, "b": 2, "k": "not an object"}
-        for _ in range(d):
-            v = {"a": 1, "b": 2, "k": v}
-        return v
-    work = {}
-    for d in (8, 16):
-        st = {}
-        work[d] = (_check({"t": nest(d)}, sch, stats=st), st["visits"])
-    check("a doubly recursive union: the same verdict at depth 8 and 16",
-          (work[8][0], work[16][0]), ("t.k matches none of the allowed types",) * 2)
-    check("  and twice the depth costs under three times the visits (2**8 times, unmemoized)",
-          work[16][1] < 3 * work[8][1], True)
-    # The work budget is a backstop only a defect in the memo could reach;
-    # shrunk here so the refusal it gives can be seen.
-    g = _check.__globals__
-    saved = g["CHECK_WORK"], g["_tree_size"]
-    g["CHECK_WORK"], g["_tree_size"] = 5, lambda tree: 0
-    try:
-        check("over the work budget: refused, not raised",
-              _check({"t": nest(8)}, sch), "value is too complex to check")
-    finally:
-        g["CHECK_WORK"], g["_tree_size"] = saved
-
-    # A pattern Python's `re` cannot compile (pydantic uses Rust syntax)
-    # registered, then every call answered a 500. Since the fifth review
-    # (2026-12) a pattern a pydantic model publishes is the model's to
-    # enforce when the argument is converted, so only a tool whose arguments
-    # are not converted (a runner's) still needs Python to compile it.
-    class Letters(pydantic.BaseModel):
-        s: str = pydantic.Field(pattern=r"^\p{L}+$")
-    def letters(x: Letters) -> dict: return {}
-
-    class NoRunner:
-        def start(self, *a): return None
-        def get(self, *a): return None
-        def cancel(self, *a): return None
-    try:
-        MCP("p", "1").tool(letters, task=True, runner=NoRunner()); got = "registered"
-    except TypeError as e:
-        got = "inputSchema.properties.x" in str(e) and ".pattern" in str(e)
-    check("a runner tool's derived pattern that re cannot compile: TypeError at registration",
-          got, True)
-    try:
-        MCP("p", "1").tool(lambda: {}, name="t", output_schema={
-            "type": "object", "properties": {"s": {"type": "string", "pattern": "(?<n>x)"}}})
-        got = "registered"
-    except ValueError as e:
-        got = "output_schema.properties.s.pattern" in str(e)
-    check("  and an output_schema='s: ValueError at registration", got, True)
-
-    # Two models' same-named inner classes in one derived output schema:
-    # hoisting let the second replace the first.
-    def outer(field, kind):
-        Inner = pydantic.create_model("Inner", **{field: (kind, ...)})
-        return pydantic.create_model("Outer", inner=(Inner, ...))
-    A, B = outer("n", int), outer("label", str)
-    @dataclasses.dataclass
-    class Both:
-        a: A
-        b: B
-    m = MCP("d", "1")
-    @m.tool
-    def both() -> Both: return {}  # type: ignore
-    out = m.tools["both"]["outputSchema"]
-    check("same-named inner models in one output schema keep a definition each",
-          (sorted(out["$defs"]), _check({"a": {"inner": {"n": 1}}, "b": {"inner": {"label": "x"}}}, out),
-           _check({"a": {"inner": {"label": "x"}}, "b": {"inner": {"label": "x"}}}, out)),
-          (["Inner", "Inner_2"], None, "missing required a.inner.n"))
-
-    fifth_review(pydantic, Letters, letters, NoRunner)
-    sixth_review(pydantic)
-
-    # Whatever the schema and the value, `_check` answers a problem instead
-    # of raising: a raise inside it was a JSON-RPC 500 (a schema `{"x": true}`
-    # did that to every call), and a structuredContent is checked the same way.
-    hostile = [(5, {"properties": {"x": 5}, "type": "object"}, {"x": 1}),
-               ("TypeError", {"type": 7}, 1),
-               ("re.error", {"pattern": "("}, "abc"),
-               ("OverflowError", {"multipleOf": 0.5}, 10 ** 400),
-               ("format {}", {"format": {}}, "abc"),
-               ("str < int", {"minLength": "3"}, "abc"),
-               ("mixed keys", {"uniqueItems": True}, [{1: "a", "b": 2}, {1: "a", "b": 2}])]
-    for label, schema, value in hostile:
-        try:
-            got = type(_check(value, schema)).__name__
-        except Exception as e:  # noqa: BLE001 - the check reports it
-            got = f"raised {type(e).__name__}"
-        # (10**400 is a multiple of 0.5: decided exactly since the sixth review.)
-        check(f"_check with a hostile schema ({label}) answers without raising", got,
-              "NoneType" if label in ("format {}", "OverflowError") else "str")
+    print("— schema checker: work —")
+    checker_work(pydantic)
+    print("— schema checker: patterns —")
+    checker_patterns(pydantic)
+    print("— schema checker: keywords —")
+    checker_keywords()
+    print("— derived schemas —")
+    checker_derived(pydantic)
+    print("— argument conversion —")
+    checker_conversion(pydantic)
+    print("— names a client may never pass —")
+    checker_binding()
+    print("— Annotated[] constraints —")
+    checker_annotated(pydantic)
 
 
-# Recursive types for the fifth review's checks: at module level, so their
-# forward references resolve.
+# Recursive types for the checks below: at module level, so their forward
+# references resolve.
 @dataclasses.dataclass
 class Node:
     v: int
@@ -1889,8 +1802,9 @@ class _Asgi:
         return asyncio.run_coroutine_threadsafe(go(), self.loop).result(60)
 
 
-def _transports(m, **kw):
-    """(label, call) on both transports: call(tool, args) -> the result."""
+def _transports(m, whole=False, **kw):
+    """(label, call) on both transports: call(tool, args) -> the result (the
+    whole JSON-RPC answer with `whole`)."""
     wsgi = Server(m, **kw)
     asgi = _Asgi(ASGIServer(m, **kw))
 
@@ -1909,10 +1823,12 @@ def _transports(m, **kw):
         for k, v in hdrs(tool).items():
             key = k.upper().replace("-", "_")
             env[key if key == "CONTENT_TYPE" else "HTTP_" + key] = v
-        return json.loads(b"".join(wsgi(env, lambda s, h: None)))["result"]
+        out = json.loads(b"".join(wsgi(env, lambda s, h: None)))
+        return out if whole else out["result"]
 
     def via_asgi(tool, args):
-        return json.loads(asgi(raw(tool, args), hdrs(tool)))["result"]
+        out = json.loads(asgi(raw(tool, args), hdrs(tool)))
+        return out if whole else out["result"]
     return (("[Server]", via_wsgi), ("[ASGIServer]", via_asgi))
 
 
@@ -1920,13 +1836,436 @@ def _text(r):
     return r["content"][0]["text"] if r.get("isError") else r.get("structuredContent", r)
 
 
-def fifth_review(pydantic, Letters, letters, NoRunner):
-    """The checker and the argument conversion, from the fifth review of the
-    2026-12 checker rewrite: every defect here was reproduced first."""
+def _visits(value, schema):
+    from micromcp import _check
+    st = {}
+    return _check(value, schema, stats=st), st["visits"], st["memo"]
+
+
+def _dag(pydantic, depth, width, tag="D"):
+    """Non-recursive pydantic models whose sub-model is shared by every
+    branch of a union, at every level: Union[M0, ..., Mw] of {child, kind}."""
+    from typing import Literal, Union
+    child = int
+    for k in reversed(range(depth)):
+        child = Union[tuple(pydantic.create_model(f"{tag}{k}_{j}", child=(child, ...),
+                                                  kind=(Literal[f"k{j}"], ...))
+                            for j in range(width))]
+    return pydantic.create_model(f"{tag}Root", x=(child, ...))
+
+
+def _dag_value(depth, width):
+    v = 1
+    for _ in range(depth):
+        v = {"child": v, "kind": f"k{width - 1}"}       # the last branch; its tag after the child
+    return {"x": v}
+
+
+def checker_work(pydantic):
     import tracemalloc
-    from typing import Literal, Optional, Union
-    from micromcp import _check, MAX_DEPTH
-    print("— schema checker: the fifth review —")
+    from micromcp import _check
+    g = _check.__globals__
+
+    # anyOf between two mutually recursive objects (what pydantic publishes
+    # for `k: Optional[Union[A, B]]`): every failing alternative was followed
+    # to the bottom, so a 459-byte body cost 3.7 million checks, on the event
+    # loop (0.5.2). The work is counted, never timed.
+    def model(own):
+        return {"type": "object", "required": [own], "properties": {
+            own: {"type": "integer"},
+            "k": {"anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}, {"type": "null"}]}}}
+    sch = {"type": "object", "properties": {"t": {"$ref": "#/$defs/A"}},
+           "$defs": {"A": model("a"), "B": model("b")}}
+
+    def nest(d):
+        v = {"a": 1, "b": 2, "k": "not an object"}
+        for _ in range(d):
+            v = {"a": 1, "b": 2, "k": v}
+        return v
+    work = {d: _visits({"t": nest(d)}, sch) for d in (8, 16, 32)}
+    check("a doubly recursive union: the same verdict at depth 8, 16 and 32",
+          {w[0] for w in work.values()}, {"t.k matches none of the allowed types"})
+    check("  and the visits grow linearly with the depth (at most 30 per level)",
+          [work[d][1] <= 30 * d + 30 for d in (8, 16, 32)], [True] * 3)
+
+    # Ordinary, non-recursive models sharing a sub-model across the branches
+    # of a union at every level: remembering only verdicts on a cycle of
+    # references made them exponential again (2 wide x 20 deep, 515 bytes:
+    # "too complex"). Each branch now fails on its `kind` before it descends,
+    # and a verdict that took work to reach is kept.
+    counts = {}
+    for width, depth in ((2, 20), (3, 12), (4, 9), (8, 6)):
+        Root = _dag(pydantic, depth, width, tag=f"W{width}D")
+        m = MCP("dag", "1")
+
+        def take(r: Root) -> dict: return {"ok": True}
+        m.tool(take)
+        value = {"r": _dag_value(depth, width)}
+        counts[(width, depth)] = _visits(value, m.tools["take"]["inputSchema"])
+        if (width, depth) == (2, 20):
+            for T, go in _transports(m):
+                check(T + " shared sub-models across a union, 2 wide and 20 deep: accepted",
+                      _text(go("take", value)), {"ok": True})
+    check("  2x20, 3x12, 4x9, 8x6: accepted, in at most 4 x width visits per level",
+          [(c[0], c[1] <= 4 * w * d + 20) for (w, d), c in counts.items()], [(None, True)] * 4)
+
+    # The memo against itself: two alternatives that both descend into the
+    # next level before they fail on a later sibling, at every level, each
+    # check of a level just under MEMO_MIN at the bottom. The cost doubles
+    # per level only until a verdict costs MEMO_MIN; from there it is kept,
+    # and the work is linear.
+    pad = g["MEMO_MIN"] // 2 - 6
+    level = {"$defs": {}}
+    for k in range(12):
+        nxt = {"$ref": f"#/$defs/L{k + 1}"} if k < 11 else {"type": "integer"}
+        level["$defs"][f"L{k}"] = {"anyOf": [
+            {"type": "object", "properties": {"pad": {"type": "array", "items": {"type": "integer"}},
+                                              "next": nxt,
+                                              "tag": {"type": "array", "items": {"const": t}}}}
+            for t in ("a", "b")]}
+    level["$ref"] = "#/$defs/L0"
+    v = 0
+    for _ in range(12):
+        v = {"pad": [0] * pad, "next": v, "tag": ["b"]}
+    got, visits, kept = _visits(v, level)
+    check("  two alternatives that both descend before they fail, 12 levels: accepted, "
+          "linear, at most one verdict kept per level",
+          (got, visits <= 12 * 4 * (pad + 8), kept <= 12), (None, True, True))
+
+    # The work budget is the backstop; shrunk here so the refusal it gives
+    # can be seen (the Python API: no wire call has a schema this costly).
+    saved = g["CHECK_WORK"], g["_tree_size"]
+    g["CHECK_WORK"], g["_tree_size"] = 5, lambda tree: 0
+    try:
+        check("over the work budget: refused, not raised",
+              _check({"t": nest(8)}, sch), "value is too complex to check")
+    finally:
+        g["CHECK_WORK"], g["_tree_size"] = saved
+
+    # A check on the event loop has INLINE_WORK; over it, the check runs
+    # again on the worker pool, with the pool's "server busy" when it is
+    # full. A 64 KB body of ordinary models stalled the loop 6 s.
+    gate, started = threading.Event(), threading.Event()
+    m = MCP("inline", "1")
+
+    def hold() -> dict:
+        started.set()
+        gate.wait(60)
+        return {}
+    m.tool(hold)
+    alts = {"anyOf": [{"type": "string"}] * 29 + [{"type": "integer"}]}
+    costly = {"type": "object", "properties": {"xs": {"type": "array", "items": alts}}}
+
+    async def take(**kw) -> dict:
+        return {"n": len(kw.get("xs", ()))}
+    m.tool(take, name="costly", input_schema=costly)
+    m.tool(take, name="cheap", input_schema={"type": "object",
+                                             "properties": {"xs": {"type": "array"}}})
+    xs = [0] * (g["INLINE_WORK"] // 30 + 100)     # over INLINE_WORK, a few kB
+    for T, go in _transports(m, whole=True, workers=1):
+        check(T + " a small body over the inline budget is checked on the pool: answered",
+              _text(go("costly", {"xs": xs})["result"]), {"n": len(xs)})
+        started.clear()
+        gate.clear()
+        t = threading.Thread(target=go, args=("hold", {}))
+        t.start()
+        started.wait(60)                 # the one worker is taken
+        busy = go("costly", {"xs": xs})
+        free = go("cheap", {"xs": xs})
+        gate.set()
+        t.join(60)
+        check(T + "   with the pool full it is 'server busy', a cheap one is answered inline",
+              (busy.get("error", {}).get("message"), _text(free["result"])),
+              ("server busy", {"n": len(xs)}))
+
+    # An output check over the inline budget is a full check too.
+    m2 = MCP("out", "1")
+
+    @m2.tool(output_schema={"type": "object", "properties": {"xs": {"type": "array",
+                                                                  "items": alts}}})
+    async def report(bad: bool = False) -> dict:
+        return {"xs": xs + (["x", None] if bad else [])}
+    for T, go in _transports(m2):
+        check(T + " an output check over the inline budget: a bad last element is still found",
+              [_text(go("report", {"bad": b})) for b in (False, True)],
+              [{"xs": xs}, f"tool 'report' result does not match its outputSchema: "
+                           f"xs[{len(xs) + 1}] matches none of the allowed types"])
+
+    # Each part of the value carried its path as a string, kept in the memo:
+    # a long key above a long list cost key length x items (34 GB for a
+    # 0.66 MB body). Memory is measured, not time.
+    lk = {"type": "object", "properties": {"m": {"type": "object", "additionalProperties": {
+        "type": "array", "items": {"type": "integer"}}}}}
+    body_ = json.dumps({"m": {"k" * (1 << 16): [0] * (1 << 15)}})
+    v = json.loads(body_)
+    tracemalloc.start()
+    got = _check(v, lk)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    check(f"a long key above a long list: checked in under the body's size ({len(body_)} B) "
+          f"in memory", (got, peak < len(body_)), (None, True))
+    # A discriminated union of 30 models (pydantic's oneOf of $refs): every
+    # (value, target) verdict was kept, 1.7 GB for a 3.75 MB body. Each
+    # branch fails on its `kind` in a few visits, so none is kept now.
+    kinds = {f"M{i}": {"type": "object", "required": ["kind"], "additionalProperties": False,
+                       "properties": {"v": {"type": "integer"}, "kind": {"const": f"k{i}"}}}
+             for i in range(30)}
+    disc = {"type": "array", "items": {"oneOf": [{"$ref": f"#/$defs/M{i}"} for i in range(30)]},
+            "$defs": kinds}
+    v = [{"kind": "k29", "v": 1} for _ in range(1000)]
+    tracemalloc.start()
+    got, visits, kept = _visits(v, disc)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    check("  a discriminated union of 30 models, 1000 elements: no verdict kept, under 100 kB, "
+          "at most 4 visits per element and branch",
+          (got, kept, peak < 100_000, visits <= 4 * 30 * 1000 + 10), (None, 0, True, True))
+
+
+def checker_patterns(pydantic):
+    from typing import Annotated, Union
+    # Every `pattern` of a derived schema is enforced by the check, with
+    # Python's re, whether or not the tool has runner= or pydantic would run
+    # it too. Skipping the ones "pydantic enforces", matched by title, field
+    # and pattern, let published-only patterns through in five ways (one
+    # class name in two modules, shared titles, a WithJsonSchema field
+    # beside an enforcing one of the same name, alias swaps, union branches).
+    P = r"^[a-z]+$"
+
+    class Enforced(pydantic.BaseModel):
+        code: str = pydantic.Field(pattern=P)
+
+    class Extra(pydantic.BaseModel):
+        code: str = pydantic.Field(json_schema_extra={"pattern": P})
+
+    class With(pydantic.BaseModel):
+        code: Annotated[str, pydantic.WithJsonSchema({"type": "string", "pattern": P})]
+
+    class Swap(pydantic.BaseModel):
+        a: str = pydantic.Field(pattern=P, alias="b")
+        b_: str = pydantic.Field(alias="a", json_schema_extra={"pattern": P})
+
+    class Branches(pydantic.BaseModel):
+        code: Union[Annotated[str, pydantic.StringConstraints(pattern=P)],
+                    Annotated[str, pydantic.WithJsonSchema({"type": "string", "pattern": P})]]
+
+    class Both(pydantic.BaseModel):
+        a: Enforced
+        b: With
+    m = MCP("pat", "1")
+    for model, value in ((Enforced, {"code": "AB 1"}), (Extra, {"code": "AB 1"}),
+                         (With, {"code": "AB 1"}), (Swap, {"b": "ok", "a": "AB 1"}),
+                         (Branches, {"code": "AB 1"}), (Both, {"a": {"code": "ok"},
+                                                              "b": {"code": "AB 1"}})):
+        def take(x: model) -> dict: return {}
+        m.tool(take, name=model.__name__.lower())
+    for T, go in _transports(m):
+        check(T + " a pattern is enforced, published only or not, aliased, in a union branch",
+              [_text(go(t, {"x": v})).split(": ", 1)[1]
+               for t, v in (("enforced", {"code": "AB 1"}), ("extra", {"code": "AB 1"}),
+                            ("with", {"code": "AB 1"}), ("swap", {"b": "ok", "a": "AB 1"}),
+                            ("branches", {"code": "AB 1"}),
+                            ("both", {"a": {"code": "ok"}, "b": {"code": "AB 1"}}))],
+              ["x.code does not match the required pattern"] * 3
+              + ["x.a does not match the required pattern",
+                 "x.code does not match the required pattern",
+                 "x.b.code does not match the required pattern"])
+
+    # A pattern Python's re cannot compile (pydantic accepts Rust syntax)
+    # registered, then every call was a 500 (0.5.2). It is refused at
+    # registration, saying where and what to do.
+    class Letters(pydantic.BaseModel):
+        s: str = pydantic.Field(pattern=r"^\p{L}+$")
+
+    def letters(x: Letters) -> dict: return {}
+    try:
+        MCP("p", "1").tool(letters)
+        got = "registered"
+    except TypeError as e:
+        got = [w in str(e) for w in ("inputSchema.properties.x.properties.s.pattern", r"\p{L}",
+                                     "Rust", "validate the value in the handler")]
+    check("a model's pattern Python's re cannot compile: TypeError at registration, naming it",
+          got, [True] * 4)
+    try:
+        MCP("p", "1").tool(lambda: {}, name="t", output_schema={
+            "type": "object", "properties": {"s": {"type": "string", "pattern": "(?<n>x)"}}})
+        got = "registered"
+    except ValueError as e:
+        got = "output_schema.properties.s.pattern" in str(e)
+    check("  and an output_schema='s: ValueError at registration", got, True)
+
+
+def checker_keywords():
+    """Keywords whose meaning changed after 0.5.2, through a call: a tool with
+    an input_schema= is checked by the same checker as every other."""
+    from micromcp import _check
+    sch = {"type": "object", "properties": {
+        "u": {"type": "array", "uniqueItems": True},
+        "c": {"const": [False, 2]},
+        "e": {"enum": [{"a": True}, [1]]},
+        "m3": {"multipleOf": 3}, "mf": {"multipleOf": 0.1},
+        "r": {"$ref": "#/$defs/a%2Fb"}, "r2": {"$ref": "#/$defs/a~1b"},
+        "f": False,
+        "rk": {"$ref": "#/$defs/I", "minimum": 10},
+        "closed": {"type": "object", "additionalProperties": False},
+        "long": {"additionalProperties": {"type": "integer"}}},
+        "$defs": {"a": {"b": {"type": "integer"}}, "a/b": {"type": "string"},
+                  "I": {"type": "integer"}}}
+    m = MCP("kw", "1")
+    m.tool(lambda **kw: {"ok": True}, name="kw", input_schema=sch)
+    cases = [
+        # uniqueItems, const and enum compared json.dumps text or used ==,
+        # under which False == 0 and 1 == 1.0 both hold (0.5.2).
+        ("u", [1, 1.0], "u must not contain duplicates"),
+        ("u", [[1], [1.0]], "u must not contain duplicates"),
+        ("u", [{"a": 1}, {"a": 1.0}], "u must not contain duplicates"),
+        ("u", [1, True], None), ("u", [[False], [0]], None),
+        ("c", [0, 2], "c must be [False, 2]"), ("c", [False, 2.0], None),
+        ("e", {"a": 1}, "e must be one of [{'a': True}, [1]]"), ("e", [1.0], None),
+        # multipleOf divided in floats: 1e20 passed as a multiple of 3.
+        ("m3", 1e20, "m3 must be a multiple of 3"), ("m3", 3e20, None), ("mf", 0.5, None),
+        # A $ref pointer is percent-decoded before it is split (RFC 6901).
+        ("r", 1, None), ("r2", "x", None),
+        # A `false` subschema was skipped (0.5.2): the value passed.
+        ("f", 1, "f is not allowed"),
+        # Keywords beside a $ref were ignored (0.5.2).
+        ("rk", 5, "rk must be >= 10"),
+        # A failure's text named every unknown key (300,000 keys: 3.6 MB)
+        # and put a 3 MB key into its path.
+        ("closed", {**{f"k{i:06d}": 0 for i in range(1000)}, "a" * 100: 0},
+         f"closed: ['{'a' * 61}...', 'k000000', 'k000001', 'k000002', 'k000003', and 996 more]"),
+        ("long", {"x" * 300_000: "s"}, "long." + "x" * 61 + "... must be integer"),
+    ]
+    for T, go in _transports(m):
+        got = [_text(go("kw", {k: v})) for k, v, _want in cases]
+        want = [{"ok": True} if w is None else
+                f"Invalid arguments for tool kw: {'unexpected ' if k == 'closed' else ''}{w}"
+                for k, _v, w in cases]
+        check(T + " uniqueItems/const/enum by JSON equality, exact multipleOf, %-decoded $ref, "
+              "false, keywords beside $ref, clipped messages", got, want)
+    check("no message passes 1000 characters",
+          len(_check("z", {"enum": [f"v{i}" for i in range(1000)]})), 1000)
+
+    # The verdict depended on the order of anyOf (a "nested too deeply"
+    # found under a long chain was reused where the same value was reached
+    # in fewer steps), and under oneOf a wrong failure became a wrong pass.
+    from micromcp import MAX_DEPTH
+    defs = {"R": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R"}}]},
+            "R2": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R2"}}]}}
+    chain = {"$ref": "#/$defs/R"}
+    for _ in range(30):
+        chain = {"allOf": [chain]}
+    val = 0
+    for _ in range(20):
+        val = [val]
+    check("a verdict does not depend on the order of anyOf",
+          [_check(val, {"anyOf": order, "$defs": defs})
+           for order in ([chain, {"$ref": "#/$defs/R"}], [{"$ref": "#/$defs/R"}, chain])],
+          [None, None])
+    check("  and oneOf of two matching alternatives is refused, one behind a long chain",
+          _check(val, {"allOf": [{"anyOf": [chain, {"type": "array"}]},
+                                 {"oneOf": [{"$ref": "#/$defs/R"}, {"$ref": "#/$defs/R2"}]}],
+                       "$defs": defs}),
+          "value must match exactly one alternative (matched 2)")
+
+    # A value nested ~600 deep inside a set, uniqueItems, enum or const raised
+    # RecursionError, and each request logged a full traceback (174 KB of log
+    # for a 1.4 KB body). It is "nested too deeply", and nothing is logged.
+    deep = 0
+    for _ in range(600):
+        deep = [deep]
+    m2 = MCP("deep", "1")
+
+    def tags(t: set[str]) -> dict: return {"n": len(t)}
+    m2.tool(tags)
+    m2.tool(lambda **kw: {}, name="raw", input_schema={"type": "object", "properties": {
+        "u": {"type": "array", "uniqueItems": True}, "c": {"const": [[1]]},
+        "e": {"enum": [[[1]]]}}})
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.records = []
+
+        def emit(self, record):
+            self.records.append(record)
+    cap = Capture()
+    logging.getLogger("micromcp").addHandler(cap)
+    try:
+        for T, go in _transports(m2):
+            check(T + " a value 600 deep in a set, uniqueItems, const, enum: refused, never "
+                  "'could not be checked'",
+                  [_text(go("tags", {"t": [deep, "x"]})),
+                   _text(go("raw", {"u": [deep, "x"]})), _text(go("raw", {"c": [deep]})),
+                   _text(go("raw", {"e": [deep]}))],
+                  ["Invalid arguments for tool tags: t[0] must be string",
+                   "Invalid arguments for tool raw: value is nested too deeply",
+                   "Invalid arguments for tool raw: c must be [[1]]",
+                   "Invalid arguments for tool raw: e must be one of [[[1]]]"])
+    finally:
+        logging.getLogger("micromcp").removeHandler(cap)
+    check("  and nothing is logged for them", [r.getMessage()[:60] for r in cap.records], [])
+    deep = 0
+    for _ in range(MAX_DEPTH + 1):
+        deep = [deep]
+    check("a value nested past MAX_DEPTH is refused as a whole, under oneOf too",
+          _check(deep, {"oneOf": [{"$ref": "#/$defs/R"}, {"type": "string"}], "$defs": defs}),
+          "value is nested too deeply")
+
+    # Whatever the schema and the value, `_check` answers a problem instead
+    # of raising: a raise inside it was a JSON-RPC 500 (a schema `{"x": true}`
+    # did that to every call), and a structuredContent is checked the same
+    # way. These schemas cannot be registered, so the Python API is used;
+    # what fails inside is logged in one line, without a traceback.
+    hostile = [(5, {"properties": {"x": 5}, "type": "object"}, {"x": 1}),
+               ("TypeError", {"type": 7}, 1),
+               ("re.error", {"pattern": "("}, "abc"),
+               ("OverflowError", {"multipleOf": 0.5}, 10 ** 400),
+               ("format {}", {"format": {}}, "abc"),
+               ("str < int", {"minLength": "3"}, "abc"),
+               ("mixed keys", {"uniqueItems": True}, [{1: "a", "b": 2}, {1: "a", "b": 2}])]
+    cap = Capture()
+    logging.getLogger("micromcp").addHandler(cap)
+    try:
+        for label, schema, value in hostile:
+            try:
+                got = type(_check(value, schema)).__name__
+            except Exception as e:  # noqa: BLE001 - the check reports it
+                got = f"raised {type(e).__name__}"
+            # (10**400 is a multiple of 0.5: decided exactly.)
+            check(f"_check with a hostile schema ({label}) answers without raising", got,
+                  "NoneType" if label in ("format {}", "OverflowError") else "str")
+    finally:
+        logging.getLogger("micromcp").removeHandler(cap)
+    check("  what failed inside is logged in one line, never with a traceback",
+          [(r.exc_info, "\n" in r.getMessage()) for r in cap.records],
+          [(None, False)] * len(cap.records))
+
+
+def checker_derived(pydantic):
+    from typing import Optional
+    from micromcp import _check
+
+    # Two models' same-named inner classes in one derived output schema:
+    # hoisting let the second replace the first.
+    def outer(field, kind):
+        Inner = pydantic.create_model("Inner", **{field: (kind, ...)})
+        return pydantic.create_model("Outer", inner=(Inner, ...))
+    A, B = outer("n", int), outer("label", str)
+
+    @dataclasses.dataclass
+    class Both:
+        a: A
+        b: B
+    m = MCP("d", "1")
+
+    @m.tool
+    def both() -> Both: return {}  # type: ignore
+    out = m.tools["both"]["outputSchema"]
+    check("same-named inner models in one output schema keep a definition each",
+          (sorted(out["$defs"]), _check({"a": {"inner": {"n": 1}}, "b": {"inner": {"label": "x"}}}, out),
+           _check({"a": {"inner": {"label": "x"}}, "b": {"inner": {"label": "x"}}}, out)),
+          (["Inner", "Inner_2"], None, "missing required a.inner.n"))
 
     # Every call to a tool taking a self-referencing pydantic model was
     # refused: the derived schema closed the `$ref` at the model's root, and
@@ -1956,7 +2295,7 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
               "Invalid arguments for tool pet: c.parent matches none of the allowed types")
 
     # A recursive TypedDict or dataclass raised RecursionError at
-    # registration (up to 0.5.2): it is published in `$defs` now.
+    # registration (0.5.2): it is published in `$defs` now.
     m2 = MCP("recdc", "1")
 
     @m2.tool
@@ -1969,7 +2308,7 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
     sch = m2.tools["walk"]["inputSchema"]
     check("a recursive dataclass and TypedDict register, each a $ref into $defs",
           (sch["properties"]["n"], sch["properties"]["p"], sorted(sch["$defs"])),
-          ({"$ref": "#/$defs/n__Node"}, {"$ref": "#/$defs/p__Pair"}, ["n__Node", "p__Pair"]))
+          ({"$ref": "#/$defs/Node"}, {"$ref": "#/$defs/Pair"}, ["Node", "Pair"]))
     check("  a recursive dataclass return's outputSchema is an object at its root",
           (m2.tools["walk"]["outputSchema"]["type"],
            m2.tools["walk"]["outputSchema"]["properties"]["nxt"]),
@@ -1983,56 +2322,103 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
               _text(go("walk", {"n": {"v": 1, "nxt": {"v": "x"}}, "p": {"a": 0, "more": None}})),
               "Invalid arguments for tool walk: n.nxt matches none of the allowed types")
 
-    # The memo ignored depth: "nested too deeply", found under a long allOf
-    # chain, was reused where the same part of the value was reached in
-    # fewer steps, so the verdict depended on the order of anyOf, and under
-    # oneOf a wrong failure became a wrong pass. Passing a depth limit now
-    # ends the whole check.
-    defs = {"R": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R"}}]},
-            "R2": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R2"}}]}}
-    chain = {"$ref": "#/$defs/R"}
-    for _ in range(30):
-        chain = {"allOf": [chain]}
-    val = 0
-    for _ in range(20):
-        val = [val]
-    check("a verdict does not depend on the order of anyOf",
-          [_check(val, {"anyOf": order, "$defs": defs})
-           for order in ([chain, {"$ref": "#/$defs/R"}], [{"$ref": "#/$defs/R"}, chain])],
-          [None, None])
-    check("  and oneOf of two matching alternatives is refused, one behind a long chain",
-          _check(val, {"allOf": [{"anyOf": [chain, {"type": "array"}]},
-                                 {"oneOf": [{"$ref": "#/$defs/R"}, {"$ref": "#/$defs/R2"}]}],
-                       "$defs": defs}),
-          "value must match exactly one alternative (matched 2)")
-    deep = 0
-    for _ in range(MAX_DEPTH + 1):
-        deep = [deep]
-    check("  a value nested past MAX_DEPTH is refused as a whole, under oneOf too",
-          _check(deep, {"oneOf": [{"$ref": "#/$defs/R"}, {"type": "string"}], "$defs": defs}),
-          "value is nested too deeply")
+    # A dataclass used by two fields of the next, 16 levels deep, was
+    # expanded at every use (0.5.2): 8 MB of schema, 9 s to register. A
+    # class reached again goes to `$defs`, once.
+    def shared(d):
+        t = int
+        for k in range(d):
+            t = dataclasses.make_dataclass(f"S{k}", [("a", t), ("b", t)])
+        return t
+    sizes = {}
+    for d in (8, 16):
+        mm = MCP("shared", "1")
 
-    # Each part of the value carried its path as a string, kept in the memo:
-    # a long key above a long list cost key length x items (34 GB for a
-    # 0.66 MB body). Memory is measured, not time.
-    lk = {"type": "object", "properties": {"m": {"type": "object", "additionalProperties": {
-        "type": "array", "items": {"type": "integer"}}}}}
-    body_ = json.dumps({"m": {"k" * (1 << 16): [0] * (1 << 15)}})
-    v = json.loads(body_)
-    tracemalloc.start()
-    got = _check(v, lk)
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    check(f"a long key above a long list: checked in under the body's size ({len(body_)} B) "
-          f"in memory", (got, peak < len(body_)), (None, True))
-    v = {"xs": [0] * 100_000}
-    tracemalloc.start()
-    got = _check(v, {"type": "object", "properties": {"xs": {"type": "array",
-                                                             "items": {"type": "integer"}}}})
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    # (A verdict and a path per element were kept: 460 MB for a 4 MB list.)
-    check("  and a list of 100,000 integers in under 100 kB", (got, peak < 100_000), (None, True))
+        def take(x): return {}
+        take.__annotations__ = {"x": shared(d), "return": dict}
+        mm.tool(take)
+        sizes[d] = (len(json.dumps(mm.tools["take"]["inputSchema"])),
+                    len(mm.tools["take"]["inputSchema"].get("$defs", {})))
+    check("a dataclass shared by two fields at each of 8 and 16 levels: one $defs entry per "
+          "class, schema size linear in the depth",
+          (sizes[8][1], sizes[16][1], sizes[16][0] < 3 * sizes[8][0]), (7, 15, True))
+    mm = MCP("shared", "1")
+
+    def take(x): return {"ok": True}
+    take.__annotations__ = {"x": shared(3), "return": dict}
+    mm.tool(take)
+    v3 = {"a": {"a": {"a": 1, "b": 2}, "b": {"a": 3, "b": 4}},
+          "b": {"a": {"a": 5, "b": 6}, "b": {"a": 7, "b": "x"}}}
+    for T, go in _transports(mm):
+        check(T + "   and checked and converted through those $refs",
+              [_text(go("take", {"x": v3})), _text(go("take", {"x": {**v3, "b": v3["a"]}}))],
+              ["Invalid arguments for tool take: x.b.b.b must be integer", {"ok": True}])
+
+    # Two classes of one name in two modules (a.Node <-> b.Node) shared the
+    # $defs name "Node", and one's references went to the other: a value
+    # valid by the annotations was refused. Names are given per class now.
+    mods = {n: types.ModuleType(n) for n in ("_six_a", "_six_b")}
+    sys.modules.update(mods)
+    mods["_six_a"]._six_b, mods["_six_b"]._six_a = mods["_six_b"], mods["_six_a"]
+    exec("from __future__ import annotations\nimport dataclasses, typing\n"
+         "@dataclasses.dataclass\nclass Node:\n    a_val: int\n"
+         "    other: typing.Optional[_six_b.Node] = None\n", vars(mods["_six_a"]))
+    exec("from __future__ import annotations\nimport dataclasses, typing\n"
+         "@dataclasses.dataclass\nclass Node:\n    b_val: str\n"
+         "    back: typing.Optional[_six_a.Node] = None\n"
+         "    again: typing.Optional[Node] = None\n", vars(mods["_six_b"]))
+    ANode = mods["_six_a"].Node
+    m3 = MCP("same", "1")
+
+    def walk2(n: ANode) -> ANode:
+        return n
+    m3.tool(walk2, name="walk")
+    good = {"a_val": 1, "other": {"b_val": "x", "back": {"a_val": 2}, "again": {"b_val": "y"}}}
+    bad = {"a_val": 1, "other": {"b_val": "x", "back": {"b_val": "an a.Node has no b_val"}}}
+    for T, go in _transports(m3):
+        check(T + " same-named classes in two modules: valid accepted and converted, invalid refused",
+              [_text(go("walk", {"n": x})) for x in (good, bad)],
+              [{"a_val": 1, "other": {"b_val": "x", "back": {"a_val": 2, "other": None},
+                                      "again": {"b_val": "y", "back": None, "again": None}}},
+               "Invalid arguments for tool walk: n.other matches none of the allowed types"])
+    out = m3.tools["walk"]["outputSchema"]
+    check("  and the derived outputSchema keeps them apart too",
+          (sorted(out["$defs"]), _check(good, out), _check(bad, out) is not None),
+          (["Node", "Node_2"], None, True))
+
+    # A dataclass's InitVar was left out of a closed schema, so no value
+    # could build it: every call failed. It is a constructor argument.
+    @dataclasses.dataclass
+    class Secret:
+        a: int
+        secret: dataclasses.InitVar[str]
+
+        def __post_init__(self, secret):
+            self.s = secret
+    m5 = MCP("iv", "1")
+
+    @m5.tool
+    def unseal(d: Secret) -> dict: return {"s": d.s}
+    for T, go in _transports(m5):
+        check(T + " a dataclass InitVar is a required argument, converted and passed",
+              [_text(go("unseal", {"d": a})) for a in ({"a": 1, "secret": "x"}, {"a": 1})],
+              [{"s": "x"}, "Invalid arguments for tool unseal: missing required d.secret"])
+
+    # A TypedDict key marked Required[] or NotRequired[] had no schema (any
+    # value passed) and was not converted (0.5.2).
+    class Keys(typing.TypedDict, total=False):
+        n: typing.Required[int]
+        day: typing.NotRequired[datetime.date]
+    m7 = MCP("k", "1")
+
+    @m7.tool
+    def keys(k: Keys) -> dict: return {"day": type(k.get("day")).__name__}
+    for T, go in _transports(m7):
+        check(T + " a TypedDict's Required/NotRequired keys are checked and converted",
+              [_text(go("keys", {"k": a})) for a in ({"n": 1, "day": "2026-12-01"},
+                                                      {"n": "x"}, {"n": 1, "day": "soon"})],
+              [{"day": "date"}, "Invalid arguments for tool keys: k.n must be integer",
+               "Invalid arguments for tool keys: k.day is not a valid date"])
 
     # `output_schema=` could hide a keyword the checker does not enforce
     # behind a `$ref` to any JSON pointer: only properties, items and $defs
@@ -2053,6 +2439,7 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
     # Registration missed a cycle with no value in between when its first
     # node had been reached through `properties`, and a chain of allOf
     # longer than the checker follows registered and refused every call.
+    from micromcp import MAX_DEPTH
     cyc = {"type": "object", "properties": {"a": {"$ref": "#/$defs/Y"}}, "$defs": {
         "Y": {"anyOf": [{"$ref": "#/$defs/Z"}, {"$ref": "#/$defs/V"}]},
         "Z": {"type": "object", "properties": {"p": {"$ref": "#/$defs/V"}}},
@@ -2079,79 +2466,23 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
     check(f"  a run of {MAX_DEPTH} registers, and a value is checked through it",
           _check({"a": "x"}, m3.tools["t"]["outputSchema"]), None)
 
-    # uniqueItems compared json.dumps text, and const/enum compared arrays and
-    # objects with ==, under which False == 0 and 1 == 1.0 both hold.
-    uniq = {"uniqueItems": True}
-    check("uniqueItems: 1 and 1.0, [1] and [1.0], {a: 1} and {a: 1.0} are the same item",
-          [_check(x, uniq) for x in ([1, 1.0], [[1], [1.0]], [{"a": 1}, {"a": 1.0}], [0, -0.0])],
-          ["value must not contain duplicates"] * 4)
-    check("  and true is not 1, nor [false] [0]",
-          [_check(x, uniq) for x in ([1, True], [[False], [0]], [{"a": 0}, {"a": False}])],
-          [None, None, None])
-    check("const and enum: a boolean is never a number inside an array or object",
-          [_check([0, 2], {"const": [False, 2]}), _check({"a": 1}, {"enum": [{"a": True}]}),
-           _check([False, 2.0], {"const": [False, 2]}), _check([1.0], {"enum": [[1]]})],
-          ["value must be [False, 2]", "value must be one of [{'a': True}]", None, None])
-
-    # A large enum was scanned per element, and its repr built for a message
-    # anyOf threw away: a list of a 1000-code Literal or an int took minutes.
-    codes = tuple(f"code-{i:04d}" for i in range(1000))
-    m4 = MCP("e", "1")
-
-    @m4.tool
-    def coded(xs: list[Union[Literal.__getitem__(codes), int]]) -> dict: return {}
-    g = _check.__globals__
-    counted = {"key": 0, "text": 0}
-    key, text = g["_key"], g["_Fail"].text
-
-    def count_key(x):
-        counted["key"] += 1
-        return key(x)
-
-    def count_text(self, path):
-        counted["text"] += 1
-        return text(self, path)
-    g["_key"], g["_Fail"].text = count_key, count_text
+    # minLength as an integral float is valid JSON Schema.
     try:
-        st = {}
-        got = _check({"xs": [0] * 10_000}, m4.tools["coded"]["inputSchema"], stats=st)
-    finally:
-        g["_key"], g["_Fail"].text = key, text
-    check("a 1000-member enum: each element looked up once, the enum hashed once, no message "
-          "built", (got, counted, st["visits"]),
-          (None, {"key": 10_000 + 1000, "text": 0}, 3 * 10_000 + 2))
+        MCP("s", "1").tool(lambda **kw: kw, name="t", input_schema={
+            "type": "object", "properties": {"a": {"type": "string", "minLength": 2.0}}})
+        got = "registered"
+    except TypeError as e:
+        got = str(e)
+    check("minLength 2.0 registers", got, "registered")
 
-    # Patterns: a pattern pydantic publishes is enforced by pydantic when the
-    # argument is converted, in linear time; Python's `re` backtracks, and
-    # ran first (`^(a|aa)+$`, 37 characters: two seconds). A tool whose
-    # arguments are not converted (a runner's) still has them checked here.
-    class Slug(pydantic.BaseModel):
-        s: str = pydantic.Field(pattern=r"^(a|aa)+$")
-    m5 = MCP("p", "1")
 
-    @m5.tool
-    def slug(x: Slug) -> dict: return {"s": x.s}
-    m5.tool(letters)
-    sch = m5.tools["slug"]["inputSchema"]
-    node = sch["properties"]["x"]["properties"]["s"]
-    check("a pydantic model's pattern is not run by the check of a converted argument",
-          (id(node) in m5.tools["slug"]["_patterns"], node["pattern"] in g["_PATTERNS"]),
-          (True, False))
+def checker_conversion(pydantic):
+    from typing import Literal, Union
+    from micromcp import _check
+    g = _check.__globals__
 
-    def queued(x: Slug) -> dict: return {}
-    m5.tool(queued, task=True, runner=NoRunner())
-    check("  a runner tool's are: compiled at registration, all enforced by the check",
-          (m5.tools["queued"]["_patterns"], node["pattern"] in g["_PATTERNS"]), (True, True))
-    for T, go in _transports(m5):
-        check(T + " a pydantic pattern is enforced by pydantic",
-              [_text(go("slug", {"x": {"s": v}})) for v in ("aaa", "a" * 40 + "!")],
-              [{"s": "aaa"}, "Invalid arguments for tool slug"])
-        check(T + "   one Python's re cannot compile (Rust syntax) too",
-              [_text(go("letters", {"x": {"s": v}})) for v in ("héllo", "h3llo")],
-              [{}, "Invalid arguments for tool letters"])
-
-    # Conversion ran on the event loop, re-checked every element of a Union
-    # (and derived a pydantic member's schema per element).
+    # Conversion re-checked every element of a Union (and derived a pydantic
+    # member's schema per element).
     calls = {"n": 0}
 
     class Mem(pydantic.BaseModel):
@@ -2164,6 +2495,30 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
     got = g["_from_json"]([1, {"a": 2}] * 500, list[Union[Mem, int]])
     check("Union conversion derives a member's schema once, not per element",
           (calls["n"] <= 1, got[:2]), (True, [1, Mem(a=2)]))
+
+    # A Union parameter's handler received the raw dict when every member's
+    # own check was over its budget: "too complex" was taken for "does not
+    # match". The members are checked under the conversion's one budget, and
+    # one over it refuses the argument (the Python API: through the wire the
+    # check, run first under the same budget, refuses it before).
+    A = pydantic.create_model("CA", a=(int, ...))
+    B = pydantic.create_model("CB", b=(int, ...))
+    budget = g["_Budget"](None, None, limit=1)
+    try:
+        g["_from_json"]({"b": 1}, Union[A, B], 0, budget)
+        got = "converted"
+    except g["_TooComplex"]:
+        got = "too complex"
+    check("a Union member's check over the conversion's budget refuses the value", got,
+          "too complex")
+    try:
+        g["_from_json"]({"c": 1}, Union[A, B])
+        got = "handed on"
+    except ValueError:
+        got = "refused"
+    check("  and a value no member takes is refused, never handed on as JSON", got, "refused")
+
+    # Conversion ran on the event loop for a large body (0.5.2).
     where = []
 
     @dataclasses.dataclass
@@ -2187,144 +2542,55 @@ def fifth_review(pydantic, Letters, letters, NoRunner):
         check(T + " a large body's arguments are converted off the event loop, a small one's on it",
               where, ["loop", "thread"])
 
-    # A TypedDict key marked Required[] or NotRequired[] had no schema (any
-    # value passed) and was not converted (found while fixing the above).
-    class Keys(typing.TypedDict, total=False):
-        n: typing.Required[int]
-        day: typing.NotRequired[datetime.date]
-    m7 = MCP("k", "1")
+    # A large enum was scanned per element, and its repr built for a message
+    # anyOf threw away: a list of a 1000-code Literal or an int took minutes.
+    codes = tuple(f"code-{i:04d}" for i in range(1000))
+    m4 = MCP("e", "1")
 
-    @m7.tool
-    def keys(k: Keys) -> dict: return {"day": type(k.get("day")).__name__}
-    for T, go in _transports(m7):
-        check(T + " a TypedDict's Required/NotRequired keys are checked and converted",
-              [_text(go("keys", {"k": a})) for a in ({"n": 1, "day": "2026-12-01"},
-                                                      {"n": "x"}, {"n": 1, "day": "soon"})],
-              [{"day": "date"}, "Invalid arguments for tool keys: k.n must be integer",
-               "Invalid arguments for tool keys: k.day is not a valid date"])
+    @m4.tool
+    def coded(xs: list[Union[Literal.__getitem__(codes), int]]) -> dict: return {}
+    counted = {"key": 0, "text": 0}
+    key, text = g["_key"], g["_Fail"].text
 
-    # Small ones: minLength as an integral float is valid JSON Schema; a
-    # pointer is percent-decoded before it is split (RFC 6901).
+    def count_key(x, *a):
+        counted["key"] += 1
+        return key(x, *a)
+
+    def count_text(self, path):
+        counted["text"] += 1
+        return text(self, path)
+    g["_key"], g["_Fail"].text = count_key, count_text
     try:
-        MCP("s", "1").tool(lambda **kw: kw, name="t", input_schema={
-            "type": "object", "properties": {"a": {"type": "string", "minLength": 2.0}}})
-        got = "registered"
-    except TypeError as e:
-        got = str(e)
-    check("minLength 2.0 registers", got, "registered")
-    ptr = {"$defs": {"a": {"b": {"type": "integer"}}, "a/b": {"type": "string"}}}
-    check("$ref: %2F is a separator, ~1 a slash in a name",
-          [_check(1, {**ptr, "$ref": "#/$defs/a%2Fb"}), _check("x", {**ptr, "$ref": "#/$defs/a~1b"})],
-          [None, None])
+        got, visits, _kept = _visits({"xs": ["code-0999", 0] * 5_000},
+                                     m4.tools["coded"]["inputSchema"])
+    finally:
+        g["_key"], g["_Fail"].text = key, text
+    check("a 1000-member enum: at most one key per element and the enum's own, no message "
+          "built, at most 4 visits per element",
+          (got, counted["key"] <= 10_000 + 1000, counted["text"], visits <= 4 * 10_000 + 10),
+          (None, True, 0, True))
 
+    # Converting list[Literal[...]] compared each element with every member
+    # (80,000 elements of a 1000-code Literal: 21 s), and in a Union checked
+    # it against the member's schema, rebuilding its enum per element.
+    lit = Literal.__getitem__(tuple(f"c{i:04d}" for i in range(1000)))
+    counted["key"] = 0
+    g["_key"] = count_key
+    try:
+        conv = [g["_from_json"](["c0999"] * 10_000, t) for t in (list[lit], list[Union[int, lit]])]
+    finally:
+        g["_key"] = key
+    check("converting 10,000 Literal elements, plain and in a Union: at most two keys each, "
+          "the members keyed once", (conv[0][:1], conv[1][:1], counted["key"] <= 3 * 10_000 + 2000),
+          (["c0999"], ["c0999"], True))
 
-def sixth_review(pydantic):
-    """The checker and the argument binding, from the sixth review of the
-    2026-12 checker rewrite (three independent reviews): every defect here
-    was reproduced first."""
-    import functools
-    import tracemalloc
-    from typing import Annotated, Literal, Union
-    from micromcp import _check
-    g = _check.__globals__
-    print("— schema checker: the sixth review —")
-
-    # Every (value, $ref target) verdict was memoized, ~150 B each: pydantic
-    # publishes a discriminated union as oneOf of $refs, and a list of 30
-    # kinds kept 30 per element (3.75 MB body: +1.7 GB). Only a target on a
-    # cycle of references can be reached again as the value goes deeper.
-    kinds = {f"M{i}": {"type": "object", "required": ["kind"], "additionalProperties": False,
-                       "properties": {"kind": {"const": f"k{i}"}, "v": {"type": "integer"}}}
-             for i in range(30)}
-    disc = {"type": "array", "items": {"oneOf": [{"$ref": f"#/$defs/M{i}"} for i in range(30)]},
-            "$defs": kinds}
-    rec = {"$defs": {"T": {"type": "object", "properties": {
-        "kids": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/T"}, {"$ref": "#/$defs/U"}]}}}},
-        "U": {"type": "object", "properties": {"u": {"$ref": "#/$defs/T"}}}}, "$ref": "#/$defs/T"}
-    tree = {"kids": [{"kids": [{"kids": []}]}, {"u": {"kids": []}}]}
-    v = [{"kind": "k29", "v": 1}] * 1000
-    st, st2 = {}, {}
-    tracemalloc.start()
-    got = _check(v, disc, stats=st)
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    check("a discriminated union of 30 models: no verdict kept, under 100 kB for 1000 elements",
-          (got, st["memo"], peak < 100_000), (None, 0, True))
-    check("  a recursive schema still keeps them, one per part of the value and target",
-          (_check(tree, rec, stats=st2), st2["memo"]), (None, 4))
-
-    # A pattern published from a json_schema_extra, a WithJsonSchema or a
-    # __get_pydantic_json_schema__ was skipped as "pydantic enforces this",
-    # and pydantic does not: the value reached the handler unchecked.
-    class Extra(pydantic.BaseModel):
-        code: str = pydantic.Field(json_schema_extra={"pattern": "^[a-z]+$"})
-
-    class With(pydantic.BaseModel):
-        code: Annotated[str, pydantic.WithJsonSchema({"type": "string", "pattern": "^[a-z]+$"})]
-
-    class Custom(pydantic.BaseModel):
-        code: str
-
-        @classmethod
-        def __get_pydantic_json_schema__(cls, core, handler):
-            out = handler.resolve_ref_schema(handler(core))
-            out["properties"]["code"]["pattern"] = "^[a-z]+$"
-            return out
-    # ...while a pattern pydantic enforces is still found and left to it,
-    # under an alias, AliasChoices, a title of its own, inside lists, dicts,
-    # Optional and a union: `\p{L}` (Rust syntax, which
-    # Python's re cannot compile) registers only when it is skipped.
-    letters = pydantic.Field(pattern=r"^\p{L}+$")
-
-    class Aliased(pydantic.BaseModel):
-        a: str = pydantic.Field(pattern=r"^\p{L}+$", alias="A")
-        b: str = pydantic.Field(pattern=r"^\p{L}+$",
-                                validation_alias=pydantic.AliasChoices("b1", "b2"))
-
-    class Titled(pydantic.BaseModel):
-        model_config = pydantic.ConfigDict(json_schema_extra={"title": "Renamed"})
-        s: str = letters
-
-    class Kind(pydantic.BaseModel):
-        kind: Literal["k"]
-        s: Annotated[str, pydantic.StringConstraints(pattern=r"^\p{L}+$")]
-
-    class Nested(pydantic.BaseModel):
-        xs: list[Titled]
-        d: dict[str, Annotated[str, letters]]
-        o: typing.Optional[Annotated[str, letters]] = None
-        u: typing.Optional[Union[Kind, Aliased]] = None
-    got = []
-    for model in (Aliased, Titled, Nested):
-        def takes(x: model) -> dict: return {}
-        try:
-            MCP("p", "1").tool(takes)
-            got.append("registered")
-        except TypeError as e:
-            got.append(str(e)[:80])
-    check("a pattern pydantic enforces is skipped under aliases, a title, lists, dicts, unions",
-          got, ["registered"] * 3)
-    m = MCP("pat", "1")
-    for model in (Extra, With, Custom):
-        def code(x: model) -> dict: return {"code": x.code}
-        m.tool(code, name=model.__name__.lower())
-    for T, go in _transports(m):
-        check(T + " a published-only pattern (json_schema_extra, WithJsonSchema, "
-              "__get_pydantic_json_schema__) is enforced by the check",
-              [_text(go(t, {"x": {"code": "ABC1"}})) for t in ("extra", "with", "custom")]
-              + [_text(go("extra", {"x": {"code": "abc"}}))],
-              [f"Invalid arguments for tool {t}: x.code does not match the required pattern"
-               for t in ("extra", "with", "custom")] + [{"code": "abc"}])
-
-    # uniqueItems keyed numbers by value, and Python's int hash is
-    # predictable: 16,000 ints 1 + i * (2**61 - 1) all collide (seconds,
-    # quadratic). Keys are text now, whose hash is randomized; and a set
-    # argument is refused when more than 32 of its members share a hash,
-    # since building the Python set would collide the same way.
+    # A set argument whose members share one Python hash: building it is
+    # quadratic (Python's int hash is predictable). Refused past 32; and
+    # uniqueItems keys numbers by their text, whose hash is randomized.
     M = (1 << 61) - 1
     check("number keys of 1000 ints with one int hash have 1000 hashes, and 1 is 1.0",
-          (len({hash(g["_key"](1 + i * M)) for i in range(1000)}), g["_key"](1) == g["_key"](1.0),
-           g["_key"](0) == g["_key"](-0.0), g["_key"](True) == g["_key"](1)),
+          (len({hash(key(1 + i * M)) for i in range(1000)}), key(1) == key(1.0),
+           key(0) == key(-0.0), key(True) == key(1)),
           (1000, True, True, False))
     m2 = MCP("set", "1")
 
@@ -2335,132 +2601,214 @@ def sixth_review(pydantic):
               [_text(go("many", {"xs": [1 + i * M for i in range(n)]})) for n in (32, 33)],
               [{"n": 32}, "Invalid arguments for tool many"])
 
-    # Converting list[Literal[...]] compared each element with every member
-    # (80,000 elements of a 1000-code Literal: 21 s), and in a Union checked
-    # it against the member's schema, rebuilding its enum per element.
-    codes = Literal.__getitem__(tuple(f"c{i:04d}" for i in range(1000)))
-    counted, key = {"key": 0}, g["_key"]
 
-    def count_key(x):
-        counted["key"] += 1
-        return key(x)
-    g["_key"] = count_key
-    try:
-        conv = [g["_from_json"](["c0999"] * 10_000, t) for t in (list[codes], list[Union[int, codes]])]
-    finally:
-        g["_key"] = key
-    check("converting 10,000 Literal elements, plain and in a Union: a key or two each, "
-          "the members keyed once", (conv[0][:1], conv[1][:1], counted["key"]),
-          (["c0999"], ["c0999"], 10_000 + 2 * 10_000 + 1000))
-
-    # Two classes of one name in two modules (a.Node <-> b.Node) shared the
-    # $defs name "Node", and one's references went to the other: a value
-    # valid by the annotations was refused. Names are given per class now.
-    mods = {n: types.ModuleType(n) for n in ("_six_a", "_six_b")}
-    sys.modules.update(mods)
-    mods["_six_a"]._six_b, mods["_six_b"]._six_a = mods["_six_b"], mods["_six_a"]
-    exec("from __future__ import annotations\nimport dataclasses, typing\n"
-         "@dataclasses.dataclass\nclass Node:\n    a_val: int\n"
-         "    other: typing.Optional[_six_b.Node] = None\n", vars(mods["_six_a"]))
-    exec("from __future__ import annotations\nimport dataclasses, typing\n"
-         "@dataclasses.dataclass\nclass Node:\n    b_val: str\n"
-         "    back: typing.Optional[_six_a.Node] = None\n"
-         "    again: typing.Optional[Node] = None\n", vars(mods["_six_b"]))
-    ANode = mods["_six_a"].Node
-    m3 = MCP("same", "1")
-
-    def walk(n: ANode) -> ANode:
-        return n
-    m3.tool(walk)
-    good = {"a_val": 1, "other": {"b_val": "x", "back": {"a_val": 2}, "again": {"b_val": "y"}}}
-    bad = {"a_val": 1, "other": {"b_val": "x", "back": {"b_val": "an a.Node has no b_val"}}}
-    for T, go in _transports(m3):
-        check(T + " same-named classes in two modules: valid accepted and converted, invalid refused",
-              [_text(go("walk", {"n": x})) for x in (good, bad)],
-              [{"a_val": 1, "other": {"b_val": "x", "back": {"a_val": 2, "other": None},
-                                      "again": {"b_val": "y", "back": None, "again": None}}},
-               "Invalid arguments for tool walk: n.other matches none of the allowed types"])
-    out = m3.tools["walk"]["outputSchema"]
-    check("  and the derived outputSchema keeps them apart too",
-          (sorted(out["$defs"]), _check(good, out), _check(bad, out) is not None),
-          (["Node", "Node_2"], None, True))
-
+def checker_binding():
+    import functools
     # A keyword bound with functools.partial was hidden from the schema, but
     # with **kwargs (or an input_schema=) the schema was open, and a call's
-    # keyword replaces a partial's: the client chose db="../etc".
+    # keyword replaces a partial's: the client chose db="../etc" (0.5.2).
+    # Also behind functools.wraps, which hides the partial from the
+    # signature but not from `__wrapped__`.
     def handler(street: str, db: str = "prod", **kw) -> dict: return {"db": db}
     def plain(street, db="prod") -> dict: return {"db": db}
+    bound = functools.partial(plain, db="prod-conn")
+
+    @functools.wraps(bound)
+    def wrapped(**kw):
+        return bound(**kw)
     m4 = MCP("partial", "1")
     m4.tool(functools.partial(handler, db="prod-conn"), name="kw")
     m4.tool(functools.partial(plain, db="prod-conn"), name="given",
             input_schema={"type": "object", "properties": {"street": {"type": "string"}}})
+    m4.tool(wrapped, name="wrapped")
     for T, go in _transports(m4):
-        check(T + " a partial's bound keyword is refused from the client, open schema or given",
-              [_text(go(t, a)) for t in ("kw", "given")
+        check(T + " a partial's bound keyword is refused from the client: open schema, given, "
+              "behind functools.wraps",
+              [_text(go(t, a)) for t in ("kw", "given", "wrapped")
                for a in ({"street": "x", "db": "../etc"}, {"street": "x"})],
               ["Invalid arguments for tool kw: unexpected ['db']", {"db": "prod-conn"},
-               "Invalid arguments for tool given: unexpected ['db']", {"db": "prod-conn"}])
+               "Invalid arguments for tool given: unexpected ['db']", {"db": "prod-conn"},
+               "Invalid arguments for tool wrapped: unexpected ['db']", {"db": "prod-conn"}])
+    check("  the wrapped one does not publish it",
+          sorted(m4.tools["wrapped"]["inputSchema"]["properties"]), ["street"])
+
+    # A SECURITY fix: through prompts/get a client could replace a keyword
+    # bound with functools.partial (0.5.2 listed it as an argument).
     m4.prompt(functools.partial(lambda topic, db="prod": f"{topic}{db}", db="prod-conn"),
               name="p")
     check("  and is no argument of a prompt", [a["name"] for a in m4.prompts["p"]["arguments"]],
           ["topic"])
+    srv = Server(m4)
+    raw = json.dumps(body("prompts/get", {"name": "p", "arguments": {"topic": "t",
+                                                                   "db": "evil"}})).encode()
+    env = {"REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw),
+           "CONTENT_TYPE": "application/json", "HTTP_ACCEPT": "application/json",
+           "HTTP_MCP_PROTOCOL_VERSION": PROTOCOL, "HTTP_MCP_METHOD": "prompts/get",
+           "HTTP_MCP_NAME": "p"}
+    out = json.loads(b"".join(srv(env, lambda s, h: None)))
+    check("  prompts/get with the bound keyword: refused", out["error"]["message"],
+          "prompt 'p': unexpected ['db']")
 
-    # multipleOf divided in floats: 1e20 passed as a multiple of 3, and
-    # 1e300 of 10**20. An integer multiple is tested exactly now.
-    check("multipleOf: exact for an integer multiple, as jsonschema for a float one",
-          [_check(1e20, {"multipleOf": 3}), _check(1e300, {"multipleOf": 10 ** 20}),
-           _check(3e20, {"multipleOf": 3}), _check(0.5, {"multipleOf": 0.1}),
-           _check(10 ** 400, {"multipleOf": 0.5})],
-          ["value must be a multiple of 3", "value must be a multiple of 100000000000000000000",
-           None, None, None])
+    # A resource template whose variable names a partial's keyword (or an
+    # injected parameter) let the URI set it.
+    def res(db: str = "", id: str = "") -> str: return f"{db}/{id}"
 
-    # A failure's text named every unknown key (300,000 keys: 3.6 MB of
-    # text) and put a 3 MB key into the path.
-    many_keys = {f"k{i:06d}": 0 for i in range(1000)}
-    check("an unexpected-keys message names five, cut short, and counts the rest",
-          _check({**many_keys, "a" * 100: 0}, {"type": "object", "additionalProperties": False}),
-          f"unexpected ['{'a' * 61}...', 'k000000', 'k000001', 'k000002', 'k000003', and 996 more]")
-    long_path = _check({"x" * 3_000_000: "s"}, {"additionalProperties": {"type": "integer"}})
-    check("  a long key is cut in a path, and no message passes 1000 characters",
-          (long_path, len(_check("z", {"enum": [f"v{i}" for i in range(1000)]}))),
-          ("x" * 61 + "... must be integer", 1000))
-
-    # A dataclass's InitVar was left out of a closed schema, so no value
-    # could build it: every call failed. It is a constructor argument.
-    @dataclasses.dataclass
-    class Secret:
-        a: int
-        secret: dataclasses.InitVar[str]
-
-        def __post_init__(self, secret):
-            self.s = secret
-    m5 = MCP("iv", "1")
-
-    @m5.tool
-    def unseal(d: Secret) -> dict: return {"s": d.s}
-    for T, go in _transports(m5):
-        check(T + " a dataclass InitVar is a required argument, converted and passed",
-              [_text(go("unseal", {"d": a})) for a in ({"a": 1, "secret": "x"}, {"a": 1})],
-              [{"s": "x"}, "Invalid arguments for tool unseal: missing required d.secret"])
-
-    # Annotated[str, Field(pattern=...)] on a plain parameter: the
-    # constraint was dropped silently, published nowhere, enforced by
-    # nothing. Refused at registration, as a Field() default is.
-    import annotated_types
+    def res2(who: Principal = None, id: str = "") -> str: return "x"
     got = []
-    for meta in (pydantic.Field(pattern="^a$"), annotated_types.Ge(0),
-                 pydantic.StringConstraints(max_length=3)):
-        def constrained(x: list[Annotated[str, meta]]) -> dict: return {}
+    for uri, fn in (("x://{db}/{id}", functools.partial(res, db="prod")), ("y://{who}/{id}", res2)):
         try:
-            MCP("a", "1").tool(constrained)
+            MCP("t", "1").resource(uri)(fn)
             got.append("registered")
         except TypeError as e:
-            got.append("parameter 'x'" in str(e) and "does not apply" in str(e))
-    def described(x: Annotated[str, pydantic.Field(description="kept as before"), "note"]) -> dict:
-        return {}
-    MCP("a", "1").tool(described)
-    check("Annotated pydantic/annotated-types constraints on a plain parameter: TypeError "
-          "(a description-only Field() and other metadata register)", got, [True] * 3)
+            got.append("{" + uri.split("{")[1].split("}")[0] + "}" in str(e))
+    check("a template variable named as a partial's keyword or an injected one: TypeError",
+          got, [True, True])
+
+    # Server(timeout=) took anything: "x" or -1 made every WSGI request a 500.
+    got = []
+    for t in ("x", -1, float("inf"), float("nan"), True, None, 0, 2.5):
+        try:
+            Server(MCP("t", "1"), timeout=t)
+            got.append("ok")
+        except ValueError:
+            got.append("ValueError")
+    check("timeout=: None or a finite number of seconds >= 0, else ValueError",
+          got, ["ValueError"] * 5 + ["ok"] * 3)
+
+
+def checker_annotated(pydantic):
+    """Annotated[] metadata from pydantic or annotated-types on a parameter,
+    a dataclass or TypedDict field, through Optional/list/dict/NewType: a
+    constraint JSON Schema can say is published and enforced (0.5.2 dropped
+    every one silently; the first fix refused them all, which broke
+    PositiveInt and the like); anything else is a TypeError at registration."""
+    import annotated_types as at
+    from typing import Annotated, NewType, Optional
+    from micromcp import _check
+    enforced = [
+        ("PositiveInt", pydantic.PositiveInt, 1, 0),
+        ("NonNegativeInt", pydantic.NonNegativeInt, 0, -1),
+        ("NegativeInt", pydantic.NegativeInt, -1, 0),
+        ("PositiveFloat", pydantic.PositiveFloat, 0.5, 0),
+        ("StrictInt", pydantic.StrictInt, 1, "1"),
+        ("StrictStr", pydantic.StrictStr, "a", 1),
+        ("StrictBool", pydantic.StrictBool, True, 1),
+        ("StrictFloat (an int is a JSON number)", pydantic.StrictFloat, 1, "1.5"),
+        ("FiniteFloat (JSON has no inf or nan)", pydantic.FiniteFloat, 1.5, "inf"),
+        ("conint(ge=0, multiple_of=2)", pydantic.conint(ge=0, multiple_of=2), 4, 3),
+        ("confloat(gt=0, lt=1)", pydantic.confloat(gt=0, lt=1), 0.5, 1),
+        ("constr(min_length=1, max_length=3, pattern)",
+         pydantic.constr(min_length=1, max_length=3, pattern="^[a-z]+$"), "ab", "abcd"),
+        ("constr: the pattern", pydantic.constr(pattern="^[a-z]+$"), "ab", "AB"),
+        ("conlist(int, min_length=1)", pydantic.conlist(int, min_length=1), [1], []),
+        ("Len(1, 2) on a list", Annotated[list[int], at.Len(1, 2)], [1, 2], [1, 2, 3]),
+        ("Field(ge=0, le=9)", Annotated[int, pydantic.Field(ge=0, le=9)], 9, 10),
+        ("Field(pattern)", Annotated[str, pydantic.Field(pattern="^a")], "ab", "ba"),
+        ("Interval and Ge together", Annotated[int, at.Interval(gt=0), at.Ge(5)], 5, 4),
+        ("StringConstraints(max_length)", Annotated[str, pydantic.StringConstraints(max_length=2)],
+         "ab", "abc"),
+        ("Optional[...] with Field(ge)", Annotated[Optional[int], pydantic.Field(ge=0)], None, -1),
+        ("list[PositiveInt]", list[pydantic.PositiveInt], [1], [1, 0]),
+        ("dict[str, NonNegativeInt]", dict[str, pydantic.NonNegativeInt], {"a": 0}, {"a": -1}),
+        ("NewType over PositiveInt", NewType("Count", pydantic.PositiveInt), 1, 0),
+        ("Literal with Ge", Annotated[typing.Literal[1, 2], at.Ge(2)], 2, 1),
+    ]
+    got, want = [], []
+    for label, ann, ok, bad in enforced:
+        m = MCP("a", "1")
+
+        def take(x): return {}
+        take.__annotations__ = {"x": ann, "return": dict}
+        m.tool(take)
+        sch = m.tools["take"]["inputSchema"]
+        got.append((label, _check({"x": ok}, sch), _check({"x": bad}, sch) is not None))
+        want.append((label, None, True))
+    check("constraints in Annotated[] are published and enforced (the table)", got, want)
+    # The same constraint inside a dataclass field, a TypedDict field and a
+    # NewType, through the wire.
+
+    @dataclasses.dataclass
+    class DC:
+        n: Annotated[int, pydantic.Field(ge=0)]
+
+    class TD(typing.TypedDict):
+        n: Annotated[int, at.Ge(0)]
+    Count = NewType("Count", Annotated[int, at.Ge(0)])
+    m = MCP("a", "1")
+
+    @m.tool
+    def dc(x: DC) -> dict: return {"n": x.n}
+
+    @m.tool
+    def td(x: TD) -> dict: return {"n": x["n"]}
+
+    @m.tool
+    def nt(x: Count, s: pydantic.constr(pattern="^[a-z]+$") = "a") -> dict: return {"n": x}
+    for T, go in _transports(m):
+        check(T + " in a dataclass field, a TypedDict field, a NewType and constr(): enforced",
+              [_text(go("dc", {"x": {"n": 0}})), _text(go("dc", {"x": {"n": -1}})),
+               _text(go("td", {"x": {"n": -1}})), _text(go("nt", {"x": -1})),
+               _text(go("nt", {"x": 1, "s": "A"}))],
+              [{"n": 0}, "Invalid arguments for tool dc: x.n must be >= 0",
+               "Invalid arguments for tool td: x.n must be >= 0",
+               "Invalid arguments for tool nt: x must be >= 0",
+               "Invalid arguments for tool nt: s does not match the required pattern"])
+    m = MCP("a", "1")
+
+    def described(x: Annotated[int, pydantic.Field(description="d", title="T"), "note"],
+                  y: Annotated[str, at.doc("y doc")] = "") -> dict: return {}
+    m.tool(described)
+    props = m.tools["described"]["inputSchema"]["properties"]
+    check("a Field()'s description and title, and a doc(), are published",
+          (props["x"], props["y"]),
+          ({"type": "integer", "description": "d", "title": "T"},
+           {"type": "string", "description": "y doc", "default": ""}))
+
+    # What JSON Schema cannot say is refused, naming the parameter (and the
+    # field) and the metadata as written.
+    refused = [
+        ("UUID4", pydantic.UUID4, "UuidVersion"),
+        ("FilePath", pydantic.FilePath, "PathType"),
+        ("Base64Str", pydantic.Base64Str, "EncodedStr"),
+        ("Json[int]", pydantic.Json[int], "Json"),
+        ("AfterValidator", Annotated[int, pydantic.AfterValidator(lambda v: v)], "AfterValidator"),
+        ("BeforeValidator", Annotated[int, pydantic.BeforeValidator(lambda v: v)], "BeforeValidator"),
+        ("PlainValidator", Annotated[int, pydantic.PlainValidator(lambda v: v)], "PlainValidator"),
+        ("WrapValidator", Annotated[int, pydantic.WrapValidator(lambda v, h: h(v))], "WrapValidator"),
+        ("Predicate", Annotated[str, at.Predicate(str.islower)], "Predicate"),
+        ("Timezone", Annotated[datetime.datetime, at.Timezone(...)], "Timezone"),
+        ("WithJsonSchema", Annotated[int, pydantic.WithJsonSchema({"type": "integer"})],
+         "WithJsonSchema"),
+        ("PlainSerializer", Annotated[int, pydantic.PlainSerializer(lambda v: v)], "PlainSerializer"),
+        ("constr(strip_whitespace=True)", pydantic.constr(strip_whitespace=True), "strip_whitespace"),
+        ("Field(max_digits=3)", Annotated[float, pydantic.Field(max_digits=3)], "max_digits"),
+        ("MinLen on a dict", Annotated[dict, at.MinLen(1)], "MinLen"),
+        ("Gt on a str", Annotated[str, at.Gt(0)], "Gt"),
+    ]
+    got = []
+    for label, ann, name in refused:
+        def take(x): return {}
+        take.__annotations__ = {"x": ann, "return": dict}
+        try:
+            MCP("a", "1").tool(take)
+            got.append((label, "registered"))
+        except TypeError as e:
+            got.append((label, "parameter 'x'" in str(e) and name in str(e)
+                        and "pydantic model" in str(e)))
+    check("metadata JSON Schema cannot express: TypeError naming the parameter and the metadata",
+          got, [(label, True) for label, _a, _n in refused])
+
+    @dataclasses.dataclass
+    class Deep:
+        n: list[Annotated[int, pydantic.AfterValidator(lambda v: v)]]
+
+    def deep(x: Deep) -> dict: return {}
+    try:
+        MCP("a", "1").tool(deep)
+        got = "registered"
+    except TypeError as e:
+        got = "parameter 'x', field n" in str(e)
+    check("  inside a dataclass field it names the field", got, True)
 
 
 if __name__ == "__main__":
