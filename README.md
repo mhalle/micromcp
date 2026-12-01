@@ -1339,6 +1339,8 @@ for by marker, a suite with a missing prerequisite fails instead of skipping.
 
 The suites under `tests/` are self-contained scripts that print `PASS`/`FAIL`
 lines and can be run directly (`cd tests && python test_micromcp.py`);
+[tests/README.md](tests/README.md) says how they are written, one suite per
+feature, and how they handle time;
 `test_scripts.py` is the pytest entry point that runs each in its own process
 on ephemeral ports. Ports and servers are never shared between suites.
 

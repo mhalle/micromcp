@@ -17,8 +17,10 @@ import enum
 import io
 import json
 import logging
+import os
 import pathlib
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -27,7 +29,8 @@ from typing import Literal, NotRequired, TypedDict
 # Root names only: the suite also runs against the one-file bundle.
 from micromcp import (ASK_TTL, MCP, META_CAPS, META_VER, PROTOCOL, TASK_STATUSES, TASK_TERMINAL,
                       TASKS_EXT, Answer, ASGIServer, CannotAsk, Context, MemoryTaskStore,
-                      Server, TaskRecord, TaskTokens, input_request, question, url_question)
+                      Server, TaskRecord, TaskTokens, input_request, new_secret, question,
+                      url_question)
 
 OK = FAIL = 0
 
@@ -82,8 +85,11 @@ logging.getLogger("asyncio").propagate = False
 
 SECRET = "an-ask-secret-of-at-least-32-bytes-0001"
 OLD_SECRET = "an-old-ask-secret-being-rotated-out-02"
+OTHER_SECRET = "a-completely-different-secret-of-32b"
 STATES: set = set()                     # every requestState issued in this run
 MARK = "ANSWER-MARKER-7f3a"            # in every answer a client sends here
+BODIES: list = []                       # every response body, decoded
+BAD_POLLS: list = []                    # task polls that did not fit the schema
 
 # ── schemas ──────────────────────────────────────────────────────────────────
 HERE = pathlib.Path(__file__).parent
@@ -158,6 +164,7 @@ class WsgiClient:
         def start(status, headers):
             box["s"], box["h"] = int(status.split()[0]), {k.lower(): v for k, v in headers}
         data = b"".join(self.app(env, start))
+        BODIES.append(data.decode("utf-8", "replace"))
         return box["s"], box["h"], data
 
 
@@ -195,6 +202,23 @@ class AsgiClient:
             return (start["status"],
                     {k.decode(): v.decode() for k, v in start["headers"]},
                     b"".join(m.get("body", b"") for m in msgs[1:]))
+        reply = asyncio.run_coroutine_threadsafe(go(), LOOP).result(15)
+        BODIES.append(reply[2].decode("utf-8", "replace"))
+        return reply
+
+    def lifespan(self):
+        """Startup then shutdown, as uvicorn sends them; what the app sent back."""
+        async def go():
+            msgs = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+            sent = []
+
+            async def receive():
+                return msgs.pop(0)
+
+            async def send(m):
+                sent.append(m["type"])
+            await self.app({"type": "lifespan"}, receive, send)
+            return sent
         return asyncio.run_coroutine_threadsafe(go(), LOOP).result(15)
 
 
@@ -310,6 +334,7 @@ COUNTS: dict = {}
 PROMPT = {"text": "first"}
 FIELDS = {"value": None}        # what `fieldcheck` asks with
 ROUNDS: list = []
+GATE = threading.Event()        # what `t_resume` waits on after its answer
 
 
 def bump(name):
@@ -318,6 +343,11 @@ def bump(name):
 
 def build() -> MCP:
     mcp = MCP("ask-test", "1")
+
+    @mcp.tool
+    def add(a: int, b: int) -> dict:
+        """No Context and no questions: an ordinary tool beside the asking ones."""
+        return {"sum": a + b}
 
     @mcp.tool
     async def greet(ctx: Context) -> str:
@@ -340,6 +370,12 @@ def build() -> MCP:
         """Arguments are bound into the requestState."""
         a = await ctx.ask(f"Greet {who}?", {"ok": bool})
         return f"{who}:{a['ok']}"
+
+    @mcp.tool
+    async def twins(ctx: Context) -> dict:
+        """The same question twice in one ask_all."""
+        a, b = await ctx.ask_all(question("Same?", {"x": bool}), question("Same?", {"x": bool}))
+        return {"x": [a.get("x"), b.get("x")]}
 
     @mcp.tool
     async def steps(ctx: Context) -> str:
@@ -433,9 +469,13 @@ def build() -> MCP:
         return "asked"
 
     @mcp.tool
-    async def unguarded(ctx: Context) -> str:
-        """CannotAsk uncaught: an isError result."""
-        await ctx.ask("x", {"a": str})
+    async def unguarded(ctx: Context, kind: str = "form") -> str:
+        """CannotAsk uncaught: -32021 in an ordinary call."""
+        if kind == "sampling":
+            await ctx.ask_all(input_request("sampling/createMessage",
+                                            {"messages": [], "maxTokens": 1}))
+        else:
+            await ctx.ask("x", {"a": str})
         return "unreached"
 
     @mcp.tool
@@ -473,6 +513,17 @@ def build() -> MCP:
         return "answered"
 
     @mcp.tool
+    def swallow_sync(ctx: Context) -> str:
+        """The same from a sync handler."""
+        try:
+            ctx.ask_sync("x", {"a": str})
+        except Exception:
+            return "swallowed"
+        finally:
+            bump("swallow_sync_finally")
+        return "answered"
+
+    @mcp.tool
     async def streamer(ctx: Context) -> str:
         """Streams progress, then asks."""
         await ctx.report_progress(1, 2, "before the question")
@@ -505,6 +556,32 @@ def build() -> MCP:
         a = await ctx.ask("Which context?", {"context": str}, key="user_context")
         return f"{topic} in {a['context']}"
 
+    @mcp.tool(name="pick")
+    async def pick_tool(topic: str, ctx: Context) -> str:
+        """A tool named as the prompt is, asking the same question."""
+        a = await ctx.ask("Which context?", {"context": str}, key="user_context")
+        return f"{topic} in {a['context']}"
+
+    @mcp.prompt
+    async def needs_url(ctx: Context) -> str:
+        """A prompt whose question needs URL mode."""
+        return (await ctx.ask_url("sign in", "https://example.com/in")).action
+
+    @mcp.resource("ask://needs")
+    async def needs_roots(ctx: Context) -> str:
+        """A resource whose question needs the roots capability."""
+        (got,) = await ctx.ask_all(input_request("roots/list", {}))
+        return str(len(got["roots"]))
+
+    @mcp.tool
+    async def raw(ctx: Context) -> str:
+        """Raw sampling and roots requests, answered by hand."""
+        said, roots = await ctx.ask_all(
+            input_request("sampling/createMessage", {"messages": [], "maxTokens": 5},
+                          key="said"),
+            input_request("roots/list", {}, key="roots"))
+        return f"{said['model']} {len(roots['roots'])}"
+
     @mcp.resource("res://ask/{item}")
     async def asked_resource(item: str, ctx: Context) -> str:
         """A resource that asks."""
@@ -515,6 +592,7 @@ def build() -> MCP:
     @mcp.tool(task=True)
     async def confirm_delete(filename: str, ctx: Context) -> str:
         """The conformance fixture: one question, then completes."""
+        bump("cd_enter")
         a = await ctx.ask(f"Delete {filename}?", {"confirm": bool})
         return f"deleted {filename}" if a.accepted and a["confirm"] else "kept"
 
@@ -560,7 +638,14 @@ def build() -> MCP:
     @mcp.tool(task=True)
     async def t_probe(ctx: Context) -> dict:
         """can_ask in a task."""
-        return {"form": ctx.can_ask, "url": ctx.can_ask_url}
+        return {"form": ctx.can_ask, "url": ctx.can_ask_url, "task": ctx.task_id is not None}
+
+    @mcp.tool(task=True)
+    async def t_resume(ctx: Context) -> str:
+        """Holds at GATE after its question is answered."""
+        a = await ctx.ask("Go?", {"ok": bool})
+        await asyncio.get_running_loop().run_in_executor(None, GATE.wait, 60)
+        return f"went {a['ok']}"
 
     @mcp.tool(task=True)
     async def t_cannot(ctx: Context) -> str:
@@ -622,151 +707,175 @@ def users(headers):
     u = headers.get("x-user")
     if u is None:
         return None
+    if ":" in u:                         # "sub:client", the same identity provider
+        sub, client = u.split(":")
+        return {"sub": sub, "client_id": client, "claims": {"iss": "https://idp.one"}}
     return {"name": u} if u == "nosub" else {"sub": u}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-print("question(): fields in each accepted form")
-q = question("Hi", {"confirm": bool, "note": str | None})
-check("a dict of types: the schema", q.params, {
-    "mode": "form", "message": "Hi",
-    "requestedSchema": {"type": "object",
-                        "properties": {"confirm": {"type": "boolean"}, "note": {"type": "string"}},
-                        "required": ["confirm"]}})
-check("... is a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
-q = question("All", {"s": str, "i": int, "f": float, "b": bool, "d": datetime.date,
-                     "dt": datetime.datetime, "c": Color, "l": Literal["x", "y"],
-                     "m": list[Color], "lm": list[Literal["p", "q"]]})
-check("every allowed type", q.params["requestedSchema"]["properties"], {
-    "s": {"type": "string"}, "i": {"type": "integer"}, "f": {"type": "number"},
-    "b": {"type": "boolean"}, "d": {"type": "string", "format": "date"},
-    "dt": {"type": "string", "format": "date-time"},
-    "c": {"type": "string", "enum": ["red", "green"]},
-    "l": {"type": "string", "enum": ["x", "y"]},
-    "m": {"type": "array", "items": {"type": "string", "enum": ["red", "green"]}},
-    "lm": {"type": "array", "items": {"type": "string", "enum": ["p", "q"]}}})
-check("... all required", q.params["requestedSchema"]["required"],
-      ["s", "i", "f", "b", "d", "dt", "c", "l", "m", "lm"])
-check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
-q = question("C", Contact)
-check("a TypedDict: NotRequired and X | None are not required", q.params["requestedSchema"], {
-    "type": "object", "properties": {"name": {"type": "string"}, "email": {"type": "string"},
-                                     "age": {"type": "integer"}}, "required": ["name"]})
-q = question("B", Booking)
-check("a dataclass: a field with a default is not required", q.params["requestedSchema"], {
-    "type": "object", "properties": {"when": {"type": "string", "format": "date"},
-                                     "seats": {"type": "integer"}}, "required": ["when"]})
-q = question("R", RAW_SCHEMA)
-check("a ready JSON Schema: kept as given", q.params["requestedSchema"], RAW_SCHEMA)
-check("... and copied, not shared", q.params["requestedSchema"] is RAW_SCHEMA, False)
-check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
-check("an empty form (a plain confirmation) is allowed",
-      question("OK?", {}).params["requestedSchema"], {"type": "object", "properties": {}})
-check("a field named 'type' in a dict of types is a field, not a schema",
-      question("T", {"type": str}).params["requestedSchema"]["properties"],
-      {"type": {"type": "string"}})
-q = url_question("Go", "https://example.com/a?b=1")
-check("url_question: the request", q.request(), {
-    "method": "elicitation/create",
-    "params": {"mode": "url", "message": "Go", "url": "https://example.com/a?b=1"}})
-check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
-q = input_request("roots/list", None)
-check("input_request: roots/list, params None is {}", q.request(),
-      {"method": "roots/list", "params": {}})
-check("... a valid InputRequest", mcp_valid("InputRequest", q.request()), [])
-q = input_request("sampling/createMessage", {"messages": [], "maxTokens": 5}, key="s1")
-check("input_request: sampling, an explicit key",
-      (q.request()["method"], q.key), ("sampling/createMessage", "s1"))
+def schema_suite():
+    # The validators are only worth trusting if they refuse what the schema refuses.
+    print("the schemas the checks below validate against")
+    if MCP_SCHEMA is None:
+        print("  SKIP  jsonschema is not installed: the schema checks pass vacuously")
+        return
+    ex = {"resultType": "input_required",
+          "inputRequests": {"github_login": {"method": "elicitation/create", "params": {
+              "mode": "form", "message": "Please provide your GitHub username",
+              "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}},
+                                  "required": ["name"]}}}},
+          "requestState": "AEAD-protected blob"}
+    check("the MRTR page's example fits InputRequiredResult", mcp_valid("InputRequiredResult", ex),
+          [])
+    bad = {"resultType": "input_required", "inputRequests": {"x": {
+        "method": "elicitation/create", "params": {"message": "no schema"}}}}
+    check("a form request without requestedSchema is rejected",
+          bool(mcp_valid("InputRequiredResult", bad)), True)
+    nested = {"mode": "form", "message": "m", "requestedSchema": {
+        "type": "object", "properties": {"o": {"type": "object", "properties": {}}}}}
+    check("a nested object in requestedSchema is rejected",
+          bool(mcp_valid("ElicitRequestFormParams", nested)), True)
+    check("an ElicitResult fits", mcp_valid("ElicitResult", {"action": "decline"}), [])
+    task = {"resultType": "complete", "taskId": "t", "status": "input_required",
+            "createdAt": "2025-11-25T10:30:00Z", "lastUpdatedAt": "2025-11-25T10:30:00Z",
+            "ttlMs": 60000, "inputRequests": ex["inputRequests"]}
+    check("the tasks spec's input_required shape fits GetTaskResult",
+          task_valid("GetTaskResult", task), [])
+    check("an input_required task without inputRequests is rejected",
+          bool(task_valid("GetTaskResult", {k: v for k, v in task.items() if k != "inputRequests"})),
+          True)
 
-print("question(): refusals (ValueError: a handler bug)")
-for label, fields in [
-    ("a nested object (a TypedDict field)", {"who": Contact}),
-    ("a list of ints", {"xs": list[int]}),
-    ("a dict", {"d": dict}),
-    ("a set", {"s": set[str]}),
-    ("a tuple", {"t": tuple[str, str]}),
-    ("an Enum with int values", {"l": Level}),
-    ("a Literal of ints", {"l": Literal[1, 2]}),
-    ("a union of two types", {"u": int | str}),
-    ("Any-like: object", {"o": object}),
-    ("a string annotation", {"s": "str"}),
-    ("a non-str field name", {1: str}),
-    ("an empty field name", {"": str}),
-    ("fields that are not a dict or class", 5),
-    ("a plain class", Color),
-    ("a schema with a nested object",
-     {"type": "object", "properties": {"o": {"type": "object", "properties": {}}}}),
-    ("a schema with an unsupported keyword",
-     {"type": "object", "properties": {"s": {"type": "string", "pattern": "x"}}}),
-    ("a schema with an unknown format",
-     {"type": "object", "properties": {"s": {"type": "string", "format": "ipv4"}}}),
-    ("a schema whose required names a missing property",
-     {"type": "object", "properties": {}, "required": ["x"]}),
-    ("a schema with an array of free strings",
-     {"type": "object", "properties": {"a": {"type": "array", "items": {"type": "string"}}}}),
-    ("a schema with $defs", {"type": "object", "properties": {}, "$defs": {}}),
-    ("a titled option without its title",
-     {"type": "object", "properties": {"e": {"type": "string", "oneOf": [{"const": "a"}]}}}),
-    ("a schema with a non-str enum",
-     {"type": "object", "properties": {"e": {"type": "string", "enum": [1]}}}),
-]:
-    check(f"refused: {label}", raises(lambda f=fields: question("x", f), ValueError),
-          "ValueError")
-check("message must be a str", raises(lambda: question(5, {}), TypeError), "TypeError")
-for bad in ("has space", "", "k" * 65, "é", 5):
-    check(f"key {bad!r} refused", raises(lambda b=bad: question("x", {}, key=b), ValueError),
-          "ValueError")
-check("a key of 64 of [A-Za-z0-9_.-] is fine",
-      question("x", {}, key="aZ0_.-" + "k" * 58).key, "aZ0_.-" + "k" * 58)
-for bad in ("not a url", "/relative", "https://", "https://ex ample.com", 5, None):
-    check(f"url_question: {bad!r} refused",
-          raises(lambda b=bad: url_question("x", b), ValueError), "ValueError")
-check("input_request: elicitation/create refused (use question)",
-      raises(lambda: input_request("elicitation/create", {}), ValueError), "ValueError")
-check("input_request: an unknown method refused",
-      raises(lambda: input_request("tools/call", {}), ValueError), "ValueError")
-check("input_request: params not a dict refused",
-      raises(lambda: input_request("roots/list", [1]), ValueError), "ValueError")
-check("input_request: params not JSON refused",
-      raises(lambda: input_request("roots/list", {"x": object()}), ValueError), "ValueError")
 
-print("Answer")
-a = Answer("accept", {"x": 1})
-check("accept: the flags", (a.accepted, a.declined, a.cancelled), (True, False, False))
-check("accept: a field and get", (a["x"], a.get("x"), a.get("y", "d")), (1, 1, "d"))
-check("accept: a missing field is a KeyError", raises(lambda: a["y"], KeyError), "KeyError")
-d = Answer("decline")
-check("decline: the flags and no content",
-      (d.accepted, d.declined, d.cancelled, d.content), (False, True, False, None))
-check("decline: answer['x'] is a KeyError", raises(lambda: d["x"], KeyError), "KeyError")
-check("decline: get gives the default", d.get("x", 7), 7)
-check("cancel: the flags", Answer("cancel").cancelled, True)
-check("repr names fields, never values", repr(Answer("accept", {"pw": MARK})),
-      "Answer('accept', fields=['pw'])")
-check("equality", (Answer("accept", {"a": 1}) == Answer("accept", {"a": 1}),
-                   Answer("decline") == Answer("cancel")), (True, False))
+def api_suite():
+    print("question(): fields in each accepted form")
+    q = question("Hi", {"confirm": bool, "note": str | None})
+    check("a dict of types: the schema", q.params, {
+        "mode": "form", "message": "Hi",
+        "requestedSchema": {"type": "object",
+                            "properties": {"confirm": {"type": "boolean"}, "note": {"type": "string"}},
+                            "required": ["confirm"]}})
+    check("... is a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
+    q = question("All", {"s": str, "i": int, "f": float, "b": bool, "d": datetime.date,
+                         "dt": datetime.datetime, "c": Color, "l": Literal["x", "y"],
+                         "m": list[Color], "lm": list[Literal["p", "q"]]})
+    check("every allowed type", q.params["requestedSchema"]["properties"], {
+        "s": {"type": "string"}, "i": {"type": "integer"}, "f": {"type": "number"},
+        "b": {"type": "boolean"}, "d": {"type": "string", "format": "date"},
+        "dt": {"type": "string", "format": "date-time"},
+        "c": {"type": "string", "enum": ["red", "green"]},
+        "l": {"type": "string", "enum": ["x", "y"]},
+        "m": {"type": "array", "items": {"type": "string", "enum": ["red", "green"]}},
+        "lm": {"type": "array", "items": {"type": "string", "enum": ["p", "q"]}}})
+    check("... all required", q.params["requestedSchema"]["required"],
+          ["s", "i", "f", "b", "d", "dt", "c", "l", "m", "lm"])
+    check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
+    q = question("C", Contact)
+    check("a TypedDict: NotRequired and X | None are not required", q.params["requestedSchema"], {
+        "type": "object", "properties": {"name": {"type": "string"}, "email": {"type": "string"},
+                                         "age": {"type": "integer"}}, "required": ["name"]})
+    q = question("B", Booking)
+    check("a dataclass: a field with a default is not required", q.params["requestedSchema"], {
+        "type": "object", "properties": {"when": {"type": "string", "format": "date"},
+                                         "seats": {"type": "integer"}}, "required": ["when"]})
+    q = question("R", RAW_SCHEMA)
+    check("a ready JSON Schema: kept as given", q.params["requestedSchema"], RAW_SCHEMA)
+    check("... and copied, not shared", q.params["requestedSchema"] is RAW_SCHEMA, False)
+    check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
+    check("an optional enum is not required",
+          question("O", {"color": Color | None}).params["requestedSchema"],
+          {"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "green"]}}})
+    check("an empty form (a plain confirmation) is allowed",
+          question("OK?", {}).params["requestedSchema"], {"type": "object", "properties": {}})
+    check("a field named 'type' in a dict of types is a field, not a schema",
+          question("T", {"type": str}).params["requestedSchema"]["properties"],
+          {"type": {"type": "string"}})
+    q = url_question("Go", "https://example.com/a?b=1")
+    check("url_question: the request", q.request(), {
+        "method": "elicitation/create",
+        "params": {"mode": "url", "message": "Go", "url": "https://example.com/a?b=1"}})
+    check("... a valid ElicitRequest", mcp_valid("ElicitRequest", q.request()), [])
+    q = input_request("roots/list", None)
+    check("input_request: roots/list, params None is {}", q.request(),
+          {"method": "roots/list", "params": {}})
+    check("... a valid InputRequest", mcp_valid("InputRequest", q.request()), [])
+    q = input_request("sampling/createMessage", {"messages": [], "maxTokens": 5}, key="s1")
+    check("input_request: sampling, an explicit key",
+          (q.request()["method"], q.key), ("sampling/createMessage", "s1"))
 
-print("server options: secret= and ask_ttl=; TaskTokens' 32-byte minimum")
-mini = MCP("mini", "1")
-for bad in ("short", "x" * 31, b"y" * 31, ["x" * 32, "short"], [], 12345, "é" * 15):
-    check(f"secret={bad!r:.24} refused", raises(lambda b=bad: Server(mini, secret=b), ValueError),
-          "ValueError")
-for good in ("x" * 32, b"y" * 32, ["x" * 32, b"z" * 40], "é" * 16):
-    check(f"secret={good!r:.24} accepted", raises(lambda g=good: Server(mini, secret=g),
-                                                  Exception), None)
-for bad in (0, -1, float("inf"), float("nan"), True, "60", None):
-    check(f"ask_ttl={bad!r} refused",
-          raises(lambda b=bad: Server(mini, secret=SECRET, ask_ttl=b), ValueError), "ValueError")
-check("ask_ttl is checked without a secret too",
-      raises(lambda: Server(mini, ask_ttl=0), ValueError), "ValueError")
-check("ASK_TTL is the default", (ASK_TTL, Server(mini).ask_ttl), (600.0, 600.0))
-check("TaskTokens refuses 31 bytes", raises(lambda: TaskTokens("x" * 31), ValueError),
-      "ValueError")
-check("TaskTokens refuses 31 bytes in a rotation list",
-      raises(lambda: TaskTokens(["x" * 32, b"y" * 31]), ValueError), "ValueError")
-check("TaskTokens takes 32 bytes", type(TaskTokens(b"x" * 32)).__name__, "TaskTokens")
+    print("question(): refusals (ValueError: a handler bug)")
+    for label, fields in [
+        ("a nested object (a TypedDict field)", {"who": Contact}),
+        ("a list of ints", {"xs": list[int]}),
+        ("a list of strings", {"tags": list[str]}),
+        ("a bare list", {"xs": list}),
+        ("bytes", {"blob": bytes}),
+        ("a dataclass as a field", {"thing": Booking}),
+        ("a dict", {"d": dict}),
+        ("a set", {"s": set[str]}),
+        ("a tuple", {"t": tuple[str, str]}),
+        ("an Enum with int values", {"l": Level}),
+        ("a Literal of ints", {"l": Literal[1, 2]}),
+        ("a union of two types", {"u": int | str}),
+        ("Any-like: object", {"o": object}),
+        ("a string annotation", {"s": "str"}),
+        ("a non-str field name", {1: str}),
+        ("an empty field name", {"": str}),
+        ("fields that are not a dict or class", 5),
+        ("a plain class", Color),
+        ("a schema with a nested object",
+         {"type": "object", "properties": {"o": {"type": "object", "properties": {}}}}),
+        ("a schema with an unsupported keyword",
+         {"type": "object", "properties": {"s": {"type": "string", "pattern": "x"}}}),
+        ("a schema with an unknown format",
+         {"type": "object", "properties": {"s": {"type": "string", "format": "ipv4"}}}),
+        ("a schema whose required names a missing property",
+         {"type": "object", "properties": {}, "required": ["x"]}),
+        ("a schema with an array of free strings",
+         {"type": "object", "properties": {"a": {"type": "array", "items": {"type": "string"}}}}),
+        ("a schema with $defs", {"type": "object", "properties": {}, "$defs": {}}),
+        ("a titled option without its title",
+         {"type": "object", "properties": {"e": {"type": "string", "oneOf": [{"const": "a"}]}}}),
+        ("a schema with a non-str enum",
+         {"type": "object", "properties": {"e": {"type": "string", "enum": [1]}}}),
+    ]:
+        check(f"refused: {label}", raises(lambda f=fields: question("x", f), ValueError),
+              "ValueError")
+    check("message must be a str", raises(lambda: question(5, {}), TypeError), "TypeError")
+    for bad in ("has space", "", "k" * 65, "é", "a/b", "a:b", 5):
+        check(f"key {bad!r} refused", raises(lambda b=bad: question("x", {}, key=b), ValueError),
+              "ValueError")
+    check("a key of 64 of [A-Za-z0-9_.-] is fine",
+          question("x", {}, key="aZ0_.-" + "k" * 58).key, "aZ0_.-" + "k" * 58)
+    for bad in ("not a url", "/relative", "https://", "https://ex ample.com", 5, None):
+        check(f"url_question: {bad!r} refused",
+              raises(lambda b=bad: url_question("x", b), ValueError), "ValueError")
+    check("input_request: elicitation/create refused (use question)",
+          raises(lambda: input_request("elicitation/create", {}), ValueError), "ValueError")
+    check("input_request: an unknown method refused",
+          raises(lambda: input_request("tools/call", {}), ValueError), "ValueError")
+    check("input_request: params not a dict refused",
+          raises(lambda: input_request("roots/list", [1]), ValueError), "ValueError")
+    check("input_request: params not JSON refused",
+          raises(lambda: input_request("roots/list", {"x": object()}), ValueError), "ValueError")
 
-print("a tool with runner= takes no Context, so it cannot ask")
+    print("Answer")
+    a = Answer("accept", {"x": 1})
+    check("accept: the flags", (a.accepted, a.declined, a.cancelled), (True, False, False))
+    check("accept: a field and get", (a["x"], a.get("x"), a.get("y", "d")), (1, 1, "d"))
+    check("accept: a missing field is a KeyError", raises(lambda: a["y"], KeyError), "KeyError")
+    d = Answer("decline")
+    check("decline: the flags and no content",
+          (d.accepted, d.declined, d.cancelled, d.content), (False, True, False, None))
+    check("decline: answer['x'] is a KeyError", raises(lambda: d["x"], KeyError), "KeyError")
+    check("decline: get gives the default", d.get("x", 7), 7)
+    check("cancel: the flags", Answer("cancel").cancelled, True)
+    check("repr names fields, never values", repr(Answer("accept", {"pw": MARK})),
+          "Answer('accept', fields=['pw'])")
+    check("equality", (Answer("accept", {"a": 1}) == Answer("accept", {"a": 1}),
+                       Answer("decline") == Answer("cancel")), (True, False))
+    check("CannotAsk is a plain Exception, which a handler may catch",
+          issubclass(CannotAsk, Exception), True)
 
 
 class _NoRunner:
@@ -779,27 +888,77 @@ def _ctx_tool(ctx: Context) -> str:
     return "x"
 
 
-check("registering one is refused",
-      raises(lambda: MCP("r", "1").tool(_ctx_tool, task=True, runner=_NoRunner()), ValueError),
-      "ValueError")
+def options_suite():
+    print("server options: secret= and ask_ttl=; TaskTokens' 32-byte minimum")
+    mini = MCP("mini", "1")
+    for bad in ("short", "x" * 31, b"y" * 31, ["x" * 32, "short"], [], 12345, "é" * 15):
+        check(f"secret={bad!r:.24} refused", raises(lambda b=bad: Server(mini, secret=b), ValueError),
+              "ValueError")
+    for good in ("x" * 32, b"y" * 32, ["x" * 32, b"z" * 40], "é" * 16):
+        check(f"secret={good!r:.24} accepted", raises(lambda g=good: Server(mini, secret=g),
+                                                      Exception), None)
+    for bad in (0, -1, float("inf"), float("nan"), True, "60", None):
+        check(f"ask_ttl={bad!r} refused",
+              raises(lambda b=bad: Server(mini, secret=SECRET, ask_ttl=b), ValueError), "ValueError")
+    check("ask_ttl is checked without a secret too",
+          raises(lambda: Server(mini, ask_ttl=0), ValueError), "ValueError")
+    check("ASK_TTL is the default", (ASK_TTL, Server(mini).ask_ttl), (600.0, 600.0))
+    check("TaskTokens refuses 31 bytes", raises(lambda: TaskTokens("x" * 31), ValueError),
+          "ValueError")
+    check("TaskTokens refuses 31 bytes in a rotation list",
+          raises(lambda: TaskTokens(["x" * 32, b"y" * 31]), ValueError), "ValueError")
+    check("TaskTokens takes 32 bytes", type(TaskTokens(b"x" * 32)).__name__, "TaskTokens")
 
-print("the store: input_required (docs/design/ask.md, section 3)")
-check("TASK_STATUSES gains input_required, which is not terminal",
-      ("input_required" in TASK_STATUSES, "input_required" in TASK_TERMINAL), (True, False))
-st = MemoryTaskStore()
-QS = {"q1": question("x", {}).request()}
-st.create(TaskRecord(task_id="t", owner=None, tool="x", status="working", created=1.0,
-                     updated=1.0, deadline=50.0, expires=100.0))
-check("a new record has no input_requests", st.get("t", 2).input_requests, None)
-check("working -> input_required stores the questions",
-      (st.transition("t", 2, expect="working", status="input_required", input_requests=QS),
-       st.get("t", 2).input_requests), (True, QS))
-check("set_message, heartbeat, and request_cancel apply while input_required",
-      (st.set_message("t", "m", 3), st.heartbeat("t", 3), st.request_cancel("t", 3)),
-      (True, False, True))
-check("a tuple expect leaves input_required for working, clearing the questions",
-      (st.transition("t", 4, expect=("working", "input_required"), status="working"),
-       st.get("t", 4).input_requests), (True, None))
+    print("a tool with runner= takes no Context, so it cannot ask")
+    check("registering one is refused",
+          raises(lambda: MCP("r", "1").tool(_ctx_tool, task=True, runner=_NoRunner()), ValueError),
+          "ValueError")
+
+    print("a secret generator")
+    made = new_secret()
+    check("new_secret(): a str of URL-safe characters, well over 32 bytes",
+          (isinstance(made, str), bool(re.fullmatch(r"[A-Za-z0-9_-]{64}", made))), (True, True))
+    check("  different every time", len({new_secret() for _ in range(50)}), 50)
+    check("  accepted as a server secret", isinstance(Server(MCP("g", "1"), secret=made), Server),
+          True)
+    check("  and as a TaskTokens secret",
+          TaskTokens(made).read(TaskTokens(made).issue({}, 1.0), 2.0), ({}, 1.0))
+    run = subprocess.run([sys.executable, "-m", "micromcp", "secret"], capture_output=True,
+                         text=True, env={**os.environ}, timeout=30)
+    line = run.stdout.strip()
+    check("`python -m micromcp secret` prints one secret and nothing else",
+          (run.returncode, bool(re.fullmatch(r"[A-Za-z0-9_-]{64}", line)), run.stderr),
+          (0, True, ""))
+    check("  which a server accepts", isinstance(Server(MCP("g", "1"), secret=line), Server), True)
+    run = subprocess.run([sys.executable, "-m", "micromcp", "nope"], capture_output=True, text=True,
+                         env={**os.environ}, timeout=30)
+    check("an unknown command: usage, exit 2", (run.returncode, "usage:" in run.stdout), (2, True))
+    try:
+        TaskTokens("short")
+        told = ""
+    except ValueError as exc:
+        told = str(exc)
+    check("a short secret's error says how to make one", "python -m micromcp secret" in told, True)
+
+
+def store_suite():
+    print("the store: input_required (docs/design/ask.md, section 3)")
+    check("TASK_STATUSES gains input_required, which is not terminal",
+          ("input_required" in TASK_STATUSES, "input_required" in TASK_TERMINAL), (True, False))
+    st = MemoryTaskStore()
+    QS = {"q1": question("x", {}).request()}
+    st.create(TaskRecord(task_id="t", owner=None, tool="x", status="working", created=1.0,
+                         updated=1.0, deadline=50.0, expires=100.0))
+    check("a new record has no input_requests", st.get("t", 2).input_requests, None)
+    check("working -> input_required stores the questions",
+          (st.transition("t", 2, expect="working", status="input_required", input_requests=QS),
+           st.get("t", 2).input_requests), (True, QS))
+    check("set_message, heartbeat, and request_cancel apply while input_required",
+          (st.set_message("t", "m", 3), st.heartbeat("t", 3), st.request_cancel("t", 3)),
+          (True, False, True))
+    check("a tuple expect leaves input_required for working, clearing the questions",
+          (st.transition("t", 4, expect=("working", "input_required"), status="working"),
+           st.get("t", 4).input_requests), (True, None))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -819,6 +978,13 @@ def inline_suite(kind):
     check(T + "the explicit key, an elicitation/create",
           (list(res["inputRequests"]), res["inputRequests"]["user_name"]["method"]),
           (["user_name"], "elicitation/create"))
+    params = res["inputRequests"]["user_name"]["params"]
+    check(T + "the request: mode form, the message, a required string",
+          params, {"mode": "form", "message": "What is your name?",
+                   "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}},
+                                       "required": ["name"]}})
+    check(T + "... a valid ElicitRequest (official schema)",
+          mcp_valid("ElicitRequest", res["inputRequests"]["user_name"]), [])
     check(T + "no isError, no ttlMs, no cacheScope",
           ("isError" in res, "ttlMs" in res, "cacheScope" in res), (False, False, False))
     check(T + "the server _meta is there", "io.modelcontextprotocol/serverInfo" in res["_meta"],
@@ -827,7 +993,18 @@ def inline_suite(kind):
               state=res["requestState"], rid=2)
     check(T + "the retry completes", (r2[0], result(r2)["resultType"], text(r2)),
           (200, "complete", "Hello, Alice!"))
+    check(T + "... and its result carries no requestState, no isError",
+          ("requestState" in result(r2), "isError" in result(r2)), (False, False))
     check(T + "valid as CallToolResult", mcp_valid("CallToolResult", result(r2)), [])
+
+    r = call(c, "confirm_delete", {"filename": "f"})        # tasks not declared: ALL only
+    check(T + "a task=True tool called without the extension asks by MRTR",
+          result(r)["resultType"], "input_required")
+
+    r = call(c, "add", {"a": 2, "b": 3})
+    check(T + "a tool that asks nothing is untouched by all this",
+          (r[0], result(r)["resultType"], result(r)["structuredContent"]),
+          (200, "complete", {"sum": 5}))
 
     print(f"{kind}: inputResponses without requestState, extra keys, wrong keys")
     r = call(c, "greet", responses={"user_name": accept({"name": "Bo"}),
@@ -915,6 +1092,10 @@ def inline_suite(kind):
     check(T + "four requests, one round", sorted(q["method"] for q in reqs.values()),
           ["elicitation/create", "elicitation/create", "roots/list", "sampling/createMessage"])
     check(T + "valid as InputRequiredResult", mcp_valid("InputRequiredResult", res), [])
+    sampling = next(q for q in reqs.values() if q["method"] == "sampling/createMessage")
+    check(T + "the raw sampling request's params pass through", sampling["params"],
+          {"messages": [{"role": "user", "content": {"type": "text", "text": "Hi"}}],
+           "maxTokens": 10})
     check(T + "the raw request's explicit key, the rest default",
           ("client_roots" in reqs, sum(bool(DEFAULT_KEY.match(k)) for k in reqs)), (True, 3))
     every = answer_all(res, {"name": "Cy"})
@@ -928,10 +1109,43 @@ def inline_suite(kind):
     check(T + "the rest answered, the first half from the state: complete",
           result(r3)["structuredContent"],
           {"name": "Cy", "url": ["accept", None], "sample": True, "roots": "file:///r"})
+    r = call(c, "mixed", responses={**every, form_key: accept({"name": 5})},
+             state=res["requestState"])
+    check(T + "one answer unusable, the rest usable: only that one is asked again",
+          list(result(r)["inputRequests"]), [form_key])
+    r = call(c, "twins")
+    check(T + "two identical questions in one ask_all: two distinct default keys",
+          len(result(r)["inputRequests"]), 2)
+
+    print(f"{kind}: raw answers must have the shape of their result")
+    both = {"sampling": {}, "roots": {}}
+    r1 = call(c, "raw", caps=both)
+    st = result(r1)["requestState"]
+    good_said = {"role": "assistant", "model": "m1", "content": {"type": "text", "text": "hi"}}
+    r2 = call(c, "raw", caps=both, state=st,
+              responses={"said": {"garbage": True}, "roots": {"roots": "nope"}})
+    check(T + "answers without their result's shape are asked again, both",
+          (result(r2)["resultType"], sorted(result(r2)["inputRequests"])),
+          ("input_required", ["roots", "said"]))
+    r3 = call(c, "raw", caps=both, state=result(r2)["requestState"],
+              responses={"said": good_said, "roots": {"roots": [{"uri": "file:///a"}, {"uri": 3}]}})
+    check(T + "  a roots entry without a string uri is unusable; the good answer is kept",
+          sorted(result(r3)["inputRequests"]), ["roots"])
+    r4 = call(c, "raw", caps=both, state=result(r3)["requestState"],
+              responses={"roots": {"roots": [{"uri": "file:///a"}]}})
+    check(T + "  well-shaped answers complete the call", text(r4), "m1 1")
+    r5 = call(c, "raw", caps=both, state=st,
+              responses={"said": {**good_said, "content": [{"type": "text", "text": "a"}]},
+                         "roots": {"roots": []}})
+    check(T + "  sampling content may be one block or a list", text(r5), "m1 0")
 
     print(f"{kind}: every type, converted as a tool's arguments are")
     r1 = call(c, "typed")
     k = list(result(r1)["inputRequests"])[0]
+    wire = result(r1)["inputRequests"][k]["params"]
+    check(T + "the form on the wire: a valid ElicitRequestFormParams, the optional one not required",
+          (mcp_valid("ElicitRequestFormParams", wire), wire["requestedSchema"]["required"]),
+          ([], ["s", "i", "f", "b", "d", "dt", "c", "l", "m"]))
     r2 = call(c, "typed", responses={k: accept({
         "s": "x", "i": 5.0, "f": 1.5, "b": True, "d": "2026-01-02",
         "dt": "2026-01-02T03:04:05+00:00", "c": "green", "l": "y", "m": ["red", "green"]})},
@@ -1008,6 +1222,7 @@ def inline_suite(kind):
     for kind_, caps, phrase in [("form", {}, "elicitation capability"),
                                 ("form", {"elicitation": {"url": {}}}, "elicitation capability"),
                                 ("url", FORM, "with URL mode"),
+                                ("url", {}, "elicitation capability"),
                                 ("sampling", FORM, "sampling capability"),
                                 ("roots", FORM, "roots capability")]:
         r = call(c, "guarded", {"kind": kind_}, caps=caps)
@@ -1017,6 +1232,7 @@ def inline_suite(kind):
         r = call(c, "guarded", {"kind": kind_}, caps=caps)
         check(T + f"{kind_} with its capability: asked", result(r)["resultType"],
               "input_required")
+    n = len(CAPTURE.records)
     r = call(c, "unguarded", caps={})
     check(T + "CannotAsk uncaught: -32021 under 400, naming the capability to declare",
           (error(r)[:2], r[1]["error"].get("data")),
@@ -1024,6 +1240,20 @@ def inline_suite(kind):
     r = call(c, "unguarded", caps={"elicitation": {"url": {}}})
     check(T + "  a client with URL mode only is told form mode is what is missing",
           r[1]["error"]["data"], {"requiredCapabilities": {"elicitation": {"form": {}}}})
+    r = call(c, "unguarded", {"kind": "sampling"}, caps=FORM)
+    check(T + "  a raw sampling request names sampling",
+          (error(r)[:2], r[1]["error"].get("data")),
+          ((400, -32021), {"requiredCapabilities": {"sampling": {}}}))
+    r = rpc(c, "prompts/get", {"name": "needs_url"}, caps=FORM)
+    check(T + "  a prompt: -32021 naming URL mode, not a 500",
+          (error(r)[:2], r[1]["error"]["data"]),
+          ((400, -32021), {"requiredCapabilities": {"elicitation": {"url": {}}}}))
+    r = rpc(c, "resources/read", {"uri": "ask://needs"}, caps=FORM)
+    check(T + "  a resource: -32021 naming roots, not a 500",
+          (error(r)[:2], r[1]["error"]["data"]),
+          ((400, -32021), {"requiredCapabilities": {"roots": {}}}))
+    check(T + "  none of these is logged as a handler failure",
+          [x.getMessage() for x in CAPTURE.records[n:] if x.levelno >= logging.WARNING], [])
     r = call(c, "capped", caps={"sampling": {}})
     methods = [q["method"] for q in result(r)["inputRequests"].values()]
     check(T + "the capability scenario: sampling only, no elicitation",
@@ -1040,9 +1270,14 @@ def inline_suite(kind):
 
     print(f"{kind}: a handler cannot swallow the stop")
     COUNTS.clear()
-    r = call(c, "swallow")
-    check(T + "except Exception does not catch it; finally runs",
-          (result(r)["resultType"], COUNTS.get("swallow_finally")), ("input_required", 1))
+    for name, counter in (("swallow", "swallow_finally"), ("swallow_sync", "swallow_sync_finally")):
+        r = call(c, name)
+        check(T + f"{name}: except Exception does not catch it; finally runs",
+              (result(r)["resultType"], COUNTS.get(counter)), ("input_required", 1))
+        k = list(result(r)["inputRequests"])[0]
+        r2 = call(c, name, responses={k: accept({"a": "v"})}, state=result(r)["requestState"])
+        check(T + f"{name}: the retry completes", (text(r2), COUNTS.get(counter)),
+              ("answered", 2))
 
     print(f"{kind}: sync handlers")
     r1 = call(c, "sync_greet")
@@ -1086,6 +1321,10 @@ def inline_suite(kind):
                                "inputResponses": {"user_context": accept({"context": "x"})},
                                "requestState": res["requestState"]})
     check(T + "prompts/get: another argument with the old state is refused", error(r), REFUSED)
+    r = call(c, "pick", {"topic": "cats"},
+             responses={"user_context": accept({"context": "a box"})}, state=res["requestState"])
+    check(T + "a prompts/get state on tools/call of the same name and arguments: refused",
+          error(r), REFUSED)
     r1 = rpc(c, "resources/read", {"uri": "res://ask/door"})
     res = result(r1)
     check(T + "resources/read: an InputRequiredResult", res["resultType"], "input_required")
@@ -1115,20 +1354,42 @@ def inline_suite(kind):
         ("tampered (a suffix)", good + "-TAMPERED"),
         ("tampered (one character)", good[:i] + ("A" if good[i] != "A" else "B") + good[i + 1:]),
         ("tampered (the body re-signed by nobody)", "e30." + good.split(".")[1]),
+        ("truncated", good[:-4]),
+        ("extended", good + "AAAA"),
+        ("the parts swapped", ".".join(good.split(".")[::-1])),
         ("not a token at all", "hello"),
         ("an empty string", ""),
         ("longer than the cap", "a" * 3_000_000),
     ]:
         check(T + f"{label}: -32602, 400, the fixed message",
               error(call(c, "greet", responses=resp, state=state)), REFUSED)
+    parts = good.split(".")
+    for i, part in enumerate(parts):
+        if len(part) >= 3:
+            flipped = part[:len(part) // 2] + ("B" if part[len(part) // 2] != "B" else "C") \
+                + part[len(part) // 2 + 1:]
+            bad = ".".join(parts[:i] + [flipped] + parts[i + 1:])
+            check(T + f"part {i + 1} of {len(parts)} tampered in its middle: refused",
+                  error(call(c, "greet", responses=resp, state=bad)), REFUSED)
+    r = call(c, "greet", responses=resp, state=good + "-TAMPERED")
+    check(T + "a refusal says nothing more: no data, the state not echoed",
+          ("data" in r[1]["error"], (good + "-TAMPERED") in r[3].decode()), (False, False))
     for label, state in [("a number", 123), ("null", None), ("an object", {"s": good}),
                          ("a list", [good])]:
         r = rpc(c, "tools/call", {"name": "greet", "arguments": {}, "inputResponses": resp,
                                   "requestState": state})
         check(T + f"requestState {label}: refused the same way", error(r), REFUSED)
+    COUNTS.clear()
     other = result(call(c, "confirm"))["requestState"]
     check(T + "another tool's state: refused", error(call(c, "greet", responses=resp,
                                                           state=other)), REFUSED)
+    call(c, "confirm", responses=resp, state=good)
+    call(c, "confirm", responses=resp, state="junk")
+    check(T + "the handler never ran for a refused retry", COUNTS.get("confirm_before"), 1)
+    r = call(c, "greet", state=good)
+    check(T + "requestState without inputResponses: asked again, under the same key",
+          (result(r)["resultType"], list(result(r)["inputRequests"])),
+          ("input_required", ["user_name"]))
     ra = call(c, "named", {"who": "ann"})
     sa = result(ra)["requestState"]
     ka = list(result(ra)["inputRequests"])[0]
@@ -1140,8 +1401,9 @@ def inline_suite(kind):
           REFUSED)
     check(T + "an added argument: refused",
           error(call(c, "named", {"who": "ann", "x": 1}, state=sa)), REFUSED)
-    for label, responses in [("a list", [1]), ("a string", "x"), ("null", None),
+    for label, responses in [("a list", [1]), ("a string", "x"), ("null", None), ("a number", 5),
                              ("a value not an object", {"user_name": 12345}),
+                             ("a value that is null", {"user_name": None}),
                              ("a value that is a list", {"user_name": []})]:
         r = rpc(c, "tools/call", {"name": "greet", "arguments": {}, "inputResponses": responses})
         check(T + f"inputResponses {label}: -32602",
@@ -1160,12 +1422,18 @@ def inline_suite(kind):
     c2, _ = server(kind, secret=SECRET)
     r = call(c2, "greet", responses=resp, state=good)
     check(T + "a retry reaching another worker completes", text(r), "Hello, Eve!")
-    c3, _ = server(kind, secret="a-completely-different-secret-of-32b")
+    c3, _ = server(kind, secret=OTHER_SECRET)
     check(T + "an instance with another secret refuses it",
           error(call(c3, "greet", responses=resp, state=good)), REFUSED)
-    c4, _ = server(kind, secret=[SECRET.replace("0001", "0009"), SECRET])
+    c4, _ = server(kind, secret=[OLD_SECRET.encode(), SECRET])
     check(T + "rotation: a list whose second secret signed it accepts it",
           text(call(c4, "greet", responses=resp, state=good)), "Hello, Eve!")
+    fresh = result(call(c4, "greet"))["requestState"]
+    c6, _ = server(kind, secret=OLD_SECRET)
+    check(T + "rotation: a new state is signed with the first secret (it alone verifies it)",
+          text(call(c6, "greet", responses=resp, state=fresh)), "Hello, Eve!")
+    check(T + "... and a server without the first secret refuses it",
+          error(call(c2, "greet", responses=resp, state=fresh)), REFUSED)
     c5, _ = server(kind)
     check(T + "a server with no secret refuses any requestState",
           error(call(c5, "greet", responses=resp, state=good)), REFUSED)
@@ -1200,6 +1468,12 @@ def inline_suite(kind):
     check(T + "... and when a state is read",
           error(call(ca, "greet", responses=resp, state=sa, user="nosub")),
           (500, -32603, "Internal error"))
+    r1 = call(ca, "greet", user="alice:c1")
+    sa = result(r1)["requestState"]
+    check(T + "the same iss and sub through another client is the same owner",
+          text(call(ca, "greet", responses=resp, state=sa, user="alice:c2")), "Hello, Eve!")
+    check(T + "another sub of the same issuer: refused",
+          error(call(ca, "greet", responses=resp, state=sa, user="bob:c1")), REFUSED)
     cb, _ = server(kind, secret=SECRET, authenticate=users,
                    task_owner=lambda p: "tenant-1")
     r1 = call(cb, "greet", user="alice")
@@ -1255,6 +1529,9 @@ def inline_suite(kind):
           result(r)["structuredContent"], {"form": False, "url": False})
     r = call(cl, "greet", legacy=True)
     check(T + "ask: CannotAsk, an isError result",
+          (r[0], result(r).get("isError"), "2025-era" in text(r)), (200, True, True))
+    r = call(cl, "greet", legacy=True, sse=True)
+    check(T + "a 2025-era client that accepts SSE: the same isError result",
           (r[0], result(r).get("isError"), "2025-era" in text(r)), (200, True, True))
     r = call(cl, "greet", legacy=True, state="junk", responses={"user_name": 5})
     check(T + "a 2025-era request's requestState and inputResponses are not this era's: "
@@ -1313,6 +1590,8 @@ def wait_status(c, tid, statuses, limit=60.0, keys=None):
     end = time.monotonic() + limit
     while True:
         r = result(tget(c, tid)) or {}
+        if r and task_valid("GetTaskResult", r):
+            BAD_POLLS.append((r.get("status"), task_valid("GetTaskResult", r)))
         if r.get("status") in statuses and (keys is None
                                             or len(r.get("inputRequests", {})) >= keys):
             return r
@@ -1332,6 +1611,7 @@ def task_suite(kind):
     c, app = server(kind, tasks=store)          # no secret=: a task needs none
 
     print(f"\n{kind}: a task pauses at its question (section 3)")
+    COUNTS.clear()
     h = start_task(c, "confirm_delete", {"filename": "a.txt"})
     check(T + "the call answers a task handle, working", (h["resultType"], h["status"]),
           ("task", "working"))
@@ -1352,6 +1632,7 @@ def task_suite(kind):
     ack = tupdate(c, tid, {"q9": accept({"confirm": True})})
     check(T + "an answer to a key not outstanding: acknowledged",
           (ack[0], result(ack)["resultType"]), (200, "complete"))
+    check(T + "... a valid UpdateTaskResult", task_valid("UpdateTaskResult", result(ack)), [])
     check(T + "the ack carries no task fields",
           sorted(set(result(ack)) & {"taskId", "status", "result", "error", "inputRequests"}), [])
     check(T + "... and is ignored", result(tget(c, tid))["status"], "input_required")
@@ -1369,10 +1650,34 @@ def task_suite(kind):
           ("completed", "deleted a.txt"))
     check(T + "the store cleared the questions", store.get(tid, time.time()).input_requests,
           None)
+    check(T + "the handler ran once: it paused at its question, it was not replayed",
+          COUNTS.get("cd_enter"), 1)
     check(T + "a finished task: no inputRequests on the wire", "inputRequests" in done, False)
     ack = tupdate(c, tid, {"q1": accept({"confirm": False})})
     check(T + "tasks/update to a finished task: acknowledged, ignored",
           (result(ack)["resultType"], result(tget(c, tid))["status"]), ("complete", "completed"))
+
+    print(f"{kind}: a decline reaches the handler; answered, the task is working again")
+    tid = start_task(c, "confirm_delete", {"filename": "d.txt"})["taskId"]
+    wait_status(c, tid, ("input_required",))
+    tupdate(c, tid, {"q1": {"action": "decline"}})
+    done = wait_status(c, tid, TASK_TERMINAL)
+    check(T + "a decline in a task: the handler's other branch",
+          (done.get("status"), done["result"]["content"][0]["text"]), ("completed", "kept"))
+    GATE.clear()
+    try:
+        tid = start_task(c, "t_resume")["taskId"]
+        wait_status(c, tid, ("input_required",))
+        tupdate(c, tid, {"q1": accept({"ok": True})})
+        # The handler holds at GATE after its question, so nothing but the
+        # return to working can end the task's wait.
+        g = wait_status(c, tid, ("working", "completed", "failed"))
+        check(T + "answered: working again, no questions, the handler held after its ask",
+              (g.get("status"), "inputRequests" in g), ("working", False))
+    finally:
+        GATE.set()
+    check(T + "... then it finishes", wait_status(c, tid, TASK_TERMINAL)["result"]["content"][0]["text"],
+          "went True")
 
     print(f"{kind}: two questions at once, answered one at a time (sync handler)")
     tid = start_task(c, "multi_input")["taskId"]
@@ -1450,6 +1755,7 @@ def task_suite(kind):
           [True])
     check(T + "... the store cleared the questions", store.get(tid, time.time()).input_requests,
           None)
+    check(T + "... and the cancelled task shows none", "inputRequests" in done, False)
     tid = start_task(c, "t_wait")["taskId"]
     wait_status(c, tid, ("input_required",))
     rpc(c, "tasks/cancel", {"taskId": tid}, caps=EXT)
@@ -1486,11 +1792,11 @@ def task_suite(kind):
     tid = start_task(c, "t_probe")["taskId"]
     check(T + "no secret=, a declaring client: can_ask and can_ask_url",
           wait_status(c, tid, TASK_TERMINAL)["result"]["structuredContent"],
-          {"form": True, "url": True})
+          {"form": True, "url": True, "task": True})
     tid = start_task(c, "t_probe", caps={**FORM, **EXT})["taskId"]
     check(T + "the creating call's capabilities decide (form only)",
           wait_status(c, tid, TASK_TERMINAL)["result"]["structuredContent"],
-          {"form": True, "url": False})
+          {"form": True, "url": False, "task": True})
     tid = start_task(c, "t_cannot", caps=EXT)["taskId"]
     done = wait_status(c, tid, TASK_TERMINAL)
     check(T + "a client without elicitation: CannotAsk, a completed isError task",
@@ -1549,7 +1855,11 @@ def task_suite(kind):
     cz, appz = server(kind)
     tid = start_task(cz, "t_wait")["taskId"]
     wait_status(cz, tid, ("input_required",))
-    appz.close()
+    if kind == "ASGI":
+        check(T + "the lifespan shutdown does it, and is answered",
+              cz.lifespan(), ["lifespan.startup.complete", "lifespan.shutdown.complete"])
+    else:
+        appz.close()
     g = result(tget(cz, tid))
     check(T + "failed, server shut down", (g["status"], g["error"]["message"]),
           ("failed", "server shut down"))
@@ -1558,136 +1868,40 @@ def task_suite(kind):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-for kind in ("WSGI", "ASGI"):
-    inline_suite(kind)
-stream_suite()
-for kind in ("WSGI", "ASGI"):
-    task_suite(kind)
-
-print("\nlogs: no secret, state, or answer above debug")
-above = CAPTURE.text(logging.INFO)
-everything = CAPTURE.text(logging.DEBUG)
-check("states were issued (the check below means something)", len(STATES) > 20, True)
-check("no secret in any log line, debug included",
-      any(s in everything for s in (SECRET, OLD_SECRET)), False)
-check("no requestState in any log line, debug included",
-      [s[:20] for s in STATES if s in everything], [])
-check("no answer above debug", MARK in above, False)
-check("the refusal's reason is logged, at debug only",
-      ("requestState refused" in everything, "requestState refused" in above), (True, False))
-check("no 'Task exception was never retrieved' (nothing escaped)",
-      "never retrieved" in everything, False)
-
-print("an unhandled CannotAsk, and raw answers (conformance review)")
-m9 = MCP("review", "1")
+def logs_suite():
+    print("\nlogs and bodies: no secret, state, or answer leaks")
+    above = CAPTURE.text(logging.INFO)
+    everything = CAPTURE.text(logging.DEBUG)
+    bodies = "\n".join(BODIES)
+    check("states were issued (the checks below mean something)", len(STATES) > 20, True)
+    secrets = [SECRET, OLD_SECRET, OTHER_SECRET, OLD_SECRET.encode().hex(),
+               repr(OLD_SECRET.encode())]
+    check("no secret in any log line, debug included",
+          [s[:12] for s in secrets if s in everything], [])
+    check("no secret in any response body", [s[:12] for s in secrets if s in bodies], [])
+    check("no requestState in any log line, debug included",
+          [s[:20] for s in STATES if s in everything], [])
+    check("no answer in any log line, debug included", MARK in everything, False)
+    check("the refusal's reason is logged, at debug only",
+          ("requestState refused" in everything, "requestState refused" in above), (True, False))
+    check("no 'Task exception was never retrieved' (nothing escaped)",
+          "never retrieved" in everything, False)
+    check("every task poll fit the tasks schema", BAD_POLLS, [])
 
 
-@m9.tool
-async def needs_user(ctx: Context) -> str:
-    return (await ctx.ask("ok?", {"ok": bool})).action
+def run():
+    schema_suite()
+    api_suite()
+    options_suite()
+    for kind in ("WSGI", "ASGI"):
+        inline_suite(kind)
+    stream_suite()
+    store_suite()
+    for kind in ("WSGI", "ASGI"):
+        task_suite(kind)
+    logs_suite()
 
 
-@m9.tool(task=True)
-async def needs_user_task(ctx: Context) -> str:
-    return (await ctx.ask("ok?", {"ok": bool})).action
-
-
-@m9.prompt
-async def needs_user_prompt(ctx: Context) -> str:
-    return (await ctx.ask_url("sign in", "https://example.com/in")).action
-
-
-@m9.resource("ask://needs")
-async def needs_user_resource(ctx: Context) -> str:
-    (got,) = await ctx.ask_all(input_request("roots/list", {}))
-    return str(len(got["roots"]))
-
-
-@m9.tool
-async def raw(ctx: Context) -> str:
-    said, roots = await ctx.ask_all(
-        input_request("sampling/createMessage", {"messages": [], "maxTokens": 5}, key="said"),
-        input_request("roots/list", {}, key="roots"))
-    return f"{said['model']} {len(roots['roots'])}"
-
-
-for kind in ("WSGI", "ASGI"):
-    T = f"[{kind}] "
-    cls = Server if kind == "WSGI" else ASGIServer
-    c9 = (WsgiClient if kind == "WSGI" else AsgiClient)(
-        cls(m9, secret=SECRET, tasks=MemoryTaskStore(), legacy="stateless"))
-    n = len(CAPTURE.records)
-    r = call(c9, "needs_user", caps={})
-    check(T + "tool: -32021 under 400, naming elicitation",
-          (error(r)[:2], r[1]["error"]["data"]),
-          ((400, -32021), {"requiredCapabilities": {"elicitation": {}}}))
-    r = rpc(c9, "prompts/get", {"name": "needs_user_prompt"}, caps=FORM)
-    check(T + "prompt: -32021 naming URL mode, not a 500",
-          (error(r)[:2], r[1]["error"]["data"]),
-          ((400, -32021), {"requiredCapabilities": {"elicitation": {"url": {}}}}))
-    r = rpc(c9, "resources/read", {"uri": "ask://needs"}, caps=FORM)
-    check(T + "resource: -32021 naming roots, not a 500",
-          (error(r)[:2], r[1]["error"]["data"]),
-          ((400, -32021), {"requiredCapabilities": {"roots": {}}}))
-    check(T + "none of these is logged as a handler failure",
-          [x.getMessage() for x in CAPTURE.records[n:] if x.levelno >= logging.WARNING], [])
-    r = call(c9, "needs_user", legacy=True)
-    check(T + "a 2025-era call: no -32021 exists there; an isError result",
-          (r[0], result(r).get("isError")), (200, True))
-    h = start_task(c9, "needs_user_task", caps=EXT)        # tasks declared, elicitation not
-    g = wait_status(c9, h["taskId"], ("completed", "failed", "cancelled"))
-    check(T + "in a task: the handler's failure, a completed task with isError",
-          (g.get("status"), g.get("result", {}).get("isError")), ("completed", True))
-
-    both = {"sampling": {}, "roots": {}}
-    r1 = call(c9, "raw", caps=both)
-    st = result(r1)["requestState"]
-    good_said = {"role": "assistant", "model": "m1", "content": {"type": "text", "text": "hi"}}
-    r2 = call(c9, "raw", caps=both, state=st,
-              responses={"said": {"garbage": True}, "roots": {"roots": "nope"}})
-    check(T + "raw answers without their result's shape are asked again, both",
-          (result(r2)["resultType"], sorted(result(r2)["inputRequests"])),
-          ("input_required", ["roots", "said"]))
-    r3 = call(c9, "raw", caps=both, state=result(r2)["requestState"],
-              responses={"said": good_said, "roots": {"roots": [{"uri": "file:///a"}, {"uri": 3}]}})
-    check(T + "  a roots entry without a string uri is unusable; the good answer is kept",
-          sorted(result(r3)["inputRequests"]), ["roots"])
-    r4 = call(c9, "raw", caps=both, state=result(r3)["requestState"],
-              responses={"roots": {"roots": [{"uri": "file:///a"}]}})
-    check(T + "  well-shaped answers complete the call", text(r4), "m1 1")
-    r5 = call(c9, "raw", caps=both, state=st,
-              responses={"said": {**good_said, "content": [{"type": "text", "text": "a"}]},
-                         "roots": {"roots": []}})
-    check(T + "  sampling content may be one block or a list", text(r5), "m1 0")
-
-print("a secret generator")
-import subprocess  # noqa: E402
-
-from micromcp import new_secret  # noqa: E402
-
-made = new_secret()
-check("new_secret(): a str of URL-safe characters, well over 32 bytes",
-      (isinstance(made, str), bool(re.fullmatch(r"[A-Za-z0-9_-]{64}", made))), (True, True))
-check("  different every time", len({new_secret() for _ in range(50)}), 50)
-check("  accepted as a server secret", isinstance(Server(MCP("g", "1"), secret=made), Server), True)
-check("  and as a TaskTokens secret", TaskTokens(made).read(TaskTokens(made).issue({}, 1.0), 2.0),
-      ({}, 1.0))
-env = {**__import__("os").environ}
-run = subprocess.run([sys.executable, "-m", "micromcp", "secret"], capture_output=True, text=True,
-                     env=env, timeout=30)
-line = run.stdout.strip()
-check("`python -m micromcp secret` prints one secret and nothing else",
-      (run.returncode, bool(re.fullmatch(r"[A-Za-z0-9_-]{64}", line)), run.stderr), (0, True, ""))
-check("  which a server accepts", isinstance(Server(MCP("g", "1"), secret=line), Server), True)
-run = subprocess.run([sys.executable, "-m", "micromcp", "nope"], capture_output=True, text=True,
-                     env=env, timeout=30)
-check("an unknown command: usage, exit 2", (run.returncode, "usage:" in run.stdout), (2, True))
-try:
-    TaskTokens("short")
-    told = ""
-except ValueError as exc:
-    told = str(exc)
-check("a short secret's error says how to make one", "python -m micromcp secret" in told, True)
-
+run()
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

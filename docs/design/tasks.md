@@ -818,7 +818,9 @@ Verified:
   `test_celery_tasks` (223, real in-process worker; 30 runs in a row), and two
   black-box suites written from the spec alone, `test_django_tasks_wire`
   (397) and `test_queues_wire` (456). All 28 suites pass on the package and
-  on the one-file bundle.
+  on the one-file bundle. (Each black-box suite has since been merged into
+  its feature's suite: `test_tasks`, `test_django_tasks`,
+  `test_queue_runner`.)
 - Real Celery: a worker process (solo pool), a file-based broker and result
   backend, uvicorn with two web processes: queued, running, completed in the
   worker; failure by class name; a queued job cancelled behind a busy worker;

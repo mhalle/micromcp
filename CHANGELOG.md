@@ -14,6 +14,13 @@
   queue suites, now wait for the thing they read or hold the moment open
   with an event. The slot fix above has a check that holds the task's final
   write open and starts the next task in that gap.
+- **One suite per feature.** Tasks, asking the user, the queue runner, and
+  `DjangoTasks` each had two overlapping suites, one by the implementer and
+  one written from the design. Each pair is now one suite with each behavior
+  checked once: about 10,600 lines of tests became about 6,600, and the
+  default suite executes exactly the lines and branches of the library it
+  did before (94%). `tests/README.md` says how suites here are written,
+  including how they handle time.
 
 ## 0.5.1 — 2026-11-30
 

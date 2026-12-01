@@ -1,8 +1,16 @@
-"""The Tasks extension (io.modelcontextprotocol/tasks), phase 1: a tools/call
-answered with a task handle, then tasks/get, tasks/cancel, and tasks/update,
-over both transports. Covers the tables of docs/design/tasks.md (3.1, 3.2,
-5.3), sections 5.2 to 5.7 and 6.2, and checks every result shape against the
-vendored ext-tasks v2 schema."""
+"""The Tasks extension (io.modelcontextprotocol/tasks): a tools/call answered
+with a task handle, then tasks/get, tasks/cancel, and tasks/update, over both
+transports. One suite for the feature, in the order of docs/design/tasks.md:
+the API of 3.1 and 3.2, the limits of 4, the wire behavior of 5.1 to 5.7, the
+security of 6.2, the explicit store of 7 and 14, and the notes of 11.
+
+Every check that goes through HTTP drives the WSGI `Server` with an environ and
+the `ASGIServer` with scope/receive/send on one long-lived event loop (a task
+outlives the request that created it, so a per-request `asyncio.run` would kill
+it). Result shapes are checked against the vendored ext-tasks v2 schema,
+tests/schemas/tasks-v2.schema.json, when jsonschema is installed. Each section
+runs on its own: an exception inside one is counted as a FAIL named after it,
+and the rest still run."""
 import asyncio
 import datetime
 import io
@@ -13,20 +21,22 @@ import re
 import sys
 import threading
 import time
+import traceback
 from typing import TypedDict
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context, Error,
-                      MemoryTaskStore, Principal, Server, Unauthorized, _Fork)
+from micromcp import (MCP, META_CAPS, META_SUB, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context,
+                      Error, MemoryTaskStore, Principal, Server, Unauthorized, _Fork)
 
 OK = FAIL = 0
+TAG = ""                                  # "[WSGI] " or "[ASGI] " while a section runs
 
 
 def check(label, got, want):
     global OK, FAIL
     good = got == want
     OK, FAIL = OK + good, FAIL + (not good)
-    print(f"  {'PASS' if good else 'FAIL'}  {label}")
+    print(f"  {'PASS' if good else 'FAIL'}  {TAG}{label}")
     if not good:
         print(f"        got  {got!r}\n        want {want!r}")
 
@@ -75,30 +85,41 @@ def valid(shape, result):
 
 
 ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+SSE = "application/json, text/event-stream"
+AUTO = object()                           # "derive the Mcp-Name header from the body"
+TERMINAL = ("completed", "failed", "cancelled")
+INVALID_PARAMS, INTERNAL_ERROR, HEADER_MISMATCH, MISSING_CAPABILITY = -32602, -32603, -32020, -32021
+NOT_FOUND = (400, INVALID_PARAMS, "Task not found")
 
 
 # ── clients for both transports ──────────────────────────────────────────────
-def request(method, params=None, *, declare=True, name=None, legacy=False, rid=1):
-    """(headers, raw body) for one request."""
+def request(method, params=None, *, declare=True, name=AUTO, legacy=False, rid=1, accept=None):
+    """(headers, raw body) for one request. `name` is the Mcp-Name header:
+    derived from params.taskId or params.name by default, left out when None,
+    or the string given."""
     params = dict(params or {})
-    hdrs = {"content-type": "application/json", "accept": "application/json"}
+    hdrs = {"content-type": "application/json", "accept": accept or "application/json"}
     if legacy:
         hdrs["mcp-protocol-version"] = "2025-11-25"
     else:
         caps = {"extensions": {TASKS_EXT: {}}} if declare else {}
         params["_meta"] = {META_VER: PROTOCOL, META_CAPS: caps, **params.get("_meta", {})}
         hdrs.update({"mcp-protocol-version": PROTOCOL, "mcp-method": method})
-        if name is None:
+        if name is AUTO:
             name = params.get("taskId") or params.get("name")
+            name = name if isinstance(name, str) else None
         if name is not None:
             hdrs["mcp-name"] = name
     body = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
     return hdrs, json.dumps(body).encode()
 
 
-def last_frame(data: bytes):
-    frames = [ln[6:] for ln in data.split(b"\n") if ln.startswith(b"data: ")]
-    return json.loads(frames[-1]) if frames else None
+def messages(hdrs, data: bytes):
+    """Every JSON-RPC message of a response: the frames of an SSE stream, or
+    the one JSON body."""
+    if hdrs.get("content-type", "").startswith("text/event-stream"):
+        return [json.loads(ln[6:]) for ln in data.split(b"\n") if ln.startswith(b"data: ")]
+    return [json.loads(data)] if data.strip() else []
 
 
 class WsgiClient:
@@ -123,7 +144,9 @@ class WsgiClient:
 
 class AsgiClient:
     """Drives the ASGI app on one long-lived loop in a thread, as uvicorn
-    would: a task must outlive the request that created it."""
+    would. After the final body chunk `receive` reports a client disconnect, as
+    a client that has its answer and hangs up would: a task must not depend on
+    the request that created it."""
     kind = "ASGI"
 
     def __init__(self, app):
@@ -135,20 +158,26 @@ class AsgiClient:
         async def go():
             scope = {"type": "http", "method": "POST", "path": "/",
                      "headers": [(k.encode(), v.encode()) for k, v in hdrs.items()]}
-            given = False
+            given, done = False, asyncio.Event()
 
             async def receive():
                 nonlocal given
                 if not given:
                     given = True
                     return {"type": "http.request", "body": raw, "more_body": False}
-                await asyncio.sleep(3600)
+                await done.wait()
+                return {"type": "http.disconnect"}
 
             msgs = []
 
             async def send(m):
                 msgs.append(m)
-            await self.app(scope, receive, send)
+                if m["type"] == "http.response.body" and not m.get("more_body"):
+                    done.set()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                done.set()
             start = msgs[0]
             return (start["status"],
                     {k.decode(): v.decode() for k, v in start["headers"]},
@@ -162,8 +191,8 @@ class AsgiClient:
 def rpc(client, method, params=None, **k):
     """(status, body, headers): a JSON body, or an SSE stream's last frame."""
     status, hdrs, data = client.send(*request(method, params, **k))
-    body = (last_frame(data) if hdrs.get("content-type", "").startswith("text/event-stream")
-            else json.loads(data) if data else None)
+    msgs = messages(hdrs, data)
+    body = msgs[-1] if msgs else None
     res = (body or {}).get("result") or {}
     if isinstance(res.get("taskId"), str):
         SEEN_IDS.add(res["taskId"])
@@ -189,23 +218,45 @@ def get(client, tid, **k):
     return rpc(client, "tasks/get", {"taskId": tid}, **k)
 
 
-def wait_for(client, tid, statuses=("completed", "failed", "cancelled"), limit=60.0):
+def cancel(client, tid, **k):
+    return rpc(client, "tasks/cancel", {"taskId": tid}, **k)
+
+
+def update(client, tid, responses=None, **k):
+    return rpc(client, "tasks/update", {"taskId": tid, "inputResponses": responses or {}}, **k)
+
+
+POLLED_BAD: list = []                     # polls of wait_for that were not a valid GetTaskResult
+
+
+def wait_for(client, tid, statuses=TERMINAL, limit=60.0):
     """Poll tasks/get until the task reaches one of `statuses`. The limit only
-    guards against hanging: a loaded machine can take seconds per task."""
+    guards against hanging: a loaded machine can take seconds per task. Every
+    reply is checked as it arrives: a GetTaskResult with resultType complete."""
     end = time.monotonic() + limit
     while True:
-        r = result(get(client, tid)) or {}
+        reply = get(client, tid)
+        r = result(reply)
+        if r is None:
+            POLLED_BAD.append(("error", reply[0], reply[1].get("error")))
+            return {}
+        errs = valid("GetTaskResult", r)
+        if errs or r.get("resultType") != "complete":
+            POLLED_BAD.append((r.get("status"), r.get("resultType"), errs))
         if r.get("status") in statuses or time.monotonic() > end:
             return r
         time.sleep(0.02)
 
 
+def parse_ts(t):
+    return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+
 def run_ms(task):
     """Milliseconds from a Task's createdAt to its lastUpdatedAt: for a finished
     task, how long it ran, as the wire itself says."""
-    def at(t):
-        return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
-    return (at(task["lastUpdatedAt"]) - at(task["createdAt"])) / datetime.timedelta(milliseconds=1)
+    return (parse_ts(task["lastUpdatedAt"]) - parse_ts(task["createdAt"])) / datetime.timedelta(
+        milliseconds=1)
 
 
 def until(pred, limit=60.0):
@@ -215,8 +266,26 @@ def until(pred, limit=60.0):
     return pred()
 
 
+def call_result(res):
+    """The CallToolResult part of a result: what an inline call and a task's
+    inlined `result` share. The per-response envelope fields may differ."""
+    return {k: v for k, v in (res or {}).items()
+            if k not in ("resultType", "ttlMs", "cacheScope", "_meta")}
+
+
+def acknowledgment_keys(r):
+    """What an empty acknowledgment carries beyond the envelope fields."""
+    return sorted(set(r or {"x": 1}) - {"resultType", "_meta", "ttlMs", "cacheScope"})
+
+
+def requires_tasks(reply):
+    """The extension a -32021 error names in data.requiredCapabilities."""
+    data = (reply[1].get("error") or {}).get("data") or {}
+    return ((data.get("requiredCapabilities") or {}).get("extensions") or {}).get(TASKS_EXT)
+
+
 # ── the tools ────────────────────────────────────────────────────────────────
-RELEASE = threading.Event()        # lets `gated` tasks finish
+RELEASE = threading.Event()        # lets `gated` and `status` tasks finish
 DEAF = threading.Event()           # lets `syncdeaf` finish
 SEEN: dict = {}                    # what handlers observed
 
@@ -233,6 +302,11 @@ def build(max_result=None) -> MCP:
         """Returns at once."""
         return {"x": x}
 
+    @mcp.tool(task=True)
+    def echo(text: str) -> str:
+        """Returns text content only."""
+        return text
+
     @mcp.tool(task="required")
     def need(x: int) -> dict:
         """Only as a task."""
@@ -240,13 +314,18 @@ def build(max_result=None) -> MCP:
 
     @mcp.tool
     def plain() -> str:
-        """Never a task."""
+        """Never a task: no task= at all."""
+        return "inline"
+
+    @mcp.tool(task=False)
+    def never() -> str:
+        """Never a task: task=False explicitly."""
         return "inline"
 
     @mcp.tool(task=True)
-    def boom() -> str:
+    def boom(msg: str = "kaboom") -> str:
         """An ordinary exception."""
-        raise ValueError("kaboom")
+        raise ValueError(msg)
 
     @mcp.tool(task=True)
     def rpcfail() -> str:
@@ -266,6 +345,7 @@ def build(max_result=None) -> MCP:
     @mcp.tool(task=True)
     async def gated(ctx: Context) -> dict:
         """Waits for RELEASE; stops when cancelled."""
+        SEEN["gated_runs"] = SEEN.get("gated_runs", 0) + 1
         SEEN["gated_task_id"] = ctx.task_id
         SEEN["gated_streaming"] = ctx.streaming
         await ctx.report_progress(1, 2, "halfway")
@@ -277,12 +357,29 @@ def build(max_result=None) -> MCP:
     @mcp.tool(task=True)
     async def stubborn(ctx: Context) -> str:
         """Runs until cancelled; records what it saw."""
+        SEEN["stubborn_started"] = True
         try:
             while True:
                 await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             SEEN["stubborn_cancelled"] = ctx.cancelled
             raise
+
+    @mcp.tool(task=True)
+    async def sleeper(ctx: Context) -> dict:
+        """Runs until cancelled or timed out, noting how that reached it."""
+        end = time.monotonic() + 60     # only against hanging: a cancel or timeout ends it
+        try:
+            while time.monotonic() < end:
+                if ctx.cancelled:
+                    SEEN["sleeper"] = "flag"
+                    return {"stopped": True}
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            SEEN["sleeper"] = "cancelled-error"
+            raise
+        SEEN["sleeper"] = "ran-out"
+        return {"slept": True}
 
     @mcp.tool(task=True)
     def syncpoll(ctx: Context) -> str:
@@ -315,6 +412,28 @@ def build(max_result=None) -> MCP:
         return "quiet now"
 
     @mcp.tool(task=True)
+    async def status(ctx: Context) -> dict:
+        """set_status from an async handler, then waits."""
+        ctx.set_status("phase A")
+        while not RELEASE.is_set():
+            await asyncio.sleep(0.01)
+        return {"ok": True}
+
+    @mcp.tool(task=True)
+    async def loud(ctx: Context) -> dict:
+        """Logs at several levels; the logs go nowhere in a task."""
+        await ctx.debug("d")
+        await ctx.info("i")
+        await ctx.warning("w")
+        await ctx.log("error", {"structured": True}, logger="t")
+        return {"logged": True}
+
+    @mcp.tool(task=True)
+    async def ctxinfo(ctx: Context) -> dict:
+        """Reports how Context sees this run."""
+        return {"task_id": ctx.task_id, "streaming": ctx.streaming}
+
+    @mcp.tool(task=True)
     def big() -> str:
         """A result over the size cap."""
         return "x" * (max_result or 10) * 2
@@ -340,532 +459,51 @@ def build(max_result=None) -> MCP:
     return mcp
 
 
-# ── registration and discovery (transport-independent) ──────────────────────
-print("registration: task= is validated")
-m = MCP("reg", "1")
-for bad in (1, 0, "yes", "Required", None):
-    check(f"task={bad!r} refused",
-          raises(lambda b=bad: m.tool(task=b)(lambda: None), ValueError), "ValueError")
-for ok in (False, True, "required"):
-    check(f"task={ok!r} accepted", raises(lambda o=ok: m.tool(name=f"t{o}", task=o)(lambda: 1),
-                                          Exception), None)
-check("the extension cannot be declared by hand",
-      raises(lambda: MCP("x", extensions={TASKS_EXT: {}}), ValueError), "ValueError")
-for kw in ({"task_timeout": 0}, {"task_timeout": float("inf")}, {"task_poll": -1},
-           {"task_result_ttl": -1}, {"task_workers": 0}, {"max_tasks": True},
-           {"task_owner": "sub"}, {"tasks": object()}):
-    check(f"server option {kw} refused",
-          raises(lambda k=kw: Server(build(), **{"tasks": MemoryTaskStore(), **k}), (ValueError, TypeError)) in
-          ("ValueError", "TypeError"), True)
-
-print("discovery advertises the extension only with a task tool (5.1)")
-c = WsgiClient(Server(build(), tasks=MemoryTaskStore()))
-caps = result(rpc(c, "server/discover"))["capabilities"]
-check("discover lists io.modelcontextprotocol/tasks", caps.get("extensions", {}).get(TASKS_EXT), {})
+# A server with no task tool at all.
 bare = MCP("bare", "1")
-bare.tool(lambda: 1, name="one")
-caps = result(rpc(WsgiClient(Server(bare)), "server/discover"))["capabilities"]
-check("no task tool: not advertised", TASKS_EXT in caps.get("extensions", {}), False)
-s, b, _ = rpc(WsgiClient(Server(bare)), "tasks/get", {"taskId": "x"})
-check("no task tool: tasks/get is an unknown method", (s, b["error"]["code"]), (404, -32601))
 
 
-# ── the bulk, once per transport ─────────────────────────────────────────────
-def suite(kind, make):
-    RELEASE.clear()
-    SEEN.clear()
-    app = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore(), task_poll=0.5)
-    c = make(app)
-    T = f"[{kind}] "
-
-    print(f"{T}table 3.1: task= against what the client declared")
-    r = start(c, "quick", {"x": 1})
-    check(T + "task=True, declared: a task", r.get("resultType"), "task")
-    r = start(c, "quick", {"x": 2}, declare=False)
-    check(T + "task=True, not declared: inline result", (r.get("resultType"),
-          r.get("structuredContent")), ("complete", {"x": 2}))
-    r = start(c, "need", {"x": 3})
-    check(T + "task='required', declared: a task", r.get("resultType"), "task")
-    reply = rpc(c, "tools/call", {"name": "need", "arguments": {"x": 3}}, declare=False)
-    check(T + "task='required', not declared: -32021 under 400", error(reply)[:2], (400, -32021))
-    check(T + "  data names the extension", reply[1]["error"].get("data"),
-          {"requiredCapabilities": {"extensions": {TASKS_EXT: {}}}})
-    for declare in (True, False):
-        r = start(c, "plain", declare=declare)
-        check(T + f"task=False, declared={declare}: inline", r.get("resultType"), "complete")
-
-    print(f"{T}5.2: the task handle")
-    h = start(c, "quick", {"x": 7})
-    check(T + "CreateTaskResult fits the schema", valid("CreateTaskResult", h), [])
-    check(T + "no cacheScope on a task", "cacheScope" in h, False)
-    check(T + "ttlMs while running = task_timeout + task_result_ttl",
-          h.get("ttlMs"), int((3600 + 3600) * 1000))
-    check(T + "pollIntervalMs from task_poll", h.get("pollIntervalMs"), 500)
-    check(T + "timestamps are ISO 8601 UTC",
-          bool(ISO.match(h["createdAt"]) and ISO.match(h["lastUpdatedAt"])), True)
-    check(T + "task ID is token_urlsafe(32)", len(h["taskId"]), 43)
-    check(T + "server identity in _meta", "io.modelcontextprotocol/serverInfo" in h["_meta"],
-          True)
-    done = wait_for(c, h["taskId"])
-    check(T + "returns: completed", done.get("status"), "completed")
-    check(T + "  with the CallToolResult inlined", done.get("result", {}).get("structuredContent"),
-          {"x": 7})
-    check(T + "  as the inline call would answer it", done["result"].get("resultType"),
-          "complete")
-    check(T + "GetTaskResult (completed) fits the schema", valid("GetTaskResult", done), [])
-    check(T + "GetTaskResult says resultType complete", done.get("resultType"), "complete")
-    # The run time is read from the task's own timestamps (millisecond ISO
-    # strings, so within rounding), not assumed short: a loaded machine can
-    # take seconds to run even this tool.
-    check(T + "ttlMs once finished = run time + task_result_ttl",
-          abs(done["ttlMs"] - 3600 * 1000 - run_ms(done)) <= 2, True)
-
-    print(f"{T}5.2: bad calls are answered at once, never as tasks")
-    reply = rpc(c, "tools/call", {"name": "nope", "arguments": {}})
-    check(T + "unknown tool -32602", error(reply)[:2], (400, -32602))
-    reply = rpc(c, "tools/call", {"name": "hidden", "arguments": {}})
-    check(T + "hidden tool answers like an unknown one", error(reply),
-          (400, -32602, "Unknown tool: hidden"))
-    r = start(c, "quick", {"x": "seven"})
-    check(T + "bad arguments: inline isError", (r.get("resultType"), r.get("isError")),
-          ("complete", True))
-    reply = rpc(c, "tools/call", {"name": "scoped", "arguments": {}})
-    check(T + "guard's insufficient_scope: 403 with its challenge",
-          (reply[0], "insufficient_scope" in reply[2].get("www-authenticate", "")), (403, True))
-
-    print(f"{T}table 5.3: how a run ends")
-    r = wait_for(c, start(c, "boom")["taskId"])
-    check(T + "ordinary exception: completed", r.get("status"), "completed")
-    check(T + "  with an isError result", (r["result"].get("isError"),
-          r["result"]["content"][0]["text"]), (True, "kaboom"))
-    r = wait_for(c, start(c, "typed")["taskId"])
-    check(T + "outputSchema mismatch: completed isError, as inline",
-          (r.get("status"), r["result"].get("isError")), ("completed", True))
-    r = wait_for(c, start(c, "rpcfail")["taskId"])
-    check(T + "micromcp.Error: failed", r.get("status"), "failed")
-    check(T + "  with {code, message, data}", r.get("error"),
-          {"code": -32050, "message": "custom failure", "data": {"k": 1}})
-    check(T + "  statusMessage says why", r.get("statusMessage"), "custom failure")
-    check(T + "GetTaskResult (failed) fits the schema", valid("GetTaskResult", r), [])
-    r = wait_for(c, start(c, "unauth")["taskId"])
-    check(T + "Unauthorized in a task: failed, with 401 as the error code, not an HTTP 401",
-          (r.get("status"), r.get("error", {}).get("code")), ("failed", 401))
-    h = start(c, "stubborn")
-    tid = h["taskId"]
-    r = result(get(c, tid))
-    check(T + "GetTaskResult (working) fits the schema", valid("GetTaskResult", r), [])
-    check(T + "cancel: empty result", result(rpc(c, "tasks/cancel", {"taskId": tid})).get(
-          "resultType"), "complete")
-    r = wait_for(c, tid)
-    check(T + "cancelled and unwound: cancelled", r.get("status"), "cancelled")
-    check(T + "  ctx.cancelled was true as it unwound", SEEN.get("stubborn_cancelled"), True)
-    check(T + "GetTaskResult (cancelled) fits the schema", valid("GetTaskResult", r), [])
-
-    print(f"{T}table 3.2: the handler's Context")
-    h = start(c, "gated")
-    tid = h["taskId"]
-    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "halfway")
-    r = result(get(c, tid))
-    check(T + "report_progress message becomes statusMessage", r.get("statusMessage"), "halfway")
-    check(T + "ctx.task_id is the task's ID", SEEN.get("gated_task_id"), tid)
-    check(T + "ctx.streaming is False", SEEN.get("gated_streaming"), False)
-    RELEASE.set()
-    r = wait_for(c, tid)
-    check(T + "log lines were dropped without error; completed", r.get("status"), "completed")
-    check(T + "  the last status message stays", r.get("statusMessage"), "halfway")
-    RELEASE.clear()
-
-    h = start(c, "syncpoll")
-    tid = h["taskId"]
-    until(lambda: "syncpoll_thread" in SEEN)
-    check(T + "sync task handlers run on the task pool",
-          SEEN.get("syncpoll_thread", "").startswith("micromcp-task"), True)
-    rpc(c, "tasks/cancel", {"taskId": tid})
-    until(lambda: "syncpoll_saw_cancel" in SEEN)
-    check(T + "tasks/cancel: a sync handler sees ctx.cancelled", SEEN.get("syncpoll_saw_cancel"),
-          True)
-    check(T + "  and the task ends cancelled", wait_for(c, tid).get("status"), "cancelled")
-
-    # The handler runs until the test lets it go, so the cancel is sure to
-    # reach it while it runs, however slow the machine.
-    DEAF.clear()
-    h = start(c, "syncdeaf")
-    tid = h["taskId"]
-    until(lambda: SEEN.get("syncdeaf_started"))
-    rpc(c, "tasks/cancel", {"taskId": tid})
-    r = wait_for(c, tid)
-    check(T + "a sync handler that never polls: cancelled", r.get("status"), "cancelled")
-    DEAF.set()
-    until(lambda: SEEN.get("syncdeaf_finished"))
-    time.sleep(0.05)
-    check(T + "  its late result is discarded", result(get(c, tid)).get("status"), "cancelled")
-
-    print(f"{T}3.2: set_status from a pool thread is spaced a second apart")
-    store = app._task_store()
-    calls = []
-    real = store.set_message
-
-    def spy(task_id, message, now):
-        calls.append(message)
-        return real(task_id, message, now)
-    store.set_message = spy
-    SEEN.pop("chatty_took", None)      # the other transport's run left one
-    h = start(c, "chatty")
-    tid = h["taskId"]
-    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "m49", 30.0)
-    check(T + "the latest message lands", result(get(c, tid)).get("statusMessage"), "m49")
-    # The handler records how long its loop took just after its last message,
-    # and on a slow machine that message can land first: wait for the record.
-    until(lambda: "chatty_took" in SEEN, 30.0)
-    # The first message is written at once and the latest waiting one each
-    # second after: two writes for a loop that takes a quarter second, and
-    # one more for each whole second a slow machine stretches it to.
-    allowed = 2 + int(SEEN["chatty_took"])
-    check(T + f"50 messages in {SEEN['chatty_took']:.2f}s, at most {allowed} store writes",
-          len(calls) <= allowed, True)
-    RELEASE.set()
-    check(T + "completed", wait_for(c, tid).get("status"), "completed")
-    RELEASE.clear()
-    del store.set_message
-
-    print(f"{T}5.4 and 5.5: the task methods' checks")
-    h = start(c, "quick", {"x": 1})
-    tid = h["taskId"]
-    wait_for(c, tid)
-    reply = get(c, tid, declare=False)
-    check(T + "tasks/get not declared: -32021 under 400", error(reply)[:2], (400, -32021))
-    for meth in ("tasks/cancel", "tasks/update"):
-        p = {"taskId": tid, "inputResponses": {}}
-        check(T + f"{meth} not declared: -32021", error(rpc(c, meth, p, declare=False))[:2],
-              (400, -32021))
-    check(T + "taskId must be a string",
-          error(rpc(c, "tasks/get", {"taskId": 5}, name="5"))[:2], (400, -32602))
-    check(T + "taskId is required", error(rpc(c, "tasks/get", {}, name=""))[:2], (400, -32602))
-    check(T + "Mcp-Name must equal taskId",
-          error(rpc(c, "tasks/get", {"taskId": tid}, name="other"))[:2], (400, -32020))
-    unknown = error(get(c, "A" * 43))
-    check(T + "unknown task: -32602 Task not found", unknown, (400, -32602, "Task not found"))
-    r = result(rpc(c, "tasks/update", {"taskId": tid, "inputResponses": {"k": {"action": "x"}}}))
-    check(T + "tasks/update: empty acknowledgment", r.get("resultType"), "complete")
-    check(T + "UpdateTaskResult fits the schema", valid("UpdateTaskResult", r), [])
-    check(T + "tasks/update needs inputResponses",
-          error(rpc(c, "tasks/update", {"taskId": tid}))[:2], (400, -32602))
-    check(T + "tasks/update of an unknown task: Task not found",
-          error(rpc(c, "tasks/update", {"taskId": "nope", "inputResponses": {}})),
-          (400, -32602, "Task not found"))
-    r = result(rpc(c, "tasks/cancel", {"taskId": tid}))
-    check(T + "cancel after the end: acknowledged", r.get("resultType"), "complete")
-    check(T + "CancelTaskResult fits the schema", valid("CancelTaskResult", r), [])
-    check(T + "  and completed stands", result(get(c, tid)).get("status"), "completed")
-    check(T + "cancel of an unknown task: Task not found",
-          error(rpc(c, "tasks/cancel", {"taskId": "nope"})), (400, -32602, "Task not found"))
-
-    print(f"{T}5.6: subscriptions/listen and taskIds")
-    reply = rpc(c, "subscriptions/listen", {"notifications": {"taskIds": [tid]}}, declare=False)
-    check(T + "taskIds without the extension: -32021 under 400", error(reply)[:2], (400, -32021))
-    reply = rpc(c, "subscriptions/listen", {"notifications": {"taskIds": [tid]}})
-    check(T + "taskIds with the extension: acknowledged", reply[0], 200)
-    check(T + "taskIds must be strings",
-          error(rpc(c, "subscriptions/listen", {"notifications": {"taskIds": [1]}}))[:2],
-          (400, -32602))
-    check(T + "listen without taskIds needs no extension",
-          rpc(c, "subscriptions/listen", {"notifications": {}}, declare=False)[0], 200)
-
-    print(f"{T}4: limits")
-    small = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore(), max_tasks=1)
-    sc = make(small)
-    first = start(sc, "gated")
-    reply = rpc(sc, "tools/call", {"name": "quick", "arguments": {"x": 1}})
-    check(T + "max_tasks reached: 503 server busy", error(reply), (503, -32603, "server busy"))
-    check(T + "  a non-task call still runs", start(sc, "plain").get("resultType"), "complete")
-    RELEASE.set()
-    wait_for(sc, first["taskId"])
-    RELEASE.clear()
-    check(T + "  a slot frees when a task ends", start(sc, "quick", {"x": 1}).get("resultType"),
-          "task")
-
-    print(f"{T}4: a task's slot is free once its end can be read")
-
-    class SlowTail(MemoryTaskStore):
-        """Writes a task's end, then waits for the test before it returns:
-        holds open the gap a slow machine leaves between the record reading
-        ended and whatever the server does next."""
-        blocking = True                    # called off the event loop
-
-        def __init__(self):
-            super().__init__()
-            self.tail, self.gate = threading.Event(), threading.Event()
-
-        def transition(self, task_id, now, **kw):
-            done = super().transition(task_id, now, **kw)
-            if kw.get("status") in ("completed", "failed", "cancelled"):
-                self.tail.set()
-                self.gate.wait(60)         # only against hanging: the test opens it
-            return done
-    tail = SlowTail()
-    tl = make((Server if kind == "WSGI" else ASGIServer)(build(), tasks=tail, max_tasks=1))
-    for tool, args, want in (("quick", {"x": 1}, "completed"), ("rpcfail", None, "failed"),
-                             ("stubborn", None, "cancelled")):
-        tail.tail.clear()
-        tail.gate.clear()
-        tid = start(tl, tool, args)["taskId"]
-        if want == "cancelled":
-            rpc(tl, "tasks/cancel", {"taskId": tid})
-        until(tail.tail.is_set)
-        check(T + f"held just after its end is written, the task reads {want}",
-              result(get(tl, tid)).get("status"), want)
-        nxt = start(tl, "quick", {"x": 2})
-        check(T + "  and the next task starts at once, not 503 server busy",
-              nxt.get("resultType"), "task")
-        tail.gate.set()
-        # That task's own end passes the open gate; wait for it so the next
-        # round's hold point is its own.
-        wait_for(tl, nxt.get("taskId") or tid)
-
-    timed = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore(), task_timeout=0.2)
-    tc = make(timed)
-    h = start(tc, "stubborn")
-    check(T + "ttlMs follows task_timeout", h["ttlMs"], int((0.2 + 3600) * 1000))
-    r = wait_for(tc, h["taskId"])
-    check(T + "past task_timeout: failed -32603 task timed out",
-          (r.get("status"), r.get("error")),
-          ("failed", {"code": -32603, "message": "task timed out"}))
-
-    capped = (Server if kind == "WSGI" else ASGIServer)(build(max_result=5000), tasks=MemoryTaskStore(), max_body=5000)
-    r = wait_for(make(capped), start(make(capped), "big")["taskId"])
-    check(T + "6.3: a result over max_body: failed -32603", (r.get("status"),
-          r.get("error", {}).get("code")), ("failed", -32603))
-
-    print(f"{T}4: close() fails running tasks")
-    closing = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore())
-    cc = make(closing)
-    h = start(cc, "stubborn")
-    closing.close()
-    r = wait_for(cc, h["taskId"])
-    check(T + "after close(): failed, not working", (r.get("status"), r.get("error")),
-          ("failed", {"code": -32603, "message": "server shut down"}))
-
-    print(f"{T}5.7: expiry and purge")
-    class HeldStore(MemoryTaskStore):
-        """While `hold` is set, reads see the store as if no time had passed:
-        a finished task here lives 0.2 s, less than a loaded machine can take
-        between two polls, and the test must read it before it expires."""
-        hold = True
-
-        def get(self, task_id, now):
-            return super().get(task_id, float("-inf") if self.hold else now)
-    store = HeldStore()
-    counts = {"purge": 0}
-    real_purge = store.purge
-
-    def purge(now):
-        counts["purge"] += 1
-        return real_purge(now)
-    store.purge = purge
-    short = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=store, task_result_ttl=0.2)
-    shc = make(short)
-    h = start(shc, "quick", {"x": 1})
-    check(T + "task creation purges", counts["purge"], 1)
-    r = wait_for(shc, h["taskId"])
-    check(T + "finished ttlMs is run time + task_result_ttl",
-          (r.get("status"), abs(r.get("ttlMs", 0) - 200 - run_ms(r)) <= 2), ("completed", True))
-    for _ in range(3):
-        get(shc, h["taskId"])
-    check(T + "other task requests do not purge within 30 s", counts["purge"], 1)
-    # The 0.2 s began when the task ended, before the poll above saw it.
-    store.hold = False
-    time.sleep(0.3)
-    check(T + "expired: Task not found", error(get(shc, h["taskId"])),
-          (400, -32602, "Task not found"))
-    check(T + "  but the read did not delete it", h["taskId"] in store._recs, True)
-    short._purged_at -= 31
-    get(shc, h["taskId"])
-    check(T + "after 30 s a task request purges", (counts["purge"], h["taskId"] in store._recs),
-          (2, False))
-
-    print(f"{T}5.2: the store write completes before the handle is returned")
-
-    class SlowStore(MemoryTaskStore):
-        blocking = True
-
-        def create(self, rec):
-            time.sleep(0.2)
-            super().create(rec)
-    slow = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=SlowStore())
-    slc = make(slow)
-    h = start(slc, "quick", {"x": 4})
-    check(T + "tasks/get finds the handle at once", error(get(slc, h["taskId"]))[0], 200)
-
-    print(f"{T}6.2: owner binding")
-
-    def authenticate(headers):
-        token = headers.get("authorization", "").removeprefix("Bearer ")
-        return {"alice": {"sub": "alice"}, "bob": {"sub": "bob"},
-                "alice-iss": {"sub": "alice", "claims": {"iss": "https://a.example"}},
-                "nosub": {"name": "carol"}}.get(token)
-    authed = (Server if kind == "WSGI" else ASGIServer)(build(), tasks=MemoryTaskStore(), authenticate=authenticate)
-    ac = make(authed)
-
-    def as_(token, method, params):
-        hdrs, raw = request(method, params)
-        if token:
-            hdrs["authorization"] = f"Bearer {token}"
-        status, rh, data = ac.send(hdrs, raw)
-        return status, json.loads(data), rh
-    h = result(as_("alice", "tools/call", {"name": "who", "arguments": {}}))
-    tid = h["taskId"]
-    SEEN_IDS.add(tid)
-    r = result(as_("alice", "tasks/get", {"taskId": tid}))
-    until(lambda: result(as_("alice", "tasks/get", {"taskId": tid})).get("status") == "completed")
-    check(T + "the owner reads its task", result(as_("alice", "tasks/get", {"taskId": tid}))
-          ["result"]["content"][0]["text"], "alice")
-    theirs = error(as_("bob", "tasks/get", {"taskId": tid}))
-    check(T + "another principal: Task not found", theirs, (400, -32602, "Task not found"))
-    check(T + "  indistinguishable from an unknown task",
-          as_("bob", "tasks/get", {"taskId": tid})[1]["error"],
-          as_("bob", "tasks/get", {"taskId": "x" * 43})[1]["error"])
-    check(T + "same sub, another issuer: not the owner",
-          error(as_("alice-iss", "tasks/get", {"taskId": tid}))[1], -32602)
-    check(T + "anonymous: not the owner", error(as_(None, "tasks/get", {"taskId": tid}))[1],
-          -32602)
-    check(T + "another principal cannot cancel it",
-          error(as_("bob", "tasks/cancel", {"taskId": tid}))[1], -32602)
-    before = len(CAPTURE.records)
-    reply = as_("nosub", "tools/call", {"name": "who", "arguments": {}})
-    check(T + "a principal with no key: 500", error(reply)[:2], (500, -32603))
-    check(T + "  logged, naming task_owner=", any(
-        "task_owner=" in r.getMessage() and r.levelno >= logging.ERROR
-        for r in CAPTURE.records[before:]), True)
-    anon = result(as_(None, "tools/call", {"name": "who", "arguments": {}}))
-    check(T + "no principal: the task has no owner",
-          result(as_("bob", "tasks/get", {"taskId": anon["taskId"]})).get("taskId"),
-          anon["taskId"])
-
-    custom = (Server if kind == "WSGI" else ASGIServer)(
-        build(), tasks=MemoryTaskStore(), authenticate=authenticate, task_owner=lambda p: p.get("name") or p.get("sub"))
-    ac = make(custom)
-    h = result(as_("nosub", "tools/call", {"name": "quick", "arguments": {"x": 1}}))
-    check(T + "task_owner= derives the key", h.get("resultType"), "task")
-    check(T + "  and binds the task to it",
-          (error(as_("nosub", "tasks/get", {"taskId": h["taskId"]}))[0],
-           error(as_("alice", "tasks/get", {"taskId": h["taskId"]}))[1]), (200, -32602))
+@bare.tool
+def one() -> dict:
+    """An ordinary tool."""
+    return {"v": 1}
 
 
-suite("WSGI", WsgiClient)
-suite("ASGI", AsgiClient)
+def serve(kind, mcp=None, **opts):
+    """A client for a server of this transport. The task store is explicit
+    (design 14): a MemoryTaskStore unless the section passes its own."""
+    opts.setdefault("tasks", MemoryTaskStore())
+    if kind == "WSGI":
+        return WsgiClient(Server(mcp or build(), **opts))
+    return AsgiClient(ASGIServer(mcp or build(), **opts))
 
 
-# ── transport-specific ───────────────────────────────────────────────────────
-print("WSGI: timeout= does not apply to a task")
-RELEASE.clear()
-w = Server(build(), tasks=MemoryTaskStore(), timeout=0.2)
-wc = WsgiClient(w)
-h = start(wc, "gated")
-time.sleep(0.4)
-check("still working past the request timeout", result(get(wc, h["taskId"])).get("status"),
-      "working")
-RELEASE.set()
-check("and completes", wait_for(wc, h["taskId"]).get("status"), "completed")
-RELEASE.clear()
+class SlowTail(MemoryTaskStore):
+    """Writes a task's end, then waits for the test before it returns: holds
+    open the gap a slow machine leaves between the record reading ended and
+    whatever the server does next."""
+    blocking = True                    # called off the event loop
 
-print("ASGI: a Context task tool answers JSON even to an SSE client")
-a = ASGIServer(build(), tasks=MemoryTaskStore())
-ac = AsgiClient(a)
-hdrs, raw = request("tools/call", {"name": "gated", "arguments": {}})
-hdrs["accept"] = "application/json, text/event-stream"
-status, rh, data = ac.send(hdrs, raw)
-check("one JSON object", (status, rh.get("content-type")), (200, "application/json"))
-tid = json.loads(data)["result"]["taskId"]
-SEEN_IDS.add(tid)
-RELEASE.set()
-check("its task completes", wait_for(ac, tid).get("status"), "completed")
-RELEASE.clear()
-hdrs, raw = request("tools/call", {"name": "gated", "arguments": {}}, declare=False)
-hdrs["accept"] = "application/json, text/event-stream"
+    def __init__(self):
+        super().__init__()
+        self.tail, self.gate = threading.Event(), threading.Event()
+
+    def transition(self, task_id, now, **kw):
+        done = super().transition(task_id, now, **kw)
+        if kw.get("status") in TERMINAL:
+            self.tail.set()
+            self.gate.wait(60)         # only against hanging: the test opens it
+        return done
 
 
-async def wants(app, hdrs, raw):
-    early, req = await app.prepare("POST", hdrs, raw)
-    return app.wants_stream(req, hdrs)
-check("undeclared, the same tool still streams", ac.run(wants(a, hdrs, raw)), True)
-hdrs, raw = request("tools/call", {"name": "need", "arguments": {"x": 1}}, declare=False)
-hdrs["accept"] = "application/json, text/event-stream"
-check("a required tool, undeclared: no stream (its -32021 keeps the 400)",
-      ac.run(wants(a, hdrs, raw)), False)
-hdrs, raw = request("subscriptions/listen", {"notifications": {"taskIds": []}}, declare=False)
-hdrs["accept"] = "application/json, text/event-stream"
-check("listen naming taskIds undeclared: no stream", ac.run(wants(a, hdrs, raw)), False)
-hdrs, raw = request("subscriptions/listen", {"notifications": {"taskIds": ["t"]}})
-hdrs["accept"] = "application/json, text/event-stream"
-status, rh, data = ac.send(hdrs, raw)
-ack = json.loads(data.split(b"\n")[0][6:])
-check("declared: the acknowledgment lists no taskIds",
-      (ack["method"], ack["params"]["notifications"]),
-      ("notifications/subscriptions/acknowledged", {}))
+class HeldStore(MemoryTaskStore):
+    """While `hold` is set, reads see the store as if no time had passed: a
+    finished task here lives a fraction of a second, less than a loaded machine
+    can take between two polls, and the test must read it before it expires."""
+    hold = True
 
-print("ASGI lifespan shutdown fails running tasks")
-a = ASGIServer(build(), tasks=MemoryTaskStore())
-ac = AsgiClient(a)
-h = start(ac, "stubborn")
-
-
-async def lifespan(app):
-    msgs = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
-    out = []
-
-    async def receive():
-        return msgs.pop(0)
-
-    async def send(m):
-        out.append(m["type"])
-    await app({"type": "lifespan"}, receive, send)
-    return out
-ac.run(lifespan(a))
-check("failed with server shut down", wait_for(ac, h["taskId"]).get("error", {}).get("message"),
-      "server shut down")
-
-print("legacy (2025-era) requests never get tasks")
-lg = WsgiClient(Server(build(), tasks=MemoryTaskStore(), legacy="stateless"))
-init = rpc(lg, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                              "clientInfo": {"name": "old", "version": "1"}}, legacy=True)
-check("initialize does not advertise the extension",
-      TASKS_EXT in result(init)["capabilities"].get("extensions", {}), False)
-r = result(rpc(lg, "tools/call", {"name": "need", "arguments": {"x": 5}}, legacy=True))
-check("a task='required' tool runs inline", (r.get("structuredContent"), "resultType" in r),
-      ({"x": 5}, False))
-r = result(rpc(lg, "tools/call", {"name": "quick", "arguments": {"x": 6}}, legacy=True))
-check("a task=True tool runs inline", r.get("structuredContent"), {"x": 6})
-s, b, _ = rpc(lg, "tasks/get", {"taskId": "x"}, legacy=True)
-check("tasks/get is an unknown method in that era", b["error"]["code"], -32601)
-
-print("Context outside a task")
-ctx = Context()
-check("task_id is None", ctx.task_id, None)
-check("set_status is a no-op", ctx.set_status("ignored"), None)
-check("set_status wants a str", raises(lambda: ctx.set_status(3), TypeError), "TypeError")
-
-print("a forked worker warns once that tasks live in its memory (an explicit MemoryTaskStore)")
-before = len(CAPTURE.records)
-_Fork.gen += 1
-try:
-    fk = Server(build(), tasks=MemoryTaskStore())
-    fc = WsgiClient(fk)
-    start(fc, "quick", {"x": 1})
-    start(fc, "quick", {"x": 2})
-finally:
-    _Fork.gen -= 1
-warned = [r for r in CAPTURE.records[before:] if "forked worker" in r.getMessage()]
-check("one warning", len(warned), 1)
-
-print("the task store is explicit (design 14, 2026-11-30)")
-MADE = []
-_real_init = MemoryTaskStore.__init__
-
-
-def _counting_init(self, *a, **k):
-    MADE.append(self)
-    _real_init(self, *a, **k)
-MemoryTaskStore.__init__ = _counting_init
+    def get(self, task_id, now):
+        return super().get(task_id, float("-inf") if self.hold else now)
 
 
 class NoTasks:
@@ -880,6 +518,808 @@ class NoTasks:
         pass
 
 
+# ── section machinery ────────────────────────────────────────────────────────
+SECTIONS = []
+ONCE = (None,)                            # a section that does not depend on the transport
+
+
+def section(title, kinds=("WSGI", "ASGI")):
+    def deco(fn):
+        SECTIONS.append((title, fn, kinds))
+        return fn
+    return deco
+
+
+# 0 ─ the harness: the schema validator can fail ─────────────────────────────
+@section("harness: the schema validator accepts the spec's examples and rejects near misses",
+         ONCE)
+def s_harness(kind):
+    if SCHEMA is None:
+        print("  SKIP  jsonschema is not installed")
+        return
+    handle = {"resultType": "task", "taskId": "786512e2-9e0d-44bd-8f29-789f320fe840",
+              "status": "working", "createdAt": "2025-11-25T10:30:00Z",
+              "lastUpdatedAt": "2025-11-25T10:50:00Z", "ttlMs": 3600000, "pollIntervalMs": 5000}
+    check("the spec's example handle fits CreateTaskResult", valid("CreateTaskResult", handle), [])
+    check("a handle with resultType complete is rejected",
+          bool(valid("CreateTaskResult", {**handle, "resultType": "complete"})), True)
+    done = {**handle, "resultType": "complete", "status": "completed",
+            "result": {"content": [{"type": "text", "text": "Hello, Luca!"}], "isError": False}}
+    check("the spec's example completed task fits GetTaskResult", valid("GetTaskResult", done), [])
+    check("a completed task without result is rejected",
+          bool(valid("GetTaskResult", {k: v for k, v in done.items() if k != "result"})), True)
+    failed = {**handle, "resultType": "complete", "status": "failed",
+              "error": {"code": -32603, "message": "API rate limit exceeded"}}
+    check("the spec's example failed task fits GetTaskResult", valid("GetTaskResult", failed), [])
+    check("a string ttlMs is rejected", bool(valid("GetTaskResult", {**failed, "ttlMs": "60"})),
+          True)
+    check("an empty acknowledgment fits CancelTaskResult",
+          valid("CancelTaskResult", {"resultType": "complete"}), [])
+    check("an empty acknowledgment fits UpdateTaskResult",
+          valid("UpdateTaskResult", {"resultType": "complete"}), [])
+
+
+# 3.1 ─ the API ──────────────────────────────────────────────────────────────
+@section("3.1: task= and the server options are validated at registration", ONCE)
+def s_registration(kind):
+    m = MCP("reg", "1")
+    for bad in (1, 0, "yes", "Required", None):
+        check(f"task={bad!r} refused",
+              raises(lambda b=bad: m.tool(task=b)(lambda: None), ValueError), "ValueError")
+    for ok in (False, True, "required"):
+        check(f"task={ok!r} accepted",
+              raises(lambda o=ok: m.tool(name=f"t{o}", task=o)(lambda: 1), Exception), None)
+    check("the extension cannot be declared by hand",
+          raises(lambda: MCP("x", extensions={TASKS_EXT: {}}), ValueError), "ValueError")
+    for kw in ({"task_timeout": 0}, {"task_timeout": float("inf")}, {"task_poll": -1},
+               {"task_result_ttl": -1}, {"task_workers": 0}, {"max_tasks": True},
+               {"task_owner": "sub"}, {"tasks": object()}):
+        check(f"server option {kw} refused",
+              raises(lambda k=kw: Server(build(), **{"tasks": MemoryTaskStore(), **k}),
+                     (ValueError, TypeError)) in ("ValueError", "TypeError"), True)
+
+
+@section("3.1: task= against what the client declared (table 3.1)")
+def s_table31(kind):
+    c = serve(kind)
+    r = start(c, "quick", {"x": 1})
+    check("task=True, declared: a task", r.get("resultType"), "task")
+    r = start(c, "quick", {"x": 2}, declare=False)
+    check("task=True, not declared: inline result",
+          (r.get("resultType"), r.get("structuredContent")), ("complete", {"x": 2}))
+    r = start(c, "need", {"x": 3})
+    check("task='required', declared: a task", r.get("resultType"), "task")
+    reply = rpc(c, "tools/call", {"name": "need", "arguments": {"x": 3}}, declare=False)
+    check("task='required', not declared: -32021 under 400", error(reply)[:2],
+          (400, MISSING_CAPABILITY))
+    check("  data names the extension", reply[1]["error"].get("data"),
+          {"requiredCapabilities": {"extensions": {TASKS_EXT: {}}}})
+    for tool in ("plain", "never"):
+        for declare in (True, False):
+            r = start(c, tool, declare=declare)
+            check(f"task={'False (default)' if tool == 'plain' else 'False'}, "
+                  f"declared={declare}: inline", r.get("resultType"), "complete")
+    # A client that declares other extensions but not this one has not declared it.
+    other = {"extensions": {"io.example/other": {}}}
+    reply = rpc(c, "tools/call", {"name": "need", "arguments": {"x": 1},
+                                  "_meta": {META_CAPS: other}})
+    check("declaring a different extension is not declaring this one", error(reply)[:2],
+          (400, MISSING_CAPABILITY))
+
+
+# 3.2 ─ Context in task mode ─────────────────────────────────────────────────
+@section("3.2: the handler's Context in a task (table 3.2)")
+def s_context(kind):
+    c = serve(kind)
+    h = start(c, "gated")
+    tid = h["taskId"]
+    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "halfway")
+    r = result(get(c, tid))
+    check("report_progress message becomes statusMessage", r.get("statusMessage"), "halfway")
+    check("  while the task is still working", r.get("status"), "working")
+    check("ctx.task_id is the task's ID", SEEN.get("gated_task_id"), tid)
+    check("ctx.streaming is False", SEEN.get("gated_streaming"), False)
+    RELEASE.set()
+    r = wait_for(c, tid)
+    check("log lines were dropped without error; completed", r.get("status"), "completed")
+    check("  the last status message stays", r.get("statusMessage"), "halfway")
+    RELEASE.clear()
+
+    h = start(c, "status")
+    tid = h["taskId"]
+    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "phase A")
+    check("ctx.set_status sets statusMessage", result(get(c, tid)).get("statusMessage"), "phase A")
+    RELEASE.set()
+    check("  and the task then completes", wait_for(c, tid).get("status"), "completed")
+    RELEASE.clear()
+
+    r = wait_for(c, start(c, "loud")["taskId"])
+    check("log calls at every level do not break a task", r.get("status"), "completed")
+    check("  and the result is intact", r.get("result", {}).get("structuredContent"),
+          {"logged": True})
+
+    r = start(c, "ctxinfo", declare=False)
+    check("ctx.task_id is None in an inline call",
+          (r.get("structuredContent") or {}).get("task_id", "missing"), None)
+
+    print("  3.2: set_status from a pool thread is spaced a second apart")
+    store = c.app._task_store()
+    calls = []
+    real = store.set_message
+
+    def spy(task_id, message, now):
+        calls.append(message)
+        return real(task_id, message, now)
+    store.set_message = spy
+    h = start(c, "chatty")
+    tid = h["taskId"]
+    until(lambda: (result(get(c, tid)) or {}).get("statusMessage") == "m49", 30.0)
+    check("the latest message lands", result(get(c, tid)).get("statusMessage"), "m49")
+    # The handler records how long its loop took just after its last message,
+    # and on a slow machine that message can land first: wait for the record.
+    until(lambda: "chatty_took" in SEEN, 30.0)
+    # The first message is written at once and the latest waiting one each
+    # second after: two writes for a loop that takes a quarter second, and
+    # one more for each whole second a slow machine stretches it to.
+    allowed = 2 + int(SEEN["chatty_took"])
+    check(f"50 messages in {SEEN['chatty_took']:.2f}s, at most {allowed} store writes",
+          len(calls) <= allowed, True)
+    RELEASE.set()
+    check("completed", wait_for(c, tid).get("status"), "completed")
+    RELEASE.clear()
+    del store.set_message
+
+
+@section("3.2: a Context outside a task", ONCE)
+def s_context_outside(kind):
+    ctx = Context()
+    check("task_id is None", ctx.task_id, None)
+    check("set_status is a no-op", ctx.set_status("ignored"), None)
+    check("set_status wants a str", raises(lambda: ctx.set_status(3), TypeError), "TypeError")
+
+
+# 4 ─ where the work runs: limits ────────────────────────────────────────────
+@section("4: max_tasks")
+def s_max_tasks(kind):
+    c = serve(kind, max_tasks=1)
+    first = start(c, "gated")
+    until(lambda: SEEN.get("gated_runs"))
+    reply = rpc(c, "tools/call", {"name": "gated", "arguments": {}})
+    check("max_tasks reached: 503 server busy", error(reply), (503, INTERNAL_ERROR, "server busy"))
+    check("  a non-task call still runs", start(c, "plain").get("resultType"), "complete")
+    RELEASE.set()
+    wait_for(c, first["taskId"])
+    after = start(c, "quick", {"x": 1})
+    check("  a slot frees when a task ends", after.get("resultType"), "task")
+    # The refused call and this one reached the server in that order, so a
+    # refused handler that had started would have started before this task's
+    # end: only the first call ever ran `gated`.
+    wait_for(c, after["taskId"])
+    check("  and the refused call's handler never ran", SEEN.get("gated_runs"), 1)
+    RELEASE.clear()
+
+
+@section("4: a task's slot is free once its end can be read")
+def s_slot_free(kind):
+    tail = SlowTail()
+    c = serve(kind, tasks=tail, max_tasks=1)
+    for tool, args, want in (("quick", {"x": 1}, "completed"), ("rpcfail", None, "failed"),
+                             ("stubborn", None, "cancelled")):
+        tail.tail.clear()
+        tail.gate.clear()
+        SEEN.pop("stubborn_started", None)
+        tid = start(c, tool, args)["taskId"]
+        if want == "cancelled":
+            until(lambda: SEEN.get("stubborn_started"))
+            cancel(c, tid)
+        until(tail.tail.is_set)
+        check(f"held just after its end is written, the task reads {want}",
+              result(get(c, tid)).get("status"), want)
+        nxt = start(c, "quick", {"x": 2})
+        check("  and the next task starts at once, not 503 server busy",
+              nxt.get("resultType"), "task")
+        tail.gate.set()
+        # That task's own end passes the open gate; wait for it so the next
+        # round's hold point is its own.
+        wait_for(c, nxt.get("taskId") or tid)
+
+
+@section("4: task_timeout, and a result over max_body")
+def s_timeout(kind):
+    c = serve(kind, task_timeout=0.2)
+    h = start(c, "sleeper")
+    check("ttlMs follows task_timeout", h["ttlMs"], int((0.2 + 3600) * 1000))
+    r = wait_for(c, h["taskId"])
+    check("past task_timeout: failed -32603 task timed out", (r.get("status"), r.get("error")),
+          ("failed", {"code": INTERNAL_ERROR, "message": "task timed out"}))
+    check("  the failure is not the handler's own end", SEEN.get("sleeper") != "ran-out", True)
+    check("  GetTaskResult (timed out) fits the schema", valid("GetTaskResult", r), [])
+    until(lambda: "sleeper" in SEEN)
+    check("  the handler saw the timeout as a cancellation",
+          SEEN.get("sleeper") in ("flag", "cancelled-error"), True)
+
+    c = serve(kind, build(max_result=5000), max_body=5000)
+    r = wait_for(c, start(c, "big")["taskId"])
+    check("6.3: a result over max_body: failed -32603",
+          (r.get("status"), r.get("error", {}).get("code")), ("failed", INTERNAL_ERROR))
+
+
+@section("4: close() fails running tasks")
+def s_close(kind):
+    c = serve(kind)
+    h = start(c, "stubborn")
+    c.app.close()
+    r = wait_for(c, h["taskId"])
+    check("after close(): failed, not working", (r.get("status"), r.get("error")),
+          ("failed", {"code": INTERNAL_ERROR, "message": "server shut down"}))
+
+
+@section("4: ASGI lifespan shutdown fails running tasks", kinds=("ASGI",))
+def s_lifespan(kind):
+    c = serve(kind)
+    h = start(c, "stubborn")
+
+    async def lifespan(app):
+        msgs = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+        out = []
+
+        async def receive():
+            return msgs.pop(0)
+
+        async def send(m):
+            out.append(m["type"])
+        await app({"type": "lifespan"}, receive, send)
+        return out
+    c.run(lifespan(c.app))
+    check("failed with server shut down", wait_for(c, h["taskId"]).get("error", {}).get("message"),
+          "server shut down")
+
+
+@section("4: WSGI: timeout= does not apply to a task", kinds=("WSGI",))
+def s_wsgi_timeout(kind):
+    c = serve(kind, timeout=0.2)
+    h = start(c, "gated")
+    time.sleep(0.4)                       # past timeout=0.2: a lower bound, which is sound
+    check("still working past the request timeout", result(get(c, h["taskId"])).get("status"),
+          "working")
+    RELEASE.set()
+    check("and completes", wait_for(c, h["taskId"]).get("status"), "completed")
+    RELEASE.clear()
+    # The handler runs until the test opens its gate, so "past timeout=" is
+    # an order the test sets, not a duration a slow machine could stretch.
+    h = start(c, "syncdeaf")
+    until(lambda: SEEN.get("syncdeaf_started"))
+    time.sleep(0.4)
+    DEAF.set()
+    check("a sync task outlives timeout= too", wait_for(c, h["taskId"]).get("status"),
+          "completed")
+    DEAF.clear()
+
+
+# 5.1 ─ discovery ────────────────────────────────────────────────────────────
+@section("5.1: discovery advertises the extension only with a task tool")
+def s_discovery(kind):
+    c = serve(kind)
+    caps = result(rpc(c, "server/discover"))["capabilities"]
+    check("discover lists io.modelcontextprotocol/tasks", caps.get("extensions", {}).get(TASKS_EXT),
+          {})
+    caps = result(rpc(c, "server/discover", declare=False))["capabilities"]
+    check("  whatever the requesting client declared", caps.get("extensions", {}).get(TASKS_EXT), {})
+    b = serve(kind, bare, tasks=None)
+    caps = result(rpc(b, "server/discover"))["capabilities"]
+    check("no task tool: not advertised", TASKS_EXT in (caps.get("extensions") or {}), False)
+    s, body, _ = rpc(b, "tasks/get", {"taskId": "x"})
+    check("no task tool: tasks/get is an unknown method", (s, body["error"]["code"]), (404, -32601))
+    answers = [result(rpc(b, "tools/call", {"name": "one", "arguments": {}}, declare=d))
+               for d in (True, False)]
+    check("declaring the extension does not change a non-task server's answer",
+          [(a.get("resultType"), a.get("structuredContent")) for a in answers],
+          [("complete", {"v": 1})] * 2)
+    check("tools/call with a wrong Mcp-Name is -32020",
+          error(rpc(b, "tools/call", {"name": "one", "arguments": {}}, name="other"))[:2],
+          (400, HEADER_MISMATCH))
+    check("tools/call with no Mcp-Name is -32020",
+          error(rpc(b, "tools/call", {"name": "one", "arguments": {}}, name=None))[:2],
+          (400, HEADER_MISMATCH))
+
+
+# 5.2 ─ the task handle ──────────────────────────────────────────────────────
+@section("5.2: the task handle")
+def s_handle(kind):
+    c = serve(kind, task_poll=0.5)
+    before = datetime.datetime.now(datetime.timezone.utc)
+    reply = rpc(c, "tools/call", {"name": "quick", "arguments": {"x": 7}})
+    after = datetime.datetime.now(datetime.timezone.utc)
+    h = result(reply)
+    check("answers 200", reply[0], 200)
+    check("CreateTaskResult fits the schema", valid("CreateTaskResult", h), [])
+    check("status is working", h.get("status"), "working")
+    check("no cacheScope on a task", "cacheScope" in h, False)
+    check("no result or error on a handle", ("result" in h, "error" in h), (False, False))
+    check("ttlMs while running = task_timeout + task_result_ttl",
+          h.get("ttlMs"), int((3600 + 3600) * 1000))
+    check("  and is an integer", type(h.get("ttlMs")), int)
+    check("pollIntervalMs from task_poll", h.get("pollIntervalMs"), 500)
+    check("  and is an integer", type(h.get("pollIntervalMs")), int)
+    check("timestamps are ISO 8601 UTC",
+          bool(ISO.match(h["createdAt"]) and ISO.match(h["lastUpdatedAt"])), True)
+    # Between the moments just before and after the call, however long it
+    # took; createdAt is cut to the millisecond.
+    check("createdAt is the time of the call",
+          before - datetime.timedelta(milliseconds=1) <= parse_ts(h["createdAt"]) <= after, True)
+    check("lastUpdatedAt >= createdAt", parse_ts(h["lastUpdatedAt"]) >= parse_ts(h["createdAt"]),
+          True)
+    check("task ID is token_urlsafe(32)", len(h["taskId"]), 43)
+    check("  and URL-safe", bool(re.fullmatch(r"[A-Za-z0-9_-]+", h["taskId"])), True)
+    ids = [h["taskId"]] + [start(c, "quick", {"x": i})["taskId"] for i in range(9)]
+    check("ten calls give ten distinct IDs", len(set(ids)), 10)
+    common = max(next((n for n in range(len(a) + 1) if a[n:n + 1] != b[n:n + 1]), 0)
+                 for i, a in enumerate(ids) for b in ids[i + 1:])
+    check("no two IDs share a long prefix (not sequential)", common < 8, True)
+    check("server identity in _meta", "io.modelcontextprotocol/serverInfo" in h["_meta"], True)
+
+    done = wait_for(c, h["taskId"])
+    check("returns: completed", done.get("status"), "completed")
+    check("  with the CallToolResult inlined", done.get("result", {}).get("structuredContent"),
+          {"x": 7})
+    check("  as the inline call would answer it", done["result"].get("resultType"), "complete")
+    check("GetTaskResult (completed) fits the schema", valid("GetTaskResult", done), [])
+    check("GetTaskResult says resultType complete", done.get("resultType"), "complete")
+    inline = start(c, "quick", {"x": 7}, declare=False)
+    check("the inlined result is what the inline call returns",
+          call_result(done.get("result")), call_result(inline))
+    # The run time is read from the task's own timestamps (millisecond ISO
+    # strings, so within rounding), not assumed short: a loaded machine can
+    # take seconds to run even this tool.
+    check("ttlMs once finished = run time + task_result_ttl",
+          abs(done["ttlMs"] - 3600 * 1000 - run_ms(done)) <= 2, True)
+    check("  and is an integer", type(done["ttlMs"]), int)
+    check("lastUpdatedAt >= createdAt once finished",
+          parse_ts(done["lastUpdatedAt"]) >= parse_ts(done["createdAt"]), True)
+    texty = wait_for(c, start(c, "echo", {"text": "hello"})["taskId"])
+    check("a text-only result is inlined as the inline call's",
+          call_result(texty.get("result")),
+          call_result(start(c, "echo", {"text": "hello"}, declare=False)))
+
+
+@section("5.2: a Context tool gets one JSON object even from a client that accepts SSE")
+def s_handle_json(kind):
+    c = serve(kind)
+    status, rh, data = c.send(*request("tools/call", {"name": "ctxinfo", "arguments": {}},
+                                       accept=SSE))
+    msgs = messages(rh, data)
+    check("content type is JSON", (status, rh.get("content-type", "").split(";")[0]),
+          (200, "application/json"))
+    check("  one JSON object, a task handle", (len(msgs), msgs[0]["result"]["resultType"]),
+          (1, "task"))
+    check("  carrying no progress or log frames", [m.get("method") for m in msgs if "method" in m],
+          [])
+    tid = msgs[0]["result"]["taskId"]
+    SEEN_IDS.add(tid)
+    check("  its task completes", wait_for(c, tid).get("status"), "completed")
+    if kind == "ASGI":
+        # Control: the same request undeclared streams on ASGI, so the JSON
+        # answer above is the task path's doing.
+        status, rh, data = c.send(*request("tools/call", {"name": "ctxinfo", "arguments": {}},
+                                           declare=False, accept=SSE))
+        check("control: undeclared, the same tool streams", rh.get("content-type"),
+              "text/event-stream")
+    status, rh, data = c.send(*request("tools/call", {"name": "need", "arguments": {"x": 1}},
+                                       declare=False, accept=SSE))
+    check("a required tool, undeclared: no stream (its -32021 keeps the 400)",
+          (status, rh.get("content-type", "").split(";")[0]), (400, "application/json"))
+    status, rh, data = c.send(*request("subscriptions/listen",
+                                       {"notifications": {"taskIds": []}}, declare=False,
+                                       accept=SSE))
+    check("listen naming taskIds undeclared: no stream",
+          (status, rh.get("content-type", "").split(";")[0]), (400, "application/json"))
+
+
+@section("5.2: the store write completes before the handle is returned")
+def s_handle_store(kind):
+    class SlowStore(MemoryTaskStore):
+        blocking = True
+
+        def create(self, rec):
+            time.sleep(0.2)
+            super().create(rec)
+    c = serve(kind, tasks=SlowStore())
+    h = start(c, "quick", {"x": 4})
+    check("tasks/get finds the handle at once", error(get(c, h["taskId"]))[0], 200)
+
+
+@section("5.2: bad calls are answered at once, never as tasks")
+def s_bad_calls(kind):
+    c = serve(kind)
+    reply = rpc(c, "tools/call", {"name": "nope", "arguments": {}})
+    check("unknown tool -32602", error(reply)[:2], (400, INVALID_PARAMS))
+    reply = rpc(c, "tools/call", {"name": "hidden", "arguments": {}})
+    check("hidden tool answers like an unknown one", error(reply),
+          (400, INVALID_PARAMS, "Unknown tool: hidden"))
+    reply = rpc(c, "tools/call", {"name": "hidden", "arguments": {"x": "bad"}})
+    check("a guard-denied tool with bad arguments still looks unknown", error(reply),
+          (400, INVALID_PARAMS, "Unknown tool: hidden"))
+    r = start(c, "quick", {"x": "seven"})
+    check("bad arguments: inline isError", (r.get("resultType"), r.get("isError")),
+          ("complete", True))
+    r = start(c, "quick", {})
+    check("a missing argument: inline isError, not a task",
+          (r.get("resultType"), r.get("isError")), ("complete", True))
+    reply = rpc(c, "tools/call", {"name": "scoped", "arguments": {}})
+    check("guard's insufficient_scope: 403 with its challenge",
+          (reply[0], "insufficient_scope" in reply[2].get("www-authenticate", "")), (403, True))
+
+
+# 5.3 ─ how a run ends ───────────────────────────────────────────────────────
+@section("5.3: how a run ends (table 5.3)")
+def s_ends(kind):
+    c = serve(kind)
+    tid = start(c, "boom")["taskId"]
+    r = wait_for(c, tid)
+    check("ordinary exception: completed", r.get("status"), "completed")
+    check("  with an isError result", (r["result"].get("isError"),
+          r["result"]["content"][0]["text"]), (True, "kaboom"))
+    check("  the same result as inline", call_result(r["result"]),
+          call_result(start(c, "boom", declare=False)))
+    check("  and no error field", "error" in r, False)
+    check("GetTaskResult (isError) fits the schema", valid("GetTaskResult", r), [])
+    r = wait_for(c, start(c, "typed")["taskId"])
+    check("outputSchema mismatch: completed isError, as inline",
+          (r.get("status"), r["result"].get("isError")), ("completed", True))
+    r = wait_for(c, start(c, "rpcfail")["taskId"])
+    check("micromcp.Error: failed", r.get("status"), "failed")
+    check("  with {code, message, data}", r.get("error"),
+          {"code": -32050, "message": "custom failure", "data": {"k": 1}})
+    check("  statusMessage says why", r.get("statusMessage"), "custom failure")
+    check("  and no result field", "result" in r, False)
+    check("GetTaskResult (failed) fits the schema", valid("GetTaskResult", r), [])
+    r = wait_for(c, start(c, "unauth")["taskId"])
+    check("Unauthorized in a task: failed, with 401 as the error code, not an HTTP 401",
+          (r.get("status"), r.get("error", {}).get("code")), ("failed", 401))
+
+    SEEN.pop("stubborn_started", None)
+    tid = start(c, "stubborn")["taskId"]
+    until(lambda: SEEN.get("stubborn_started"))     # a cancel sent before it runs tests another thing
+    r = result(get(c, tid))
+    check("GetTaskResult (working) fits the schema", valid("GetTaskResult", r), [])
+    cancel(c, tid)
+    r = wait_for(c, tid)
+    check("cancelled and unwound: cancelled", r.get("status"), "cancelled")
+    check("  ctx.cancelled was true as it unwound", SEEN.get("stubborn_cancelled"), True)
+    check("  no result and no error", ("result" in r, "error" in r), (False, False))
+    check("GetTaskResult (cancelled) fits the schema", valid("GetTaskResult", r), [])
+
+
+# 5.4 ─ the checks every task method makes ───────────────────────────────────
+@section("5.4: tasks/get on a running task")
+def s_get(kind):
+    c = serve(kind)
+    h = start(c, "gated")
+    tid = h["taskId"]
+    r = result(get(c, tid))
+    check("GetTaskResult (working) fits the schema", valid("GetTaskResult", r), [])
+    check("while running: working", r.get("status"), "working")
+    check("  the same taskId echoed", r.get("taskId"), tid)
+    check("  createdAt is stable between handle and get", r.get("createdAt"), h["createdAt"])
+    check("  ttlMs is task_timeout + task_result_ttl", r.get("ttlMs"), 7200000)
+    check("  no result while working", "result" in r, False)
+    unknown = error(get(c, "A" * 43))
+    check("unknown task: -32602 Task not found", unknown, NOT_FOUND)
+    RELEASE.set()
+    wait_for(c, tid)
+    RELEASE.clear()
+
+
+@section("5.4: every task method checks the extension, Mcp-Name, and taskId")
+def s_checks(kind):
+    c = serve(kind)
+    tid = start(c, "gated")["taskId"]
+    methods = (("tasks/get", {}), ("tasks/cancel", {}), ("tasks/update", {"inputResponses": {}}))
+    for meth, extra in methods:
+        reply = rpc(c, meth, {"taskId": tid, **extra}, declare=False)
+        check(f"{meth} not declared: -32021 under 400", error(reply)[:2], (400, MISSING_CAPABILITY))
+        check("  naming the extension", requires_tasks(reply), {})
+    check("the undeclared cancel did nothing", result(get(c, tid)).get("status"), "working")
+    for meth, extra in methods:
+        reply = rpc(c, meth, {"taskId": tid, **extra}, name=None)
+        check(f"{meth} without Mcp-Name: -32020", error(reply)[:2], (400, HEADER_MISMATCH))
+        reply = rpc(c, meth, {"taskId": tid, **extra}, name="other")
+        check(f"{meth} with an Mcp-Name that differs: -32020", error(reply)[:2],
+              (400, HEADER_MISMATCH))
+        for bad in (123, None, ["x"], {"id": tid}):
+            reply = rpc(c, meth, {"taskId": bad, **extra}, name=tid)
+            check(f"{meth} with taskId={bad!r}: -32602", error(reply)[:2], (400, INVALID_PARAMS))
+        reply = rpc(c, meth, {**extra}, name=tid)
+        check(f"{meth} with no taskId: -32602", error(reply)[:2], (400, INVALID_PARAMS))
+    check("taskId must be a string",
+          error(rpc(c, "tasks/get", {"taskId": 5}, name="5"))[:2], (400, INVALID_PARAMS))
+    check("taskId is required", error(rpc(c, "tasks/get", {}, name=""))[:2],
+          (400, INVALID_PARAMS))
+    check("the refused cancels did not cancel", result(get(c, tid)).get("status"), "working")
+    RELEASE.set()
+    wait_for(c, tid)
+    RELEASE.clear()
+
+
+# 5.5 ─ cancel and update ────────────────────────────────────────────────────
+@section("5.5: tasks/cancel")
+def s_cancel(kind):
+    c = serve(kind)
+    tid = start(c, "gated")["taskId"]
+    ack = cancel(c, tid)
+    check("answers 200", ack[0], 200)
+    check("the acknowledgment fits CancelTaskResult", valid("CancelTaskResult", result(ack)), [])
+    check("  is an empty result", result(ack).get("resultType"), "complete")
+    check("  with nothing beyond the envelope", acknowledgment_keys(result(ack)), [])
+    check("  and carries no task fields", "status" in result(ack), False)
+    check("the task ends cancelled", wait_for(c, tid).get("status"), "cancelled")
+    again = cancel(c, tid)
+    check("a second cancel of a cancelled task is acknowledged or ignored",
+          result(again) is not None or error(again)[1] == INVALID_PARAMS, True)
+    check("  it stays cancelled", result(get(c, tid)).get("status"), "cancelled")
+
+    tid = start(c, "quick", {"x": 1})["taskId"]
+    wait_for(c, tid)
+    r = result(cancel(c, tid))
+    check("cancel after the end: acknowledged", r.get("resultType"), "complete")
+    check("CancelTaskResult fits the schema", valid("CancelTaskResult", r), [])
+    g = result(get(c, tid))
+    check("  and completed stands", g.get("status"), "completed")
+    check("  with its result", (g.get("result") or {}).get("structuredContent"), {"x": 1})
+    check("cancel of an unknown task: Task not found",
+          error(cancel(c, "nope")), NOT_FOUND)
+
+    tid = start(c, "syncpoll")["taskId"]
+    until(lambda: "syncpoll_thread" in SEEN)
+    check("sync task handlers run on the task pool",
+          SEEN.get("syncpoll_thread", "").startswith("micromcp-task"), True)
+    cancel(c, tid)
+    until(lambda: "syncpoll_saw_cancel" in SEEN)
+    check("tasks/cancel: a sync handler sees ctx.cancelled", SEEN.get("syncpoll_saw_cancel"), True)
+    check("  and the task ends cancelled", wait_for(c, tid).get("status"), "cancelled")
+
+    # The handler runs until the test lets it go, so the cancel is sure to
+    # reach it while it runs, however slow the machine.
+    # One task thread: the task started after the deaf handler is let go can
+    # only run once that handler's thread has returned and handed back its
+    # value. So when the second task has completed, the late result has had
+    # its chance to be recorded, and the read below is not a matter of timing.
+    c1 = serve(kind, task_workers=1)
+    tid = start(c1, "syncdeaf")["taskId"]
+    until(lambda: SEEN.get("syncdeaf_started"))
+    cancel(c1, tid)
+    check("a sync handler that never polls: cancelled", wait_for(c1, tid).get("status"),
+          "cancelled")
+    behind = start(c1, "quick", {"x": 1})["taskId"]
+    DEAF.set()
+    until(lambda: SEEN.get("syncdeaf_finished"))
+    check("  the handler runs on to its end", SEEN.get("syncdeaf_finished"), True)
+    check("  and the task behind it on the one thread then runs",
+          wait_for(c1, behind).get("status"), "completed")
+    g = result(get(c1, tid))
+    check("  its late result is discarded (design 5.5)", (g.get("status"), "result" in g),
+          ("cancelled", False))
+    DEAF.clear()
+
+
+@section("5.5: tasks/update")
+def s_update(kind):
+    c = serve(kind)
+    tid = start(c, "gated")["taskId"]
+    reply = update(c, tid, {})
+    check("update of an existing task: 200", reply[0], 200)
+    check("UpdateTaskResult fits the schema", valid("UpdateTaskResult", result(reply)), [])
+    check("  and the acknowledgment is empty", acknowledgment_keys(result(reply)), [])
+    r = result(update(c, tid, {"never-issued": {"action": "accept", "content": {"x": 1}}}))
+    check("responses to keys never issued are ignored, and acknowledged", r.get("resultType"),
+          "complete")
+    check("  the task is still working", result(get(c, tid)).get("status"), "working")
+    for bad, label in (("nope", "a string"), ([], "a list"), (None, "null"), (5, "a number")):
+        reply = rpc(c, "tasks/update", {"taskId": tid, "inputResponses": bad})
+        check(f"inputResponses as {label}: -32602", error(reply)[:2], (400, INVALID_PARAMS))
+    check("tasks/update needs inputResponses",
+          error(rpc(c, "tasks/update", {"taskId": tid}))[:2], (400, INVALID_PARAMS))
+    check("tasks/update of an unknown task: Task not found",
+          error(update(c, "nope", {})), NOT_FOUND)
+    RELEASE.set()
+    check("the task completes normally afterwards", wait_for(c, tid).get("status"), "completed")
+    RELEASE.clear()
+    r = result(update(c, tid, {"k": {"action": "x"}}))
+    check("update of a finished task: empty acknowledgment", r.get("resultType"), "complete")
+
+
+# 5.6 ─ subscriptions/listen ─────────────────────────────────────────────────
+@section("5.6: subscriptions/listen and taskIds")
+def s_listen(kind):
+    c = serve(kind)
+    tid = start(c, "quick", {"x": 1})["taskId"]
+    wait_for(c, tid)
+    sub = {"notifications": {"taskIds": [tid]}}
+    reply = rpc(c, "subscriptions/listen", sub, declare=False)
+    check("taskIds without the extension: -32021 under 400", error(reply)[:2],
+          (400, MISSING_CAPABILITY))
+    check("  naming the extension", requires_tasks(reply), {})
+    reply = rpc(c, "subscriptions/listen", sub)
+    check("taskIds with the extension: acknowledged", reply[0], 200)
+    check("taskIds must be a list",
+          error(rpc(c, "subscriptions/listen", {"notifications": {"taskIds": "x"}}))[:2],
+          (400, INVALID_PARAMS))
+    check("taskIds must be strings",
+          error(rpc(c, "subscriptions/listen", {"notifications": {"taskIds": [1]}}))[:2],
+          (400, INVALID_PARAMS))
+    check("listen without taskIds needs no extension",
+          rpc(c, "subscriptions/listen", {"notifications": {}}, declare=False)[0], 200)
+    if kind == "ASGI":
+        status, rh, data = c.send(*request("subscriptions/listen",
+                                           {"notifications": {"taskIds": ["t"]}}, accept=SSE))
+        msgs = messages(rh, data)
+        acks = [m for m in msgs if m.get("method") == "notifications/subscriptions/acknowledged"]
+        check("over SSE the acknowledgment is sent, once", len(acks), 1)
+        check("  and lists no taskIds", (acks[0]["method"], acks[0]["params"]["notifications"]),
+              ("notifications/subscriptions/acknowledged", {}))
+        check("  and the listen request completes",
+              (msgs[-1].get("result") or {}).get("_meta", {}).get(META_SUB) is not None, True)
+
+        # The method's own contract, which the wire cannot show: the 400 above
+        # is answered before the stream decision is ever asked for.
+        async def streams(hdrs, raw):
+            early, req = await c.app.prepare("POST", hdrs, raw)
+            return c.app.wants_stream(req, hdrs)
+        hdrs, raw = request("subscriptions/listen", {"notifications": {"taskIds": []}},
+                            declare=False, accept=SSE)
+        check("wants_stream: listen naming taskIds, undeclared, does not stream",
+              c.run(streams(hdrs, raw)), False)
+
+
+# 5.7 ─ expiry and purge ─────────────────────────────────────────────────────
+@section("5.7: expiry and purge")
+def s_expiry(kind):
+    store = HeldStore()
+    counts = {"purge": 0}
+    real_purge = store.purge
+
+    def purge(now):
+        counts["purge"] += 1
+        return real_purge(now)
+    store.purge = purge
+    c = serve(kind, tasks=store, task_result_ttl=0.2)
+    h = start(c, "quick", {"x": 1})
+    check("task creation purges", counts["purge"], 1)
+    r = wait_for(c, h["taskId"])
+    check("finished ttlMs is run time + task_result_ttl",
+          (r.get("status"), abs(r.get("ttlMs", 0) - 200 - run_ms(r)) <= 2), ("completed", True))
+    for _ in range(3):
+        get(c, h["taskId"])
+    check("other task requests do not purge within 30 s", counts["purge"], 1)
+    # The 0.2 s began when the task ended, before the poll above saw it.
+    store.hold = False
+    time.sleep(0.3)
+    check("expired: Task not found", error(get(c, h["taskId"])), NOT_FOUND)
+    check("  like an unknown ID", error(get(c, h["taskId"])), error(get(c, "D" * 43)))
+    check("  but the read did not delete it", h["taskId"] in store._recs, True)
+    check("cancel of an expired task: Task not found", error(cancel(c, h["taskId"])), NOT_FOUND)
+    check("update of an expired task: Task not found", error(update(c, h["taskId"])), NOT_FOUND)
+    c.app._purged_at -= 31
+    get(c, h["taskId"])
+    check("after 30 s a task request purges", (counts["purge"], h["taskId"] in store._recs),
+          (2, False))
+
+
+# 6.2 ─ owner binding ────────────────────────────────────────────────────────
+PRINCIPALS = {
+    "alice": {"sub": "alice"},
+    "bob": {"sub": "bob"},
+    "alice-iss": {"sub": "alice", "claims": {"iss": "https://a.example"}},
+    "idp1": {"sub": "dave", "client_id": "c1", "claims": {"iss": "https://idp.one"}},
+    "idp1-other-client": {"sub": "dave", "client_id": "c2", "claims": {"iss": "https://idp.one"}},
+    "idp2": {"sub": "dave", "claims": {"iss": "https://idp.two"}},
+    "nosub": {"name": "carol"},
+    "red1": {"team": "red", "sub": "r1"},
+    "red2": {"team": "red", "sub": "r2"},
+    "blue": {"team": "blue", "sub": "b1"},
+}
+
+
+def authenticate(headers):
+    token = headers.get("authorization", "").removeprefix("Bearer ")
+    return PRINCIPALS.get(token)
+
+
+def as_(c, token, method, params, **k):
+    hdrs, raw = request(method, params, **k)
+    if token:
+        hdrs["authorization"] = f"Bearer {token}"
+    status, rh, data = c.send(hdrs, raw)
+    return status, json.loads(data), rh
+
+
+@section("6.2: owner binding")
+def s_owner(kind):
+    c = serve(kind, authenticate=authenticate)
+    h = result(as_(c, "alice", "tools/call", {"name": "who", "arguments": {}}))
+    tid = h["taskId"]
+    SEEN_IDS.add(tid)
+    until(lambda: result(as_(c, "alice", "tasks/get", {"taskId": tid})).get("status") == "completed")
+    check("the owner reads its task", result(as_(c, "alice", "tasks/get", {"taskId": tid}))
+          ["result"]["content"][0]["text"], "alice")
+    check("same sub, another issuer: not the owner",
+          error(as_(c, "alice-iss", "tasks/get", {"taskId": tid}))[1], INVALID_PARAMS)
+    check("anonymous: not the owner", error(as_(c, None, "tasks/get", {"taskId": tid}))[1],
+          INVALID_PARAMS)
+
+    # A task that is still running, to show nothing is changed by the others.
+    tid = result(as_(c, "alice", "tools/call", {"name": "gated", "arguments": {}}))["taskId"]
+    SEEN_IDS.add(tid)
+    unknown = "x" * 43
+    for method, extra in (("tasks/get", {}), ("tasks/cancel", {}),
+                          ("tasks/update", {"inputResponses": {}})):
+        theirs = as_(c, "bob", method, {"taskId": tid, **extra})
+        missing = as_(c, "bob", method, {"taskId": unknown, **extra})
+        check(f"{method} by another principal: Task not found", error(theirs), NOT_FOUND)
+        check("  indistinguishable from an unknown task", (theirs[0], theirs[1]["error"]),
+              (missing[0], missing[1]["error"]))
+        check("  and no result", "result" in theirs[1], False)
+    r = result(as_(c, "alice", "tasks/update", {"taskId": tid, "inputResponses": {}}))
+    check("the owner's update is acknowledged", r.get("resultType"), "complete")
+    RELEASE.set()
+    until(lambda: result(as_(c, "alice", "tasks/get", {"taskId": tid})).get("status") == "completed")
+    check("bob's cancel did not touch alice's task",
+          result(as_(c, "alice", "tasks/get", {"taskId": tid})).get("status"), "completed")
+    RELEASE.clear()
+    tid = result(as_(c, "alice", "tools/call", {"name": "gated", "arguments": {}}))["taskId"]
+    SEEN_IDS.add(tid)
+    r = result(as_(c, "alice", "tasks/cancel", {"taskId": tid}))
+    check("the owner's cancel is acknowledged", r.get("resultType"), "complete")
+    until(lambda: result(as_(c, "alice", "tasks/get", {"taskId": tid})).get("status")
+          == "cancelled")
+    check("  and honored", result(as_(c, "alice", "tasks/get", {"taskId": tid})).get("status"),
+          "cancelled")
+
+    tid = result(as_(c, "idp1", "tools/call", {"name": "quick", "arguments": {"x": 1}}))["taskId"]
+    SEEN_IDS.add(tid)
+    check("the same sub and iss through another client reads it",
+          error(as_(c, "idp1-other-client", "tasks/get", {"taskId": tid}))[0], 200)
+    check("the same sub from another issuer does not",
+          error(as_(c, "idp2", "tasks/get", {"taskId": tid}))[1], INVALID_PARAMS)
+
+    before = len(CAPTURE.records)
+    reply = as_(c, "nosub", "tools/call", {"name": "who", "arguments": {}})
+    check("a principal with no key: 500", error(reply)[:2], (500, INTERNAL_ERROR))
+    check("  logged, naming task_owner=", any(
+        "task_owner=" in r.getMessage() and r.levelno >= logging.ERROR
+        for r in CAPTURE.records[before:]), True)
+    r = result(as_(c, "nosub", "tools/call", {"name": "quick", "arguments": {"x": 2}},
+                   declare=False))
+    check("  though it may still call the tool inline", r.get("structuredContent"), {"x": 2})
+    anon = result(as_(c, None, "tools/call", {"name": "who", "arguments": {}}))
+    check("no principal: the task has no owner",
+          result(as_(c, "bob", "tasks/get", {"taskId": anon["taskId"]})).get("taskId"),
+          anon["taskId"])
+
+    c = serve(kind, authenticate=authenticate, task_owner=lambda p: p.get("name") or p.get("sub"))
+    h = result(as_(c, "nosub", "tools/call", {"name": "quick", "arguments": {"x": 1}}))
+    check("task_owner= derives the key", h.get("resultType"), "task")
+    check("  and binds the task to it",
+          (error(as_(c, "nosub", "tasks/get", {"taskId": h["taskId"]}))[0],
+           error(as_(c, "alice", "tasks/get", {"taskId": h["taskId"]}))[1]), (200, INVALID_PARAMS))
+
+    c = serve(kind, authenticate=authenticate,
+              task_owner=lambda p: p.get("team") if isinstance(p, dict) else None)
+    tid = result(as_(c, "red1", "tools/call", {"name": "quick", "arguments": {"x": 2}}))["taskId"]
+    until(lambda: result(as_(c, "red2", "tasks/get", {"taskId": tid})).get("status") == "completed")
+    check("task_owner=: red2 shares red1's key and reads the task",
+          result(as_(c, "red2", "tasks/get", {"taskId": tid})).get("status"), "completed")
+    check("  blue does not", error(as_(c, "blue", "tasks/get", {"taskId": tid}))[1],
+          INVALID_PARAMS)
+    check("task_owner= returning None: 500",
+          error(as_(c, "nosub", "tools/call", {"name": "quick", "arguments": {"x": 1}}))[0], 500)
+
+    c = serve(kind)
+    tid = start(c, "quick", {"x": 3})["taskId"]
+    check("no authenticate=: the ID alone suffices", wait_for(c, tid).get("status"), "completed")
+
+
+# 7, 14 ─ the store is explicit ──────────────────────────────────────────────
 def discover(app):
     return TASKS_EXT in result(rpc(WsgiClient(app), "server/discover"))["capabilities"].get(
         "extensions", {})
@@ -893,113 +1333,185 @@ def ctor_error(fn):
     return None
 
 
-for cls in (Server, ASGIServer):
-    msg = ctor_error(lambda c=cls: c(build()))
-    check(f"{cls.__name__}: tasks=None over an in-process task tool raises ValueError",
-          msg is not None, True)
-    check("  naming the tool, tasks=, and MemoryTaskStore()",
-          msg is not None and all(w in msg for w in ("'quick'", "tasks=", "MemoryTaskStore()")),
-          True)
-one = MCP("required-only", "1")
-one.tool(lambda: 1, name="only", task="required")
-msg = ctor_error(lambda: Server(one))
-check("a task='required' tool alone raises too, naming it", msg is not None and "'only'" in msg,
-      True)
-rmcp = MCP("runner-only", "1")
-rmcp.tool(lambda: "ran", name="queued", task=True, runner=NoTasks())
-check("only runner tools: no store needed", ctor_error(lambda: Server(rmcp)), None)
-check("  ASGI too", ctor_error(lambda: ASGIServer(rmcp)), None)
-check("tasks= given: no error", ctor_error(lambda: Server(build(), tasks=MemoryTaskStore())),
-      None)
+@section("14: the task store is explicit (design 14, 2026-11-30)", ONCE)
+def s_explicit(kind):
+    for cls in (Server, ASGIServer):
+        msg = ctor_error(lambda c=cls: c(build()))
+        check(f"{cls.__name__}: tasks=None over an in-process task tool raises ValueError",
+              msg is not None, True)
+        check("  naming the tool, tasks=, and MemoryTaskStore()",
+              msg is not None and all(w in msg for w in ("'quick'", "tasks=", "MemoryTaskStore()")),
+              True)
+    one = MCP("required-only", "1")
+    one.tool(lambda: 1, name="only", task="required")
+    msg = ctor_error(lambda: Server(one))
+    check("a task='required' tool alone raises too, naming it",
+          msg is not None and "'only'" in msg, True)
+    rmcp = MCP("runner-only", "1")
+    rmcp.tool(lambda: "ran", name="queued", task=True, runner=NoTasks())
+    check("only runner tools: no store needed", ctor_error(lambda: Server(rmcp)), None)
+    check("  ASGI too", ctor_error(lambda: ASGIServer(rmcp)), None)
+    check("tasks= given: no error", ctor_error(lambda: Server(build(), tasks=MemoryTaskStore())),
+          None)
 
-print("  discovery lists the extension only when a task can be made")
-check("in-process task tool + store: advertised", discover(Server(build(), tasks=MemoryTaskStore())),
-      True)
-check("runner tool, no store: advertised", discover(Server(rmcp)), True)
-check("store, no task tool: not advertised", discover(Server(bare, tasks=MemoryTaskStore())),
-      False)
-check("no task tool, no store: not advertised", discover(Server(bare)), False)
-stored = WsgiClient(Server(bare, tasks=MemoryTaskStore()))
-check("store, no task tool: tasks/* still served", error(get(stored, "nope"))[1:],
-      (-32602, "Task not found"))
+    print("  discovery lists the extension only when a task can be made")
+    check("in-process task tool + store: advertised",
+          discover(Server(build(), tasks=MemoryTaskStore())), True)
+    check("runner tool, no store: advertised", discover(Server(rmcp)), True)
+    check("store, no task tool: not advertised", discover(Server(bare, tasks=MemoryTaskStore())),
+          False)
+    check("no task tool, no store: not advertised", discover(Server(bare)), False)
+    stored = WsgiClient(Server(bare, tasks=MemoryTaskStore()))
+    check("store, no task tool: tasks/* still served", error(get(stored, "nope"))[1:],
+          (INVALID_PARAMS, "Task not found"))
+    rc = WsgiClient(Server(rmcp))
+    check("a runner-only server answers tasks/get", error(get(rc, "nope"))[1:],
+          (INVALID_PARAMS, "Task not found"))
 
-print("  a task tool registered after the server was built, with no store")
-late = MCP("late", "1")
-late.tool(lambda: 1, name="plain")
-lsrv = Server(late)
-la = ASGIServer(late)                  # built before the task tools, as lsrv
+    print("  a task tool registered after the server was built, with no store")
+    MADE = []
+    real_init = MemoryTaskStore.__init__
+
+    def counting_init(self, *a, **k):
+        MADE.append(self)
+        real_init(self, *a, **k)
+    MemoryTaskStore.__init__ = counting_init
+    try:
+        late = MCP("late", "1")
+        late.tool(lambda: 1, name="plain")
+        lsrv = Server(late)
+        la = ASGIServer(late)             # built before the task tools, as lsrv
+
+        @late.tool(task=True)
+        def latetool(x: int) -> dict:
+            """Registered too late for the constructor to see."""
+            return {"x": x}
+
+        @late.tool(task="required")
+        def lateneed(x: int) -> dict:
+            """Required, registered late."""
+            return {"x": x}
+
+        @late.tool(task=True)
+        async def latectx(ctx: Context) -> str:
+            """A Context tool, registered late."""
+            return "ctx"
+        lc = WsgiClient(lsrv)
+        MADE.clear()
+        before = len(CAPTURE.records)
+        outs = [result(rpc(lc, "tools/call", {"name": "latetool", "arguments": {"x": i}},
+                           declare=d)) for i, d in ((1, True), (2, True), (3, False), (4, True))]
+        check("task=True runs inline, declared or not",
+              [(o.get("structuredContent"), o.get("resultType")) for o in outs],
+              [({"x": i}, "complete") for i in (1, 2, 3, 4)])
+        logged = [r for r in CAPTURE.records[before:]
+                  if r.levelno >= logging.ERROR and "'latetool'" in r.getMessage()]
+        check("  exactly one error logged across four calls", len(logged), 1)
+        check("  and it says to pass tasks=",
+              "tasks=" in logged[0].getMessage() if logged else None, True)
+        before = len(CAPTURE.records)
+        check("task='required', declared: 500 Internal error",
+              error(rpc(lc, "tools/call", {"name": "lateneed", "arguments": {"x": 1}})),
+              (500, INTERNAL_ERROR, "Internal error"))
+        check("  and the 500 is logged", any(
+            r.levelno >= logging.ERROR and "'lateneed'" in r.getMessage()
+            for r in CAPTURE.records[before:]), True)
+        check("task='required', undeclared: still -32021",
+              error(rpc(lc, "tools/call", {"name": "lateneed", "arguments": {"x": 1}},
+                        declare=False))[:2], (400, MISSING_CAPABILITY))
+        check("not advertised: no task can be made", discover(lsrv), False)
+        check("tasks/get: unknown method, as with no task tool",
+              error(get(lc, "nope"))[:2], (404, -32601))
+        lac = AsgiClient(la)
+        status, rh, data = lac.send(*request("tools/call", {"name": "latectx", "arguments": {}},
+                                             accept=SSE))
+        check("a late task=True Context tool, declared: may stream (it runs inline)",
+              rh.get("content-type"), "text/event-stream")
+        status, rh, data = lac.send(*request("tools/call", {"name": "lateneed",
+                                                            "arguments": {"x": 1}}, accept=SSE))
+        check("a late task='required' tool, declared: no stream (its 500 keeps its status)",
+              (status, rh.get("content-type", "").split(";")[0]), (500, "application/json"))
+        late.tool(lambda: "q", name="latequeued", task=True, runner=NoTasks())
+        check("a runner tool added later: advertised again", discover(lsrv), True)
+        check("  and tasks/* served: Task not found", error(get(lc, "nope"))[1:],
+              (INVALID_PARAMS, "Task not found"))
+        check("  the store-less task=True tool still runs inline", result(rpc(
+            lc, "tools/call", {"name": "latetool", "arguments": {"x": 9}})).get(
+            "structuredContent"), {"x": 9})
+        check("no MemoryTaskStore was ever made implicitly", len(MADE), 0)
+    finally:
+        MemoryTaskStore.__init__ = real_init
 
 
-@late.tool(task=True)
-def latetool(x: int) -> dict:
-    """Registered too late for the constructor to see."""
-    return {"x": x}
+# 11 ─ notes: the 2025 era, a forked worker ──────────────────────────────────
+@section("11: legacy (2025-era) requests never get tasks")
+def s_legacy(kind):
+    c = serve(kind, legacy="stateless")
+    # A 2025-era client accepts SSE, as the SDKs of that era do.
+    init = rpc(c, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                 "clientInfo": {"name": "old", "version": "1"}}, legacy=True, accept=SSE)
+    check("initialize does not advertise the extension",
+          TASKS_EXT in result(init)["capabilities"].get("extensions", {}), False)
+    r = result(rpc(c, "tools/call", {"name": "need", "arguments": {"x": 5}}, legacy=True, accept=SSE))
+    check("a task='required' tool runs inline", (r.get("structuredContent"), "resultType" in r),
+          ({"x": 5}, False))
+    r = result(rpc(c, "tools/call", {"name": "quick", "arguments": {"x": 6}}, legacy=True, accept=SSE))
+    check("a task=True tool runs inline, not a task", ("taskId" in r, r.get("structuredContent")),
+          (False, {"x": 6}))
+    r = result(rpc(c, "tools/call", {"name": "ctxinfo", "arguments": {}}, legacy=True, accept=SSE))
+    check("  and ctx.task_id is None there",
+          (r.get("structuredContent") or {}).get("task_id", "missing"), None)
+    for method in ("tasks/get", "tasks/cancel", "tasks/update"):
+        s, b, _ = rpc(c, method, {"taskId": "E" * 43, "inputResponses": {}}, legacy=True, accept=SSE)
+        check(f"{method} is an unknown method in that era", b["error"]["code"], -32601)
 
 
-@late.tool(task="required")
-def lateneed(x: int) -> dict:
-    """Required, registered late."""
-    return {"x": x}
+@section("11: a forked worker warns once that tasks live in its memory", ONCE)
+def s_fork(kind):
+    before = len(CAPTURE.records)
+    _Fork.gen += 1
+    try:
+        fc = WsgiClient(Server(build(), tasks=MemoryTaskStore()))
+        start(fc, "quick", {"x": 1})
+        start(fc, "quick", {"x": 2})
+    finally:
+        _Fork.gen -= 1
+    warned = [r for r in CAPTURE.records[before:] if "forked worker" in r.getMessage()]
+    check("one warning", len(warned), 1)
 
 
-@late.tool(task=True)
-async def latectx(ctx: Context) -> str:
-    """A Context tool, registered late."""
-    return "ctx"
-lc = WsgiClient(lsrv)
-MADE.clear()
-before = len(CAPTURE.records)
-outs = [result(rpc(lc, "tools/call", {"name": "latetool", "arguments": {"x": i}}, declare=d))
-        for i, d in ((1, True), (2, True), (3, False), (4, True))]
-check("task=True runs inline, declared or not",
-      [(o.get("structuredContent"), o.get("resultType")) for o in outs],
-      [({"x": i}, "complete") for i in (1, 2, 3, 4)])
-logged = [r for r in CAPTURE.records[before:]
-          if r.levelno >= logging.ERROR and "'latetool'" in r.getMessage()]
-check("  exactly one error logged across four calls", len(logged), 1)
-check("  and it says to pass tasks=", "tasks=" in logged[0].getMessage() if logged else None,
-      True)
-before = len(CAPTURE.records)
-check("task='required', declared: 500 Internal error",
-      error(rpc(lc, "tools/call", {"name": "lateneed", "arguments": {"x": 1}})),
-      (500, -32603, "Internal error"))
-check("  and the 500 is logged", any(
-    r.levelno >= logging.ERROR and "'lateneed'" in r.getMessage()
-    for r in CAPTURE.records[before:]), True)
-check("task='required', undeclared: still -32021",
-      error(rpc(lc, "tools/call", {"name": "lateneed", "arguments": {"x": 1}}, declare=False))[:2],
-      (400, -32021))
-check("not advertised: no task can be made", discover(lsrv), False)
-check("tasks/get: unknown method, as with no task tool",
-      error(get(lc, "nope"))[:2], (404, -32601))
-lac = AsgiClient(la)
-hdrs, raw = request("tools/call", {"name": "latectx", "arguments": {}})
-hdrs["accept"] = "application/json, text/event-stream"
-check("a late task=True Context tool, declared: may stream (it runs inline)",
-      lac.run(wants(la, hdrs, raw)), True)
-hdrs, raw = request("tools/call", {"name": "lateneed", "arguments": {"x": 1}})
-hdrs["accept"] = "application/json, text/event-stream"
-check("a late task='required' tool, declared: no stream (its 500 keeps its status)",
-      lac.run(wants(la, hdrs, raw)), False)
-late.tool(lambda: "q", name="latequeued", task=True, runner=NoTasks())
-check("a runner tool added later: advertised again", discover(lsrv), True)
-check("  and tasks/* served: Task not found",
-      error(get(lc, "nope"))[1:], (-32602, "Task not found"))
-check("  the store-less task=True tool still runs inline", result(rpc(
-    lc, "tools/call", {"name": "latetool", "arguments": {"x": 9}})).get("structuredContent"),
-    {"x": 9})
-rc = WsgiClient(Server(rmcp))
-check("a runner-only server answers tasks/get", error(get(rc, "nope"))[1:],
-      (-32602, "Task not found"))
-check("no MemoryTaskStore was ever made implicitly", len(MADE), 0)
-MemoryTaskStore.__init__ = _real_init
+# ── run ──────────────────────────────────────────────────────────────────────
+def main():
+    global FAIL, TAG
+    t0 = time.monotonic()
+    for title, fn, kinds in SECTIONS:
+        for kind in kinds:
+            TAG = f"[{kind}] " if kind else ""
+            print(f"\n{TAG}{title}", flush=True)
+            RELEASE.clear()
+            DEAF.clear()
+            SEEN.clear()
+            try:
+                fn(kind)
+            except Exception:  # noqa: BLE001 - one broken section must not stop the rest
+                FAIL += 1
+                print(f"  FAIL  {TAG}section raised: {title}")
+                print("        " + traceback.format_exc().strip().replace("\n", "\n        "))
+            RELEASE.set()                 # let any handler a section left running end
+            DEAF.set()
+    TAG = ""
+    print("\nacross the suite")
+    check("every tasks/get that wait_for polled was a valid GetTaskResult, resultType complete",
+          POLLED_BAD, [])
+    print("task IDs never appear in logs above debug")
+    leaked = [r.getMessage() for r in CAPTURE.records if r.levelno > logging.DEBUG
+              and any(t in r.getMessage() for t in SEEN_IDS)]
+    check(f"none of {len(SEEN_IDS)} task IDs in a log line", leaked, [])
+    check("debug lines do carry them (the check can see one)", any(
+        t in r.getMessage() for r in CAPTURE.records for t in SEEN_IDS), True)
+    print(f"\n{OK} passed, {FAIL} failed in {time.monotonic() - t0:.1f}s")
+    return FAIL
 
-print("task IDs never appear in logs above debug")
-leaked = [r.getMessage() for r in CAPTURE.records if r.levelno > logging.DEBUG
-          and any(t in r.getMessage() for t in SEEN_IDS)]
-check(f"none of {len(SEEN_IDS)} task IDs in a log line", leaked, [])
-check("debug lines do carry them (the check can see one)", any(
-    t in r.getMessage() for r in CAPTURE.records for t in SEEN_IDS), True)
 
-print(f"\n{OK} passed, {FAIL} failed")
-sys.exit(1 if FAIL else 0)
+if __name__ == "__main__":
+    sys.exit(1 if main() else 0)

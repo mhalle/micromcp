@@ -296,6 +296,7 @@ WSGI.
 
 - Two suites: `tests/test_ask.py`, and `tests/test_ask_wire.py`, written from
   this document and the specification without reading the implementation.
+  (Merged into `tests/test_ask.py` since: one suite per feature.)
 - Official conformance suite (0.2.0-alpha.12), with fixtures written against
   the public API only: all 14 `input-required-result-*` scenarios and
   `tasks-mrtr-input` pass on ASGI and WSGI; `tasks-mrtr-composition` fails by
