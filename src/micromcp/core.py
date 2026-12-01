@@ -1703,8 +1703,17 @@ class _Core:
         if not entry or not await _allowed(entry, principal, strict=True):
             return None
         name, kwargs = entry["name"], dict(params.get("arguments") or {})
-        problem = (await self.offload(_check, kwargs, entry["inputSchema"]) if big
-                   else _check(kwargs, entry["inputSchema"]))
+        reserved = entry.get("_reserved", ())
+        if reserved and not reserved.isdisjoint(kwargs):
+            # Bound by functools.partial, `self`, or injected: an open
+            # schema let a client replace a partial's keyword (registry.tool).
+            names = sorted(k for k in kwargs if k in reserved)
+            return _BadArguments(f"Invalid arguments for tool {name}: unexpected {names!r}")
+        # An `input_schema=`'s `pattern`s are published, not enforced: its
+        # handler validates (registry.tool).
+        check = functools.partial(_check, kwargs, entry["inputSchema"],
+                                  patterns=entry.get("_patterns", True))
+        problem = await self.offload(check) if big else check()
         if problem:
             return _BadArguments(f"Invalid arguments for tool {name}: {problem}")
         if entry.get("_runner") is not None:
@@ -1712,8 +1721,16 @@ class _Core:
             # what crosses to its queue must be JSON, and the function must
             # see the same values whether it runs there or inline here.
             return kwargs
+        hints = entry["_hints"]
+
+        def convert():
+            return {k: _from_json(v, hints.get(k)) for k, v in kwargs.items()}
         try:
-            return {k: _from_json(v, entry["_hints"].get(k)) for k, v in kwargs.items()}
+            # Off the loop for a large body, as the check is: converting
+            # every element of a 4 MB list took seconds.
+            return await self.offload(convert) if big else convert()
+        except Error:
+            raise                                # the pool is full: 503, as for the check
         except Exception:
             # Constructor/validator text can carry server-side detail; keep it here.
             log.info("argument conversion for tool %r failed", name, exc_info=True)
@@ -1787,7 +1804,9 @@ class _Core:
             raise
         except Exception as exc:
             return _error_result(str(exc))
-        if "outputSchema" in entry:
+        if "outputSchema" in entry and not result.get("isError"):
+            # An error result is the handler saying what went wrong, not a
+            # value of the declared shape: the schema does not apply to it.
             sc = result.get("structuredContent")
             problem = ("no structuredContent returned" if sc is None
                        else _check(sc, entry["outputSchema"]))

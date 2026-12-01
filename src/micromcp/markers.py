@@ -532,8 +532,13 @@ def _form(fields):
     if isinstance(fields, dict) and fields.get("type") == "object" \
             and isinstance(fields.get("properties"), dict):
         problem = _form_problem(fields)
+        if not problem:
+            # Keys alone passed {"minLength": "3"}, which no answer could
+            # then satisfy: the question was asked again forever.
+            from .schema import _vet
+            problem = _vet(fields, "fields", patterns=True)
         if problem:
-            raise ValueError(f"fields: {problem}")
+            raise ValueError(problem if problem.startswith("fields") else f"fields: {problem}")
         return copy.deepcopy(fields), {}
     if isinstance(fields, type) and (typing.is_typeddict(fields)
                                      or dataclasses.is_dataclass(fields)):

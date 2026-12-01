@@ -267,6 +267,13 @@ async def _allowed(entry, principal, strict=False) -> bool:
             ok = guard(principal)
             if inspect.isawaitable(ok):
                 ok = await ok
+            if inspect.isasyncgen(ok) or inspect.isgenerator(ok):
+                # A guard written with `yield` returns a generator, which is
+                # truthy: it allowed everyone. It never says yes.
+                await ok.aclose() if inspect.isasyncgen(ok) else ok.close()
+                log.error("guard for %r returned a generator (a guard with yield); denying",
+                          entry.get("name"))
+                return False
             if not ok:
                 return False
         except Unauthorized as e:
@@ -351,7 +358,7 @@ class MCP:
     def tool(self, fn=None, *, name=None, title=None, guards=(),
              annotations=None, output_schema=None, read_only=None,
              destructive=None, idempotent=None, replace=False, meta=None,
-             visibility=None, icons=None, task=False, runner=None):
+             visibility=None, icons=None, task=False, runner=None, input_schema=None):
         """Register a tool.
 
         title       human-readable label for UIs
@@ -362,6 +369,15 @@ class MCP:
                     declares the shape of structuredContent; inferred from a
                     TypedDict or dataclass return annotation when omitted.
                     Results are validated against it before being sent.
+        input_schema
+                    the tool's inputSchema, given instead of derived from the
+                    signature: for a handler built from another description
+                    (an OpenAPI operation, say). An object schema. Arguments
+                    are checked against it and passed by name as the JSON
+                    values the client sent, not converted; what the schema
+                    says beyond what this server checks is the handler's to
+                    enforce. `Principal` and `Context` parameters are
+                    injected as usual.
         replace     allow re-registering an existing name (default: error)
         meta        published as the tool's `_meta` (e.g. an MCP Apps
                     `{"ui": {"resourceUri": "ui://..."}}` pointer)
@@ -407,7 +423,9 @@ class MCP:
 
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
-            schema, inject = _input_schema(f)
+            # A runner's function gets the JSON itself, unconverted, so
+            # every pattern of its schema is enforced by the check.
+            schema, inject = _input_schema(f, input_schema, converted=runner is None)
             if runner is not None and inject["context"]:
                 # A Context talks to this request or to an in-process task;
                 # a function run by a runner has neither.
@@ -423,7 +441,13 @@ class MCP:
                 "inputSchema": schema,
                 "_fn": f, "_guards": guards, "_hints": inject["hints"],
                 "_principal": inject["principal"], "_context": inject["context"],
-                "_task": task, "_runner": runner,
+                "_task": task, "_runner": runner, "_reserved": inject["reserved"],
+                # A given schema describes a handler that validates its own
+                # input, often in another regex dialect: its `pattern`s are
+                # published but not enforced here. Of a derived one, those
+                # a pydantic model enforces when the argument is converted
+                # are skipped (see `_input_schema`).
+                "_patterns": False if input_schema is not None else inject["patterns"],
             }
             if title:
                 entry["title"] = title
@@ -521,7 +545,8 @@ class MCP:
             n = _wire_name("prompt", name, f, self.prompts, replace)
             desc, docs = _parse_doc(inspect.getdoc(f))
             _schema_unused, inject = _input_schema(f)
-            skip = {inject["principal"], inject["context"], "self"}
+            # A keyword bound with functools.partial is no argument either.
+            skip = {inject["principal"], inject["context"], "self"} | inject["reserved"]
             args = []
             for k, p in inspect.signature(f).parameters.items():
                 if k in skip or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):

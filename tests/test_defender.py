@@ -341,18 +341,24 @@ def new_invariants():
     check("method missing -> 400/-32600", (s, r["error"]["code"]), (400, -32600))
 
     print("— N5 _check fails closed on schema constructs it does not implement —")
-    check("$ref outside #/$defs/ is a problem, not a pass", micromcp._check({"z": 1}, {"$ref": "#/definitions/X"}) is None, False)
+    check("an unresolvable $ref is a problem, not a pass", micromcp._check({"z": 1}, {"$ref": "#/definitions/X"}) is None, False)
+    # A type list was a problem on every call until the 2026-12 review, which
+    # made it supported: `_check` now applies it.
     try:
-        got = micromcp._check("s", {"type": ["string", "null"]}) is None
+        got = (micromcp._check("s", {"type": ["string", "null"]}), micromcp._check(5, {"type": ["string", "null"]}) is None)
     except Exception as e:
         got = f"raises {type(e).__name__}"
-    check("type given as a list is a problem, not an exception or a pass", got, False)
+    check("type given as a list is applied, not an exception or a vacuous pass", got, (None, False))
     check("unknown type name is a problem, not a pass", micromcp._check(5, {"type": "strng"}) is None, False)
-    @m.tool(output_schema={"type": "object", "properties": {"x": {"$ref": "#/definitions/X"}}, "required": ["x"]})
-    def refout() -> dict:
-        return {"x": {"anything": 1}}
-    check("explicit output_schema with an unresolvable $ref -> isError, not a vacuous pass",
-          result(wsgi(srv, "tools/call", {"name": "refout", "arguments": {}})).get("isError"), True)
+    # Since the 2026-12 review an output_schema `_check` could not apply is
+    # refused at registration rather than failing every call.
+    try:
+        m.tool(lambda: {"x": {"anything": 1}}, name="refout",
+               output_schema={"type": "object", "properties": {"x": {"$ref": "#/definitions/X"}}, "required": ["x"]})
+        got = "registered"
+    except ValueError as e:
+        got = "properties.x.$ref" in str(e)
+    check("explicit output_schema with an unresolvable $ref -> ValueError at registration", got, True)
 
     print("— N6 a streaming tool with invalid arguments answers one JSON isError, not an SSE stream —")
     @m.tool

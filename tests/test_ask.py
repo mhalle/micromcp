@@ -838,6 +838,10 @@ def api_suite():
          {"type": "object", "properties": {"e": {"type": "string", "oneOf": [{"const": "a"}]}}}),
         ("a schema with a non-str enum",
          {"type": "object", "properties": {"e": {"type": "string", "enum": [1]}}}),
+        # Keys alone were checked: no answer could pass minLength "3" (the
+        # check failed inside), so the question was asked again forever.
+        ("a schema with a keyword value of the wrong kind",
+         {"type": "object", "properties": {"s": {"type": "string", "minLength": "3"}}}),
     ]:
         check(f"refused: {label}", raises(lambda f=fields: question("x", f), ValueError),
               "ValueError")

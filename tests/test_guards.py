@@ -85,6 +85,16 @@ def sync_returns_coroutine(principal):
     return deny(principal)          # a plain function handing back an awaitable
 
 
+async def yields(principal):
+    # A guard written with `yield` returns an async generator, which is
+    # truthy: it let everyone in.
+    yield False
+
+
+def yields_sync(principal):
+    yield False
+
+
 mcp = MCP("guards", "1")
 
 
@@ -109,6 +119,18 @@ def via_partial() -> str:
 @mcp.tool(guards=[sync_returns_coroutine])
 def via_wrapper() -> str:
     """Guarded by a sync function that returns a coroutine."""
+    return "DELETED"
+
+
+@mcp.tool(guards=[yields])
+def via_async_generator() -> str:
+    """Guarded by an async generator."""
+    return "DELETED"
+
+
+@mcp.tool(guards=[yields_sync])
+def via_generator() -> str:
+    """Guarded by a generator."""
     return "DELETED"
 
 
@@ -147,7 +169,7 @@ with warnings.catch_warnings():
     warnings.simplefilter("error", RuntimeWarning)       # "coroutine was never awaited" fails loudly
     tools = sorted(t["name"] for t in rpc(app, "tools/list")[1]["result"]["tools"])
     check("tools/list hides async-guarded tools (a raising guard hides too)", tools, [])
-    for name in ("wipe", "via_partial", "via_wrapper"):
+    for name in ("wipe", "via_partial", "via_wrapper", "via_async_generator", "via_generator"):
         check(f"tools/call {name}: refused like a missing tool",
               err(rpc(app, "tools/call", {"name": name, "arguments": {}})),
               (400, -32602, f"Unknown tool: {name}"))

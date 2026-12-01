@@ -54,7 +54,59 @@ def protected(x: int) -> dict: ...
 `read_only` / `destructive` / `idempotent` become the standard annotation hints
 clients use to decide what to auto-approve. `outputSchema` is inferred from a
 `TypedDict` or dataclass return annotation, or passed explicitly via
-`output_schema=`.
+`output_schema=`. `input_schema=` does the same for the input: the tool's
+`inputSchema` is the object schema you give instead of one derived from the
+signature, and the arguments reach the handler by name as the JSON the client
+sent, checked against it but not converted. It is for handlers generated from
+another description, such as an OpenAPI operation.
+
+The given schema is published as you wrote it and deep-copied when the tool
+is registered; its `$ref`s are resolved from its root (`"#"`, or `"#/"` and a
+JSON pointer: `#/$defs/X`, `#/definitions/X`). Its root must be an object
+schema: `"type": "object"` (or `["object"]`), or a `$ref` to one, as pydantic
+publishes for a recursive model. This server enforces `type` (a
+name or a list), `enum`, `const`, `$ref`, `anyOf`, `oneOf`, `allOf`,
+`properties`, `required`, `additionalProperties`, `items`, `prefixItems`,
+`minItems`, `maxItems`, `uniqueItems`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`,
+`maxLength`, boolean subschemas, and the `date-time`, `date`, and `time`
+formats (as Python's `fromisoformat` reads them, which is looser than RFC
+3339: `2020-01-01` is a valid `date-time`). OpenAPI 3.0's `nullable` is not
+JSON Schema and is ignored: write `"type": ["string", "null"]`. Everything else is published and left to the handler, which is the
+validator: `pattern` (often written for another regex dialect), other
+`format`s, `not`, `if`/`then`/`else`, `dependentRequired`,
+`dependentSchemas`, `propertyNames`, `patternProperties`, `minProperties`,
+`maxProperties`, `contains`, and the `unevaluated*` keywords. A schema the
+checker could not apply (a `$ref` that does not resolve, an unknown type, a
+keyword with a value of the wrong kind, a subschema that refers to itself with
+no value in between, or a run of more than 64 `$ref`/`anyOf`/`oneOf`/`allOf`
+with no value in between) is a `TypeError` at registration.
+
+Where this server runs a `pattern` (an `output_schema=`, a derived output
+schema, the derived input of a tool with `runner=`; never an `input_schema=`,
+`runner=` or not; an elicitation form does not allow `pattern`), it is a
+Python regular expression applied with `re.search`, not ECMAScript's. So
+`^[a-z]+$` also matches `"abc\n"` (write `\Z` for the very end), and `\d` and
+`\w` match non-ASCII digits and letters unless the pattern starts with `(?a)`.
+It is compiled when the tool is registered, and one Python's `re` cannot
+compile is refused there. Python's engine backtracks: a pattern such as
+`^(a|aa)+$` takes time exponential in the length of a string that almost
+matches it. Keeping the patterns this server runs free of that is up to you.
+A `pattern` pydantic itself enforces on a field of a model (`Field(pattern=...)`,
+`constr`, `StringConstraints`), in the input of a tool without `runner=`, is
+not run by this server: pydantic enforces it, in linear time and in its own
+syntax (`\p{L}` is fine), when the argument is converted. A pattern a model
+only publishes (`json_schema_extra`, `WithJsonSchema`, a custom
+`__get_pydantic_json_schema__`) is not enforced by pydantic, so this server
+runs it like any other. On a tool with `runner=`, a pydantic model's
+`patternProperties` is published and not enforced. Checking memoizes where a
+schema refers back to itself, so its work grows with the size of the
+arguments times the size of the schema, never exponentially in the depth of
+the value (only a hand-built nest of `anyOf`/`oneOf` over shared `$defs` can
+multiply it). A value past that bound is refused as too complex to check,
+and so is one nested more than 64 levels deep. `multipleOf` is exact for an integer multiple (`1e20` is
+not a multiple of 3) and, as jsonschema decides it, by the quotient for a
+float one (`0.5` is a multiple of `0.1`).
 
 A tool whose guard denies the caller is left out of `tools/list` and answers a
 call exactly as a missing tool does (see Auth below). A handler that raises
@@ -71,16 +123,27 @@ object, is still `-32602`, and so is any call to a tool the caller may not use,
 whatever its arguments. Validated JSON is then
 converted to what the signature declares — `date`, `Enum`, `set`, `tuple`,
 `Path`, dataclass, pydantic model — so the handler receives real objects, not
-strings and lists. When a tool declares an `outputSchema`, its
+strings and lists. A dataclass's `InitVar` fields are arguments too. A
+`set` argument in which more than 32 members share one Python hash is refused
+(Python's hash of an int is predictable, and such a set costs quadratic time
+to build). Types this library does not model (`uuid.UUID`, `Decimal`,
+`typing.Sequence`, generic dataclasses) publish an open schema `{}`, and the
+handler receives the JSON value as it came. Dict key types are not
+constrained or converted: `dict[Literal["a"], int]` accepts any key, and
+`int` and `Enum` keys arrive as `str`. A `float` parameter may receive an
+`int`. When a tool declares an `outputSchema`, its
 `structuredContent` is checked against it and a mismatch is an in-band
 `isError`; dataclass and pydantic return values are converted to dicts first.
 Defaults that are not JSON (dates, enums, paths) are rendered as strings.
 `Literal`, `Enum`, `tuple[int, str]`, `set[str]`, `dict[str, int]`, `NewType`,
 dates, paths, and pydantic models all map to the right schema, and the
 validator enforces what those schemas say — including the `minimum`,
-`pattern`, `const`, `format`, and `$ref` constraints pydantic emits, with
-nested `$defs` namespaced per parameter so two models' inner classes cannot
-collide. A conversion error is answered with a constant `isError` text
+`const`, `format`, `pattern`, and `$ref` constraints pydantic emits (a
+`pattern` pydantic enforces itself is left to it, when the argument is
+converted), with nested `$defs`
+namespaced per parameter so two models' inner classes cannot collide. A
+TypedDict or dataclass that contains itself is published once in `$defs` and
+referred to by `$ref`. A conversion error is answered with a constant `isError` text
 (`Invalid arguments for tool <name>`); the validator's text stays in the
 server log. A Google- or
 NumPy-style `Args:` section in the docstring becomes per-parameter
@@ -89,7 +152,16 @@ NumPy-style `Args:` section in the docstring becomes per-parameter
 Registration is strict where silence would hurt: a duplicate name raises
 unless you pass `replace=True`, a name outside `[A-Za-z0-9_-]{1,64}` (the
 grammar LLM tool-calling APIs enforce) raises, positional-only parameters
-raise, and `*args`/`**kwargs` are left out of the schema.
+raise, and `*args`/`**kwargs` are left out of the schema. A pydantic
+`Field()` as a default, and pydantic or annotated-types constraints in an
+`Annotated[]` on a tool parameter (outside a pydantic model's own fields:
+`Annotated[str, Field(pattern=...)]`, `list[Annotated[int, Ge(0)]]`), raise
+`TypeError`: this library would drop them, so put the constraint in a
+pydantic model parameter, or give the tool an `input_schema=`. A `Field()`
+that only describes (no constraint) is accepted and ignored. A keyword bound
+with `functools.partial`, and `self` or an injected parameter, can never be
+passed by the client, even when `**kwargs` or an `input_schema=` leaves the
+schema open: such a call is answered "unexpected".
 
 ### Images and other content
 
@@ -1036,8 +1108,9 @@ the `django-tasks-db` package.
 holding the result ID, the owner key, and the tool, and there is no store.
 With the default `secret=None` it is signed with Django's `SECRET_KEY` and
 also verified with `SECRET_KEY_FALLBACKS`, both read when first needed, so
-rotating the key the Django way keeps issued tasks readable (each must be at
-least 32 bytes; Django's generated keys are 50); pass `secret=` to sign with
+rotating the key the Django way keeps issued tasks readable (`SECRET_KEY` must
+be at least 32 bytes, as Django's generated keys of 50 are; a shorter fallback
+is skipped, since no task ID was signed with it); pass `secret=` to sign with
 a secret of your own instead. It is signed, not encrypted: its
 holder can read those. A token is good for `max_age` seconds, which is also
 the task's `ttlMs`. Django Tasks cannot cancel, so `tasks/cancel` is acknowledged and the work

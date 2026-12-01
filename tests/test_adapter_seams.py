@@ -8,6 +8,8 @@ checked from the specification, on both transports where a seam applies:
   thread around every callable the server offloads;
 - 10.3 `QueueRunner(wait=)`: a client that cannot take a task gets the
   queued job's result, polled for without holding a worker thread.
+- 10.4 `input_schema=` on a tool: the schema is the one given, and the
+  arguments reach the handler as the JSON the client sent.
 
 A small in-memory queue, `FakeQueue`, subclasses `QueueRunner`; the test
 plays its worker by setting each job's `JobState`. No Django, no Celery
@@ -1165,6 +1167,181 @@ for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
         ql.work(ql.enqueued()[-1][3])
     check(T + "  and answers with its result",
           (result(answered(fut)) or {}).get("structuredContent"), {"x": 2})
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 10.4 input_schema=
+# ════════════════════════════════════════════════════════════════════════════
+GIVEN = {"type": "object", "additionalProperties": False, "required": ["n"],
+         "properties": {"n": {"type": "integer", "minimum": 1},
+                        "when": {"type": "string", "format": "date"},
+                        "item": {"$ref": "#/$defs/Item"}},
+         "$defs": {"Item": {"type": "object", "properties": {"x": {"type": "number"}}}}}
+
+
+def given_mcp():
+    m = MCP("given", "1")
+
+    @m.tool(input_schema=GIVEN)
+    def raw(who: Principal, **arguments) -> dict:
+        """Takes what the schema says."""
+        return {"got": arguments, "kinds": {k: type(v).__name__ for k, v in arguments.items()}}
+
+    @m.tool(input_schema={"type": "object", "properties": {"a": {"type": "string"}}})
+    def named(a: str = "none") -> dict:
+        return {"a": a}
+
+    @m.tool(input_schema=LOOSE)
+    def loose(**arguments) -> dict:
+        return arguments
+
+    # A root typed ["object"], and a root that is a `$ref` to an object
+    # schema (what pydantic publishes for a recursive model), were refused.
+    @m.tool(input_schema={"type": ["object"], "properties": {"n": {"type": "integer"}}})
+    def listed(**arguments) -> dict:
+        return arguments
+
+    @m.tool(input_schema={"$ref": "#/$defs/Args", "$defs": {"Args": {
+        "type": "object", "required": ["n"], "additionalProperties": False,
+        "properties": {"n": {"type": "integer"}, "next": {"$ref": "#/$defs/Args"}}}}})
+    def by_ref(**arguments) -> dict:
+        return arguments
+    return m
+
+
+# Valid JSON Schema that registered and then failed every call, or let a
+# forbidden value through, before the fixes found by the fourth review of
+# 95c2a09: a type list, a draft-07 `#/definitions/` reference, a reference to
+# the root, boolean subschemas, a nested `$defs` (hoisting it once replaced
+# the root's entry of the same name), and patterns in another regex dialect
+# or that backtrack (an `input_schema=`'s patterns are not enforced).
+LOOSE = {"type": "object", "additionalProperties": False,
+         "properties": {"opt": {"type": ["string", "null"]},
+                        "d7": {"$ref": "#/definitions/D"},
+                        "tree": {"type": "object", "properties": {"tree": {"$ref": "#/properties/tree"}}},
+                        "root": {"$ref": "#"},
+                        "any": True, "never": False,
+                        "none": {"type": "array", "items": False},
+                        "word": {"type": "string", "pattern": "^\\p{L}+$"},
+                        "slow": {"type": "string", "pattern": "^(a+)+$"},
+                        "top": {"$ref": "#/$defs/Q"},
+                        "p": {"type": "object", "$defs": {"Q": {"type": "string"}},
+                              "properties": {"q": {"$ref": "#/$defs/Q"}}},
+                        "pp": {"type": "object", "additionalProperties": False,
+                               "patternProperties": {"^x-": {"type": "string"}}}},
+         "definitions": {"D": {"type": "integer"}},
+         "$defs": {"Q": {"type": "integer"}}}
+
+
+print("10.4: input_schema= is the schema, and is checked at registration")
+gm = given_mcp()
+check("the given schema is published as it is", gm.tools["raw"]["inputSchema"], GIVEN)
+check("the docstring is still the description", gm.tools["raw"]["description"],
+      "Takes what the schema says.")
+check("a handler that takes only **kwargs is accepted",
+      raises(lambda: MCP("c", "1").tool(lambda **kw: {}, name="k",
+                                        input_schema={"type": "object"}), Exception), None)
+for bad, label in (([], "a list"), ({"type": "array"}, "not an object schema"),
+                   ({"type": ["object", "null"]}, "a type list that allows null"),
+                   ({"$ref": "#/$defs/A", "$defs": {"A": {"type": "string"}}},
+                    "a root $ref to a string schema"),
+                   ({"type": "object", "properties": []}, "properties not a dict"),
+                   ({"type": "object", "x": {1, 2}}, "not JSON"),
+                   ({"type": "object", "properties": {"a": {"x-mcp-header": "A"}}},
+                    "an x-mcp-header annotation")):
+    check(f"input_schema= {label}: TypeError",
+          raises(lambda b=bad: MCP("c", "1").tool(lambda **kw: {}, name="k", input_schema=b),
+                 TypeError), "TypeError")
+
+
+
+def takes_who(who: Principal, **arguments):
+    return {}
+
+
+# Found by adversarial review of 95c2a09: the injected value silently
+# replaced the argument the client sent under that name.
+check("input_schema= with a property named as the injected parameter: TypeError",
+      raises(lambda: MCP("c", "1").tool(takes_who, input_schema={
+          "type": "object", "properties": {"who": {"type": "string"}}}), TypeError),
+      "TypeError")
+
+# Found by the fourth review of 95c2a09: the published schema shared nested
+# dicts with the caller's, and registration popped the caller's nested $defs.
+mine = {"type": "object", "properties": {"n": {"type": "integer", "maximum": 10},
+                                         "p": {"$defs": {"Q": {}}, "$ref": "#/$defs/Q"}},
+        "$defs": {"Q": {"type": "object"}}}
+before = json.dumps(mine)
+gm2 = MCP("c", "1")
+gm2.tool(lambda **kw: {}, name="k", input_schema=mine)
+check("registration leaves the caller's dict as it was", json.dumps(mine), before)
+mine["properties"]["n"]["maximum"] = 100
+check("  and a later change to it changes nothing published",
+      gm2.tools["k"]["inputSchema"]["properties"]["n"], {"type": "integer", "maximum": 10})
+check("a schema with a type list, refs, booleans, nested $defs and foreign patterns registers",
+      gm.tools["loose"]["inputSchema"], LOOSE)
+# Each of these registered and then failed every call (or answered a 500):
+# a schema `_check` cannot apply is now refused when the tool is registered.
+for bad, says in (({"$ref": "#/components/schemas/X"}, "properties.x.$ref"),
+                  ({"type": "strin"}, "properties.x.type"),
+                  ({"type": ["string", 5]}, "properties.x.type"),
+                  ({"multipleOf": 0}, "properties.x.multipleOf"),
+                  ({"minLength": "3"}, "properties.x.minLength"),
+                  ({"exclusiveMinimum": True}, "properties.x.exclusiveMinimum"),
+                  ({"format": {}}, "properties.x.format"),
+                  ({"anyOf": []}, "properties.x.anyOf"),
+                  ({"items": 5}, "properties.x.items"),
+                  ({"$id": "urn:x"}, "properties.x: '$id'"),
+                  ({"anyOf": [{"type": "null"}, {"$ref": "#/properties/x"}]}, "refers to itself"),
+                  ):
+    try:
+        MCP("c", "1").tool(lambda **kw: {}, name="k",
+                           input_schema={"type": "object", "properties": {"x": bad}})
+        got = "registered"
+    except TypeError as e:
+        got = says in str(e) or str(e)
+    check(f"input_schema= with {json.dumps(bad)}: TypeError naming {says!r}", got, True)
+
+for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
+    T = f"[{Srv.__name__}] "
+    cl = make(Srv(given_mcp()))
+    r = call(cl, "raw", {"n": 2, "when": "2026-01-02", "item": {"x": 1.5}})
+    check(T + "arguments arrive by name as the JSON sent, not converted",
+          r.get("structuredContent"),
+          {"got": {"n": 2, "when": "2026-01-02", "item": {"x": 1.5}},
+           "kinds": {"n": "int", "when": "str", "item": "dict"}})
+    r = call(cl, "raw", {"n": 0})
+    check(T + "an argument the given schema refuses is an isError result",
+          (r.get("isError"), r["content"][0]["text"]),
+          (True, "Invalid arguments for tool raw: n must be >= 1"))
+    check(T + "an argument the given schema does not name is refused too",
+          call(cl, "raw", {"n": 1, "who": "me"}).get("isError"), True)
+    check(T + "a handler with named parameters gets them, defaults included",
+          [call(cl, "named", a).get("structuredContent") for a in ({"a": "x"}, {})],
+          [{"a": "x"}, {"a": "none"}])
+    good = {"opt": None, "d7": 3, "tree": {"tree": {"tree": {}}}, "root": {"opt": "s"},
+            "any": [1, {"x": None}], "none": [], "top": 1, "p": {"q": 2},
+            "word": "123", "slow": "a" * 40 + "!",
+            # patternProperties is not enforced, so its properties are not
+            # refused as "additional" either: the handler judges them.
+            "pp": {"x-a": "1"}}
+    check(T + "every keyword of the loose schema accepts what it allows (patterns unchecked)",
+          call(cl, "loose", good).get("structuredContent"), good)
+    check(T + "a root typed [\"object\"] or a $ref to an object schema: checked from there",
+          [call(cl, "listed", {"n": 1}).get("structuredContent"),
+           call(cl, "by_ref", {"n": 1, "next": {"n": 2}}).get("structuredContent"),
+           call(cl, "listed", {"n": "x"})["content"][0]["text"],
+           call(cl, "by_ref", {"n": 1, "next": {"m": 2}})["content"][0]["text"]],
+          [{"n": 1}, {"n": 1, "next": {"n": 2}},
+           "Invalid arguments for tool listed: n must be integer",
+           "Invalid arguments for tool by_ref: missing required next.n"])
+    check(T + "  and refuses what it forbids",
+          [call(cl, "loose", a)["content"][0]["text"].split(": ", 1)[1]
+           for a in ({"opt": 1}, {"d7": "x"}, {"tree": {"tree": 5}}, {"root": {"d7": "x"}},
+                     {"never": 1}, {"none": [1]}, {"top": "x"}, {"p": {"q": "x"}})],
+          ["opt must be string or null", "d7 must be integer", "tree.tree must be object",
+           "root.d7 must be integer", "never is not allowed", "none[0] is not allowed",
+           "top must be integer", "p.q must be integer"])
 
 POOL.shutdown(wait=False)
 logging.getLogger("micromcp").handlers.clear()
