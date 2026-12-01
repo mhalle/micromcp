@@ -488,4 +488,10 @@ first request fail the same way.
   of its own (django-oauth-toolkit can be one; see above).
 - A queued job cannot be cancelled (Django Tasks cannot), and is not stopped
   when a waiting client gives up.
+- Django views served to a widget through `micromcp.apps.django.django_routes`
+  receive the caller as `request.mcp_principal` (here the principal above,
+  so `request.mcp_principal.user` is the Django user), not as
+  `request.user`. A view behind `@login_required` or a permission check
+  therefore treats every such call as anonymous and refuses it. For a model
+  to query or change data, write a tool instead of exposing a view.
 - Experimental: names and behavior may change.
