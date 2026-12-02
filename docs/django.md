@@ -641,6 +641,140 @@ first request fail the same way.
   right only when the include is at the root. Under a prefix, also route
   `micromcp.django.view` at that path in the root URLconf.
 
+## Tools beside an existing API (Django Ninja)
+
+A project that already has an HTTP API does not expose its endpoints as
+tools. It writes each tool beside the endpoint, and both call one function.
+With Django Ninja the endpoint's schema classes are pydantic models, so the
+tool takes and returns the same classes: the validation is written once.
+
+```python
+# shop/services.py: what the endpoint and the tool both do
+from .models import Order
+
+
+def place_order(user, item, quantity):
+    return Order.objects.create(owner=user, item=item, quantity=quantity)
+
+
+def orders_for(user, item=None, limit=20):
+    rows = Order.objects.filter(owner=user).order_by("pk")
+    if item:
+        rows = rows.filter(item=item)
+    return list(rows[:limit])
+```
+
+```python
+# shop/api.py: the HTTP API, as it was
+from typing import Optional
+
+from ninja import Field, ModelSchema, NinjaAPI, Schema
+from ninja.security import django_auth
+
+from . import services
+from .models import Order
+
+api = NinjaAPI(auth=django_auth)
+
+
+class OrderIn(Schema):
+    item: str = Field(max_length=50)
+    quantity: int = Field(1, ge=1, le=100)
+
+
+class OrderFilter(Schema):
+    item: Optional[str] = None
+    limit: int = Field(20, ge=1, le=100)
+
+
+class OrderOut(ModelSchema):
+    class Meta:
+        model = Order
+        fields = ["id", "item", "quantity"]
+
+
+@api.post("/orders", response=OrderOut)
+def create_order(request, data: OrderIn):
+    return services.place_order(request.user, data.item, data.quantity)
+
+
+@api.get("/orders", response=list[OrderOut])
+def list_orders(request, item: Optional[str] = None, limit: int = 20):
+    return services.orders_for(request.user, item, limit)
+```
+
+```python
+# shop/mcp.py: the tools
+from micromcp import Principal
+from micromcp.django import login_required, mcp
+
+from . import services
+from .api import OrderFilter, OrderIn, OrderOut
+
+
+@mcp.tool(guards=[login_required], output_schema=OrderOut.model_json_schema())
+def create_order(who: Principal, data: OrderIn) -> OrderOut:
+    """Place an order for the caller."""
+    order = services.place_order(who.user, data.item, data.quantity)
+    return OrderOut.from_orm(order)
+
+
+@mcp.tool(guards=[login_required], read_only=True)
+def list_orders(who: Principal, filters: OrderFilter = OrderFilter()) -> list[OrderOut]:
+    """The caller's orders."""
+    orders = services.orders_for(who.user, filters.item, filters.limit)
+    return [OrderOut.from_orm(o) for o in orders]
+```
+
+**What the two share.** The schema classes and the function. A `Schema` or
+`ModelSchema` parameter becomes that part of the tool's `inputSchema`, with
+its constraints (`max_length`, `ge`, `le`), and an argument that breaks one
+is refused before the handler runs, as Ninja answers `422`. A schema
+instance a tool returns is sent as its JSON form. An
+`outputSchema` is not derived from a pydantic return type: pass
+`output_schema=` where clients should have one.
+
+**What they do not share: the access rule.** Nothing of the API applies to
+a tool call: not its `auth=`, not a decorator on the operation or around
+the API's URLs, not its throttles, and not a rule a middleware applies to
+the API's paths. A tool is reached through the MCP endpoint, by the caller
+the [Identity](#identity) section describes, and is allowed by its
+`guards=` and by `LOGIN_REQUIRED`. Write each tool's rule beside it:
+
+| The operation has | The tool takes |
+|---|---|
+| `auth=django_auth` | `guards=[login_required]` |
+| `auth=django_auth_is_staff` | `guards=[staff_required]` |
+| `auth=django_auth_superuser` | `guards=[superuser_required]` |
+| a `permission_required("shop.add_order")` decorator | `guards=[permission_required("shop.add_order")]` |
+| a bearer token or API key of the API's own | no equivalent: the caller is the MCP caller, so say who may call with a guard |
+| a check inside the function | the same check, in the shared function |
+
+A rule that both must enforce belongs in the shared function, where
+neither can skip it: `orders_for` above only ever reads the user's own
+rows.
+
+**Differences to expect.** A tool's arguments are one JSON object, so a
+body schema is a named argument (`{"data": {"item": "tea"}}`), and query
+parameters are either plain parameters of the tool or one schema, as
+`filters` is here. JSON types are not coerced as a query string's are: the
+string `"5"` is not an integer. Sync handlers run on worker threads (see
+[Where handlers run](#where-handlers-run)), so the function may use the ORM
+as it does under Ninja; `ATOMIC_REQUESTS` does not apply, and a function
+that needs a transaction opens it.
+
+**Why there is no adapter that registers the operations themselves.** An
+operation's protection lives in the HTTP path around it: the middleware,
+the URLconf, Ninja's auth callbacks. An adapter must either skip those,
+which gives a tool caller more than the same person gets over HTTP unless
+every project knows what was skipped, or imitate an HTTP client closely
+enough that every one of them behaves, which did not survive review here
+(see [design/django.md](design/django.md), section 13). The same holds for
+Django REST framework views and for plain Django views: share the
+function, not the view.
+
+`tests/test_django_ninja_tools.py` runs the three files above as printed.
+
 ## Limits
 
 - One MCP server per project. For another, build a view with

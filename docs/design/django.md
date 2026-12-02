@@ -471,6 +471,11 @@ exception in one is reported as `E005`.
   handlers: scope, RFC 8707 resource, malformed headers and query strings,
   and that Django's login form cannot turn a token into a session. Skips
   without django-oauth-toolkit 3.4, and as the suite above does.
+- `tests/test_django_ninja_tools.py` (default suite, `unit`): the guide's
+  "Tools beside an existing API", its three files read from the page and
+  run in a project with django-ninja, under both handlers: the schemas as
+  arguments and results, their constraints, the guards, and that the HTTP
+  API answers from the same function. Skips without django-ninja 1.6.
 - `tests/live/django_app.py` with `tests/live/django_app_site/` (opt-in,
   `live`): the app under gunicorn and under uvicorn (Django's ASGI
   application), with `manage.py db_worker`: a logged-in caller's identity
@@ -490,5 +495,27 @@ exception in one is reported as `E005`.
   Tasks cannot cancel, and the job's effects may be the point.
 - **The app does not call `auth.authenticate()`,** to keep
   `user_login_failed` meaningful.
+- **No adapter turns an existing API's endpoints into tools.** An adapter
+  for Django Ninja was written (branch `ninja-adapter`, not merged). It sent
+  each call through Django's whole request handling as an imitation HTTP
+  request, to keep one promise: a tool caller never gets more than the same
+  person gets over HTTP. Four review rounds each found a layer where the
+  imitation differed from a real client (routing, auth callbacks that expect
+  a credential, sessions, caches, middleware that rewrites the request), and
+  the set of layers is open: it is whatever a project installs. The other
+  design, calling the operation without the HTTP path, is small but needs
+  three private django-ninja methods (`_get_values`, `_result_to_response`,
+  `_get_bound_routers`), silently skips view-mode decorators unless they
+  are detected and refused, and leaves the project to know that nothing
+  around its API applies. A survey of seven published adapters (2026-12-01,
+  source read, not run) found none that keeps the full path for a caller
+  whose credential the API never sees: they skip the middleware, forward the
+  client's own credential, or require each operation to opt in. The cost
+  falls on any reuse of an HTTP endpoint as a tool, not on Ninja. What the
+  guide recommends instead costs a few lines per tool and has no such
+  surface: the tool and the endpoint share the schema classes and one
+  function, and the tool states its own access rule ("Tools beside an
+  existing API"). Revisit the direct-call adapter when a project has enough
+  operations for that to be a burden.
 - **Later, not now:** a management command listing what is registered; a
   token model; per-request language and timezone on worker threads.

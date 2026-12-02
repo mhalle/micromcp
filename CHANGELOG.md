@@ -27,6 +27,14 @@ each finding reproduced before it was fixed).
   the page, against django-oauth-toolkit in process under WSGI and ASGI;
   django-oauth-toolkit joins the `test` dependency group. What the recipe
   does not cover is listed in `docs/design/hardening.md`.
+- **Tools beside an existing API, in the guide.** `docs/django.md` has a new
+  section for projects with a Django Ninja API: the tool and the endpoint
+  share the schema classes and one function, and the tool states its own
+  access rule, with a table from Ninja's auth to guards. No adapter
+  registers the operations themselves; `docs/design/django.md`, section 13,
+  says why. `tests/test_django_ninja_tools.py` (default suite) runs the
+  section's code as printed; django-ninja joins the `test` dependency
+  group.
 - **Behavior change: an inactive user is not a caller.** A user with
   `is_active` false, resolved from a token issued before the account was
   disabled or returned by `AUTHENTICATE`, was a caller: it passed
