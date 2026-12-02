@@ -61,7 +61,8 @@ def build_report(account: int, who: Principal) -> dict:
 
 `src/micromcp/django/`, a subpackage shipped in the wheel and left out of the
 one-file bundle, as `micromcp.apps` is. It uses micromcp's public API and the
-seams of section 10, nothing private.
+seams of section 10, and one private function: `micromcp.tasks._tokens_secret`,
+so that `micromcp.E003` asks the same rule that signs the task IDs.
 
 | module | holds |
 |---|---|
@@ -72,10 +73,11 @@ seams of section 10, nothing private.
 | `urls.py` | `app_name = "micromcp"`; the endpoint (name `endpoint`) and the documents the server answers |
 | `auth.py` | the principal, `get_user`, `aget_user`, the guards |
 | `checks.py` | the system checks |
+| `widgets.py` | `widget_routes`: `micromcp.apps.django.django_routes` on the app's `mcp`, guarded and GET-only by default |
 
 Public names of `micromcp.django`: `mcp`, `jobs`, `view`, `make_view`,
 `get_server`, `get_user`, `aget_user`, `login_required`, `staff_required`,
-`superuser_required`, `permission_required`, `db_guard`.
+`superuser_required`, `permission_required`, `db_guard`, `widget_routes`.
 
 Django 5.2 or later. `jobs` needs Django 6.0 (`django.tasks`); on an older
 Django, touching `jobs` raises `ImproperlyConfigured` saying so, and
@@ -255,18 +257,22 @@ and an `OPTIONS` preflight needs no user.
 - `staff_required`, `superuser_required`: `who.user.is_staff`,
   `who.user.is_superuser` (and logged in).
 - `permission_required(*perms)`: an async guard; true when the user has
-  every permission (`await user.ahas_perms(perms)` where Django has it, else
-  `has_perms` through `sync_to_async`). At least one permission is required,
+  every permission (`user.has_perms(perms)` through `sync_to_async`; not
+  `ahas_perms`, whose async check skips backends without `ahas_perm`). At
+  least one permission is required,
   each a string; anything else is a `TypeError` at once.
 - `db_guard(fn)`: a sync guard that queries the database, run through
-  `sync_to_async`; truth is taken on that thread, and an awaitable it returns
-  is awaited. An `async def`, async generator, or generator function (or
-  an object whose `__call__` is one, through any `functools.partial`) is a
-  `TypeError` at once; a returned generator or async generator is closed and
-  the guard raises (denies, logged).
+  `sync_to_async`. `fn` returns a bool, or None for no; any other result
+  (a QuerySet, an awaitable, a generator) makes the guard raise (denies,
+  logged). An `async def`, async generator, or generator function, also
+  behind `functools.partial`, is a `TypeError` at once; an object whose
+  `__call__` is one is refused when it runs. Refusing every non-bool
+  replaced four special cases.
   It relies on Django's request handling for connection hygiene: on a
   server driven outside a Django view it runs on asgiref's one shared
-  thread, whose connection is never closed; use an async guard there.
+  thread, whose connection nothing closes. The async ORM runs on that
+  thread too (it is `sync_to_async`, thread-sensitive), so an async guard
+  does not avoid it; serve the server through the app's view.
 
 **`get_user(who)`** returns the user behind a principal, in the web process
 (`who.user`) or in a queue worker (a query by primary key, `who["sub"]`).
@@ -414,14 +420,23 @@ OpenAPI operation.
   or one whose root is a `$ref` to such an object schema (what pydantic
   publishes for a recursive model); anything else, a
   `properties` that is not a dict, a value that is not JSON, or an
-  `x-mcp-header` annotation is a `TypeError` at registration. So is a
-  property with the name of the handler's injected `Principal` or `Context`
-  parameter: the injected value would replace the client's. It is published
+  `x-mcp-header` annotation is a `TypeError` at registration. So is a name
+  it lists (by the rule below) that the handler gets by injection
+  (`Principal`, `Context`) or from `functools.partial`: that value would
+  replace the client's, or the client's the partial's. It is published
   as given.
 - A call's arguments are checked against it as any tool's are (a failure is
   the same `isError` "Invalid arguments for tool ..."), then passed to the
   handler by name as the JSON values the client sent, not converted. A
-  handler may take `**kwargs`, named parameters, or both.
+  handler may take `**kwargs`, named parameters, or both. Without `**kwargs`
+  the schema must list only its parameters and every one without a default
+  (root `properties` and `required`, and those it composes with
+  `allOf`/`anyOf`/`oneOf`/`then`/`else`/`dependentSchemas`/
+  `dependentRequired`/`dependencies`, plus the parameters a
+  `patternProperties` pattern matches; not a name only under `if` or `not`,
+  which test rather than declare, nor a property whose schema is `false`),
+  and a call naming anything else is refused, even when the schema is open. That refusal applies the names, not the keywords: a
+  name under `then` is allowed whatever `if` says, and the handler judges.
 - It is deep-copied at registration and published as given; `$ref`s resolve
   from its root (`#`, `#/$defs/...`, `#/definitions/...`, any local JSON
   pointer). A `$ref` that does not resolve, an unknown `type`, a keyword
@@ -452,8 +467,9 @@ Registered by the app; IDs under `micromcp.`.
 | `E005` | error | one of these checks could not run: it raised (a setting it reads has a value of an unexpected type); it names the check and the exception class |
 
 `E002` builds the server through `get_server()`, so a project's first
-request and its `manage.py check` fail the same way. No check raises: an
-exception in one is reported as `E005`.
+request and its `manage.py check` fail the same way. An exception in a
+check is reported as `E005`, except a `SystemExit` raised while it imports
+a module, which escapes as it does from Django's own import.
 
 ## 12. Tests
 
@@ -476,6 +492,11 @@ exception in one is reported as `E005`.
   run in a project with django-ninja, under both handlers: the schemas as
   arguments and results, their constraints, the guards, and that the HTTP
   API answers from the same function. Skips without django-ninja 1.6.
+- `tests/test_django_widgets.py` (default suite, `unit`): `widget_routes`
+  under both handlers: the caller as `request.user` and `auser()`, the
+  default guard and GET-only default, `methods=`, the sign-in refusals,
+  redirects, refused streams, `LoginRequiredMiddleware` and a project
+  without `AuthenticationMiddleware`, `W001`, and the Django 5.2 floor.
 - `tests/live/django_app.py` with `tests/live/django_app_site/` (opt-in,
   `live`): the app under gunicorn and under uvicorn (Django's ASGI
   application), with `manage.py db_worker`: a logged-in caller's identity
@@ -517,5 +538,20 @@ exception in one is reported as `E005`.
   function, and the tool states its own access rule ("Tools beside an
   existing API"). Revisit the direct-call adapter when a project has enough
   operations for that to be a burden.
+- **`widget_routes` serves GET only unless `methods=` names more.** App-only
+  is a label a host honors (Claude keeps such a tool from the model); a
+  client without MCP Apps may list and call it, so a model steered by text
+  it read could reach the views as the user. Two other answers were
+  weighed. Hiding app-only tools from clients that do not declare MCP Apps
+  rests on what the client says about itself, and changes core for every
+  app-only tool. Documenting it alone leaves a form's POST open by default.
+  A project names `("GET", "POST")` for a form; `django_routes` keeps all
+  five methods by default, as before.
+- **`permission_required` costs a thread hop per guard.** `has_perms` may
+  query, so it runs through `sync_to_async`, about 0.1 ms each: a
+  `tools/list` of 500 guarded tools takes about 60 ms where `ahas_perms`
+  took about 15. Kept: `ahas_perms` skips a sync-only backend that refuses,
+  and a fast path for superusers would copy a rule a custom user model may
+  not share.
 - **Later, not now:** a management command listing what is registered; a
   token model; per-request language and timezone on worker threads.

@@ -442,10 +442,18 @@ board = Widget("todos", scripts=[Path("htmx.min.js")],
 `django_routes` runs each request through Django's full handler in process
 (URL resolver, middleware, views, templates), follows same-host redirects,
 forwards `HX-*`/`FX-*`/`Datastar-*` headers so `django-htmx` works, and serves
-only paths under `prefixes` (after decoding and normalization). The request
-carries no cookies: the MCP principal is `request.mcp_principal`, and CSRF is
-off because nothing ambient authenticates the request. `fragment()` results
-from app-only tools reach only the widget, never the model's context.
+only paths under `prefixes` (after decoding and normalization) and only the
+HTTP methods in `methods=` (GET, POST, PUT, PATCH and DELETE by default;
+others are `405`). The request carries no cookies: the MCP principal is
+`request.mcp_principal`, and CSRF is off, since the inner request carries no
+cookie or token to forge and the outer MCP request is where a forged one is
+refused. Under the `micromcp.django` app the views see the caller as
+`request.user` either way; use `micromcp.django.widget_routes`, which
+registers the route on the app's `mcp`, guarded and GET-only by default (see
+[docs/django.md, "Widgets"](django.md#widgets-mcp-apps)). `fragment()` results
+from app-only tools reach only the widget in a host that honors app-only
+(Claude does); a client without MCP Apps may call such a tool and show the
+HTML to its model.
 
 Verified 2026-09-14 in the Claude chat with nine self-testing widgets
 (`examples/toolkit_lab.py`): fixi, htmx 4, htmx 4 + Django views, htmx 4 +

@@ -7,6 +7,56 @@ Django app and the argument checker (several rounds of independent reviewers,
 each finding reproduced before it was fixed).
 
 ### Django
+- **Behavior change:** `permission_required` asks `user.has_perms` (through
+  `sync_to_async`), as Django's own decorator does on a sync view, never
+  `ahas_perms` (which Django's decorator uses on an async view).
+  Django's async check skips an authentication backend with no `ahas_perm`,
+  so a sync-only backend that refuses by raising `PermissionDenied` was
+  passed over and the next backend granted; it now refuses.
+- **Widgets see the caller as `request.user`.** A view that
+  `micromcp.apps.django.django_routes` serves to an MCP Apps widget saw
+  `request.user` as anonymous under the app (the request carries no session
+  cookie), so `@login_required`, `@permission_required`,
+  `LoginRequiredMiddleware` and `{{ user }}` never saw the MCP caller. Under
+  `micromcp.django` the caller is now `request.user` and what
+  `request.auser()` returns. A principal of any other kind leaves it
+  anonymous, as before; `request.mcp_principal` is unchanged.
+- **New: `micromcp.django.widget_routes(prefixes)`**, the same route tool
+  registered on the app's `mcp` and guarded by `login_required` unless
+  `guards=` says otherwise; `guards=()` opens it, and `micromcp.W001` names it.
+  It serves GET only unless `methods=` names more (`("GET", "POST")`): a
+  client without MCP Apps may let its model call an app-only tool.
+  `micromcp.apps.django.django_routes` takes the same `methods=` (all five by
+  default, as before).
+  `docs/django.md` has a new section, "Widgets (MCP Apps)".
+- Django's redirect to sign in (to `settings.LOGIN_URL` with `next=`, as
+  `login_required`, `permission_required` and `LoginRequiredMiddleware` write
+  it, on this host or on LOGIN_URL's own, paths compared percent-decoded)
+  is answered `401` for an
+  anonymous caller and `403` for a signed-in one, instead of followed
+  (usually to a `404`, since the login page is outside the served prefixes).
+  Any other redirect to the login page is followed as before, and LOGIN_URL
+  is resolved only when a redirect happens.
+- `docs/django.md` says what the route lets a caller do: act as the user on
+  every view under the prefixes, with the methods it serves and CSRF off,
+  from any client that calls it (app-only is a label hosts honor, not a
+  check). A streamed response is answered `502`, not read: it could hold a
+  worker thread forever. A relative redirect is resolved against the path
+  as the caller wrote it, still encoded.
+- **Behavior change: Django 5.2 or later.** The `django` extra and the test
+  group require `django>=5.2`, the oldest Django still supported, and
+  importing `micromcp.django` on an older one raises `ImproperlyConfigured`
+  naming the version it needs (it raised `ImportError` for
+  `login_not_required` on 4.2 to 5.0, and the async view of
+  `micromcp.contrib.django` never worked on 4.2). CI's Python 3.11 leg
+  installs Django 5.2 (Django 6 needs Python 3.12), so the Django suites
+  run on 5.2 as well as on the newest release, except what needs Django 6's
+  tasks framework (all of `test_django_tasks`, and everything on `jobs` in
+  `test_django_app`), which skips there.
+- The Django Ninja section of `docs/django.md`: its HTTP API now takes the
+  same `OrderFilter` schema as the tool (`filters: Query[OrderFilter]`), so
+  both refuse a `limit` over 100. As first written, the endpoint took a bare
+  `limit` with no bound.
 - **Security, in the guide:** the django-oauth-toolkit recipe in
   `docs/django.md`, "Logging in with OAuth", is corrected. Projects that
   followed it should update:
@@ -95,24 +145,28 @@ each finding reproduced before it was fixed).
   ASGI; it was a `200` stream.
 - `AUTHENTICATE` may return `request.user` itself, or lazy objects nested
   up to 8 deep: a lazy user is evaluated on a thread. It was a `500`.
-- System checks do not raise: a MIDDLEWARE entry that is not a str, or a
-  module that raises on import, is reported under `W003` as an entry that
-  could not be examined, and a `SECRET_KEY` that UTF-8 cannot encode, is
-  empty or missing, or is neither a str nor bytes (an int passed) is
-  `E003`. Any other exception in a check is the new error `micromcp.E005`,
-  naming the check and the exception class. A non-str `ROOT_URLCONF` no
-  longer makes the settings checks raise.
+- System checks raise only a `SystemExit` from a module they import (a
+  middleware, `AUTHENTICATE`), as Django's own import of it does: a
+  MIDDLEWARE entry that is not a str, or a module that raises anything else
+  on import, is reported under `W003` as an entry that could not be
+  examined. `E003` asks the same rule that signs the task IDs, so it reports
+  exactly the `SECRET_KEY`s that cannot sign them: empty or missing, shorter
+  than 32 bytes, neither a str nor bytes (an int passed), or a str UTF-8
+  cannot encode. Any other exception in a check is the new error
+  `micromcp.E005`, naming the check and the exception class. A non-str
+  `ROOT_URLCONF` no longer makes the settings checks raise.
 - **Behavior change (checks):** `E001` refuses an `MCP` `name` or `version`
   that is not a str, and a `SERVER` `timeout` that is not None or a finite
   number of seconds (`"x"` or `-1` made every request under the WSGI handler
   a `500`).
 - `micromcp.django.db_guard(fn)`: a sync guard that queries the database,
   run as Django runs sync code for an async view. Guards run on the event
-  loop, where a sync query raises and so denied everyone. Truth is taken on
-  that thread, an awaitable result is awaited, and a generator or async
-  generator denies. A generator function, an async one, or an `async def`
-  (also as an object's `__call__` or inside `functools.partial`) is a
-  `TypeError` when wrapped.
+  loop, where a sync query raises and so denied everyone. `fn` returns a
+  bool, or None for no; anything else (a QuerySet, an awaitable, a
+  generator) makes the guard raise, so it denies and the server logs it:
+  write `.exists()`. A generator function, an async one, or an `async def`
+  (also inside `functools.partial`) is a `TypeError` when wrapped; an
+  object whose `__call__` is one is refused when it runs.
 - A body refused by Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` is answered `413`
   naming that limit, not the server's `max_body`.
 - Under the WSGI handler, a streamed (`Context`) reply no longer makes
@@ -127,7 +181,24 @@ each finding reproduced before it was fixed).
   property named as a parameter the handler gets by injection or from
   `functools.partial` is refused at registration. Its root may also be
   typed `["object"]`, or be a `$ref` to an object schema (a pydantic
-  recursive model's).
+  recursive model's). For a handler without `**kwargs` the schema must list
+  only the handler's parameters and every one without a default (a
+  `TypeError` at registration otherwise), and a call naming anything it does
+  not list is refused as "unexpected", even when the schema leaves
+  `additionalProperties` open, so a client cannot set a keyword the schema
+  left out on purpose. The names listed are those of the root's
+  `properties` and `required`, and of what it composes at that level
+  (through `$ref`s): `allOf`, `anyOf`, `oneOf`, `then`/`else`,
+  `dependentSchemas`, `dependentRequired` and draft-07 `dependencies`; a
+  parameter that a `patternProperties` pattern matches is listed too. A
+  name under `if` or `not` is a test, not a declaration, and a property
+  whose schema is `false` is not listed: no value may carry it.
+- The worker pool frees a slot before it resolves the job's future. A
+  waiter that submitted again at once (a check that went to the pool, then
+  its conversion) found the pool full with nothing running, and the call was
+  answered `503` "server busy". After `close()` a job still running no
+  longer corrupts the pool's count, and a pool forked while busy no longer
+  answers `503` to every call in the child.
 - **Behavior change: how much work a check does, and where.** 0.5.2 tried
   every `anyOf`/`oneOf` alternative to the bottom, so two recursive models
   (what pydantic publishes for `Optional[Union[A, B]]`) cost 2^depth: a
@@ -206,7 +277,9 @@ each finding reproduced before it was fixed).
 - `uniqueItems` and `enum` key numbers by their canonical text, whose hash
   is randomized: 16,000 ints `1 + i * (2**61 - 1)` all collided (seconds,
   quadratic, on the event loop for a 64 KB body).
-- A failure's text names at most five unexpected keys ("and N more"), cuts a
+- A failure's text names at most five unexpected keys ("and N more"), also
+  for a name an `input_schema=` does not list or one bound with
+  `functools.partial`, cuts a
   name or a path segment at 64 characters, and the whole text at 1000:
   300,000 unknown keys made a 3.6 MB message. A result that fails its
   `outputSchema` names up to five of the handler's own unexpected keys to
