@@ -58,7 +58,17 @@ clients use to decide what to auto-approve. `outputSchema` is inferred from a
 `inputSchema` is the object schema you give instead of one derived from the
 signature, and the arguments reach the handler by name as the JSON the client
 sent, checked against it but not converted. It is for handlers generated from
-another description, such as an OpenAPI operation.
+another description, such as an OpenAPI operation. A handler without
+`**kwargs` takes exactly its parameters, so the schema must list only those
+and every one that has no default (a `TypeError` otherwise), and a call is
+refused if it names anything the schema does not list, even when the schema
+leaves `additionalProperties` open. The names listed are those of the
+root's `properties` and `required`, and of what it composes at that level:
+`allOf`, `anyOf`, `oneOf`, `then`/`else`, `dependentSchemas`,
+`dependentRequired` and draft-07 `dependencies` (through `$ref`s); a
+parameter a `patternProperties` pattern matches is listed too. A name under
+`if` or `not` is a test, not a declaration, and a property whose schema is
+`false` is not listed.
 
 The given schema is published as you wrote it and deep-copied when the tool
 is registered; its `$ref`s are resolved from its root (`"#"`, or `"#/"` and a

@@ -1196,6 +1196,60 @@ def given_mcp():
     def loose(**arguments) -> dict:
         return arguments
 
+    # Found by the review of dev (after 0.5.2): an open schema for a handler
+    # without **kwargs passed an unlisted name through, so a client set a
+    # keyword the schema left out on purpose.
+    @m.tool(input_schema={"type": "object", "properties": {"q": {"type": "string"}}})
+    def search(q: str, debug: bool = False) -> dict:
+        return {"debug": debug}
+
+    # Found by the review of that fix (after 0.5.2): the names were read from the root's
+    # `properties` only, so a schema composed with allOf (as OpenAPI writes
+    # parameters) refused every call.
+    @m.tool(input_schema={"type": "object",
+                          "allOf": [{"properties": {"a": {"type": "integer"}}},
+                                    {"$ref": "#/$defs/B"}],
+                          "$defs": {"B": {"properties": {"b": {"type": "string"}}}}})
+    def composed(a: int = 1, b: str = "x") -> dict:
+        return {"a": a, "b": b}
+
+    # Found by the review of that repair (after 0.5.2): names beside a root `$ref`, under
+    # then/else or dependentSchemas, matched by patternProperties, or
+    # given only in `required`, were refused, and a name whose schema is
+    # `false` (no value may carry it) had to be a parameter.
+    @m.tool(input_schema={"$ref": "#/$defs/Base", "required": ["need"],
+                          "properties": {"extra": {"type": "integer"}, "legacy": False,
+                                         "shape": {}},
+                          "if": {"properties": {"shape": {"const": "c"}}},
+                          "then": {"properties": {"radius": {}}},
+                          "dependentSchemas": {"cc": {"properties": {"addr": {}}}},
+                          "else": {"properties": {"side": {}}},
+                          "anyOf": [{"properties": {"any1": {}}}, {}],
+                          "oneOf": [{"properties": {"one1": {}}}],
+                          "patternProperties": {"^opt_": {}},
+                          "not": {"required": ["hidden"]},
+                          "$defs": {"Base": {"type": "object", "properties": {"a": {}}}}})
+    def wide(need, a=0, extra=0, shape="", radius=0, addr="", opt_x=0, hidden=0,
+             side=0, any1=0, one1=0) -> dict:
+        return {"need": need, "extra": extra, "radius": radius, "addr": addr,
+                "opt_x": opt_x, "hidden": hidden}
+
+    # Found by the review of that (after 0.5.2): a name under `if` was listed,
+    # so `if: {required: [debug]}, then: false` let a client set `debug`;
+    # dependentRequired and draft-07 dependencies were not read, so a call
+    # the schema requires was refused.
+    @m.tool(input_schema={"type": "object", "properties": {"q": {}, "card": {}, "a": {}},
+                          "if": {"required": ["debug"]}, "then": False,
+                          "dependentRequired": {"card": ["billing"]},
+                          "dependencies": {"a": {"properties": {"b": {}}, "required": ["b"]}}})
+    def deps(q="", card="", billing="", a="", b="", debug=False) -> dict:
+        return {"billing": billing, "b": b, "debug": debug}
+
+    # A handler with no parameters lists no names: an empty set still refuses.
+    @m.tool(input_schema={"type": "object"})
+    def bare() -> dict:
+        return {}
+
     # A root typed ["object"], and a root that is a `$ref` to an object
     # schema (what pydantic publishes for a recursive model), were refused.
     @m.tool(input_schema={"type": ["object"], "properties": {"n": {"type": "integer"}}})
@@ -1260,14 +1314,49 @@ def takes_who(who: Principal, **arguments):
     return {}
 
 
+def takes_q(q: str, limit: int = 10):
+    return {}
+
+
+check("input_schema= listing a name the handler (no **kwargs) does not take: TypeError",
+      raises(lambda: MCP("c", "1").tool(takes_q, input_schema={
+          "type": "object", "properties": {"q": {}, "page": {}}}), TypeError), "TypeError")
+# Found by review after 0.5.2: subschemas of the wrong shape under keywords
+# the checker does not vet, and patterns Python cannot compile, crashed
+# registration with AttributeError, TypeError, OverflowError, RecursionError.
+def takes_a(a: int = 0, opt_x: int = 0):
+    return {}
+
+
+for extra, label in (({"then": {"properties": ["a"]}}, "then.properties a list"),
+                     ({"then": {"anyOf": 5}}, "then.anyOf an int"),
+                     ({"patternProperties": {"(": {}}}, "a pattern that is not a regex"),
+                     ({"patternProperties": {"a{4294967296}": {}}}, "a pattern too big"),
+                     ({"patternProperties": {"(" * 1500 + "a" + ")" * 1500: {}}},
+                      "a pattern too deep")):
+    check(f"input_schema= with {label}: registers",
+          raises(lambda e=extra: MCP("c", "1").tool(takes_a, input_schema={
+              "type": "object", "properties": {"a": {}}, **e}), Exception), None)
+check("  and leaving out a parameter with no default: TypeError",
+      raises(lambda: MCP("c", "1").tool(takes_q, input_schema={
+          "type": "object", "properties": {"limit": {}}}), TypeError), "TypeError")
+
+
 # Found by adversarial review after 0.5.2: the injected value silently
 # replaced the argument the client sent under that name; and a client's
 # value replaced a keyword bound with functools.partial, also behind
 # functools.wraps.
-check("input_schema= with a property named as the injected parameter: TypeError",
-      raises(lambda: MCP("c", "1").tool(takes_who, input_schema={
-          "type": "object", "properties": {"who": {"type": "string"}}}), TypeError),
-      "TypeError")
+# Found by review after 0.5.2: inside allOf, the name got "the handler does
+# not take".
+for where, schema in (("a property", {"properties": {"who": {"type": "string"}}}),
+                      ("inside allOf", {"allOf": [{"properties": {"who": {}}}]})):
+    try:
+        MCP("c", "1").tool(takes_who, input_schema={"type": "object", **schema})
+        got = None
+    except TypeError as e:
+        got = "by injection" in str(e)
+    check(f"input_schema= naming the injected parameter ({where}): TypeError saying so",
+          got, True)
 _bound = functools.partial(lambda street="", db="": {}, db="prod")
 
 
@@ -1331,6 +1420,37 @@ for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
           (True, "Invalid arguments for tool raw: n must be >= 1"))
     check(T + "an argument the given schema does not name is refused too",
           call(cl, "raw", {"n": 1, "who": "me"}).get("isError"), True)
+    # A handler without **kwargs gets only the names its schema lists, by
+    # each way a schema lists one (the fixtures in given_mcp say which
+    # review found each); others are refused, even when the schema is open.
+    wide = {"need": 1, "extra": 2, "shape": "c", "radius": 3, "addr": "x", "opt_x": 4,
+            "side": 5, "any1": 6, "one1": 7}
+    got, wanted = [], []
+    for tool, args, want in (
+            ("search", {"q": "x"}, (None, {"debug": False})),
+            ("search", {"q": "x", "debug": True}, (True, "unexpected ['debug']")),
+            ("composed", {"a": 5, "b": "y"}, (None, {"a": 5, "b": "y"})),
+            ("composed", {"a": 5, "c": 1}, (True, "unexpected ['c']")),
+            ("wide", wide, (None, {"need": 1, "extra": 2, "radius": 3, "addr": "x",
+                                   "opt_x": 4, "hidden": 0})),
+            ("wide", {"need": 1, "hidden": 1}, (True, "unexpected ['hidden']")),
+            ("deps", {"card": "c", "billing": "x", "a": "y", "b": "z"},
+             (None, {"billing": "x", "b": "z", "debug": False})),
+            ("deps", {"q": "", "debug": True}, (True, "unexpected ['debug']")),
+            ("bare", {"x": 1}, (True, "unexpected ['x']"))):
+        r = call(cl, tool, args)
+        got.append((tool, r.get("isError"), r.get("structuredContent") or r["content"][0]["text"]))
+        wanted.append((tool, want[0], f"Invalid arguments for tool {tool}: {want[1]}"
+                       if want[0] else want[1]))
+    check(T + "a handler without **kwargs gets the names its schema lists, each way, "
+          "and no other", got, wanted)
+    # Found by the same review (after 0.5.2): the message listed every unknown name (3 MB
+    # for 250,000 of them), as one fixed in the checker before.
+    many = {"q": "x", **{f"k{i:04d}": 1 for i in range(1000)}}
+    check(T + "  an unexpected-name message names five and counts the rest",
+          call(cl, "search", many)["content"][0]["text"],
+          "Invalid arguments for tool search: unexpected ['k0000', 'k0001', 'k0002', "
+          "'k0003', 'k0004', and 995 more]")
     check(T + "a handler with named parameters gets them, defaults included",
           [call(cl, "named", a).get("structuredContent") for a in ({"a": "x"}, {})],
           [{"a": "x"}, {"a": "none"}])

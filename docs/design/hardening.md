@@ -118,15 +118,15 @@ replaces the toolkit's middleware and backend. What it does not cover:
 2. **`timeout` above `threading.TIMEOUT_MAX`** (about 9.2e9) passes
    validation and then every WSGI request raises `OverflowError`. Same gap in
    the Django settings check. Fix: require `timeout <= threading.TIMEOUT_MAX`.
-3. **`SystemExit` while importing the `AUTHENTICATE` path escapes
-   `manage.py check`.** Fix: catch `BaseException` except `KeyboardInterrupt`
-   around that import in `checks.py`.
+3. **`SystemExit` while a check imports a module (the `AUTHENTICATE` path,
+   a middleware) escapes `manage.py check`.** Decided not to fix: Django's
+   own import of the same module lets it escape too.
 4. **Composite primary keys.** The principal's `sub` is the tuple's repr, and
    a queued job's `get_user` fails for such users. Fix: serialize with the
    field's `value_to_string`, or document that composite keys are
    unsupported.
-5. **`micromcp.E003` accepts a `memoryview` secret** that the runtime
-   refuses. Fix: drop `memoryview` from the check.
+5. **`micromcp.E003` accepted a `memoryview` secret** that the runtime
+   refuses. Fixed after 0.5.2: E003 asks the signer's own rule.
 6. **A streamed handler that nobody reads is never cancelled.** If the
    response body is never iterated, the handler parks on its queue forever.
    Since the caller's identity now always ends with the view, this is a
@@ -176,6 +176,11 @@ replaces the toolkit's middleware and backend. What it does not cover:
    budget; when the check overflows, the whole step is rerun on the pool, so
    a model's serializers run again. New since v0.5.2. Fix: build the content
    once and restart only the check.
+8. **Refusing unexpected names runs on the event loop**, even for a body
+   large enough that its parse and check are offloaded. Observed: about
+   40 ms for 285,000 unexpected keys (a 4 MB body), on top of a stall of
+   about 120 ms the same body already causes. Decided not to fix: it is the
+   refusal path only, and `max_body` bounds it.
 
 ## Not run by any review so far
 

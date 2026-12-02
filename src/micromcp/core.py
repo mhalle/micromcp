@@ -40,7 +40,7 @@ from .skills import read_contents
 from .tasks import (_TASK_RUNNING, TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore,
                     TaskTokens, _runner_wait)
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
-from .schema import _check, _convert, _converts_by_check, _Overflow, _Refusal
+from .schema import _check, _convert, _converts_by_check, _extra, _Overflow, _Refusal
 
 _SENTINEL_RE = re.compile(r"^=\?base64\?(.*)\?=$")
 _CARD_NAME_RE = re.compile(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$")   # Server Card `name`
@@ -411,44 +411,77 @@ class _Pool:
         self._reset()
 
     def _reset(self):
+        # A worker serves the queue it was started with, and frees a slot
+        # only in that generation: after shutdown() or a fork, a job still
+        # running in the old one cannot drive the new count below zero, and
+        # an old worker cannot take the new queue's jobs (found by review
+        # after 0.5.2: a size-1 pool ran two at once after shutdown()).
         self._q: queue.SimpleQueue = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self.inflight = 0
         self._gen = _Fork.gen
 
+    def _forked(self):
+        """Rebuild after a fork: the old threads are gone, and the lock may
+        have been held by one of them at the fork, so it is replaced, not
+        taken. Found by review after 0.5.2: a pool forked while busy was
+        `full` in the child forever, so every call there was a 503."""
+        if self._gen != _Fork.gen:
+            self._lock = threading.Lock()
+            self._reset()
+
     @property
     def full(self) -> bool:
+        self._forked()
         return self.inflight >= self.size
 
     def submit(self, fn, *args):
         fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._forked()
         with self._lock:
-            if self._gen != _Fork.gen:            # forked: the old threads are gone
-                self._reset()
             self.inflight += 1
+            q = self._q
             if len(self._threads) < self.size and self.inflight > len(self._threads):
-                t = threading.Thread(target=self._worker, daemon=True,
+                t = threading.Thread(target=self._worker, args=(q,), daemon=True,
                                      name=f"{self.name}-{len(self._threads)}")
                 self._threads.append(t)
                 t.start()
-        self._q.put((fut, fn, args))
+        q.put((fut, fn, args))
         return fut
 
-    def _worker(self):
+    def _worker(self, q):
         while True:
-            fut, fn, args = self._q.get()
-            if fut.set_running_or_notify_cancel():
+            item = q.get()
+            if item is None:                    # shutdown(): this generation is over
+                return
+            fut, fn, args = item
+            ran, out, exc = fut.set_running_or_notify_cancel(), None, None
+            if ran:
                 try:
-                    fut.set_result(fn(*args) if self.scope is None
-                                   else _in_scope(self.scope, fn, args))
-                except BaseException as exc:
-                    fut.set_exception(exc)
+                    out = (fn(*args) if self.scope is None
+                           else _in_scope(self.scope, fn, args))
+                except BaseException as e:
+                    exc = e
+            # The slot is free before the future resolves: its waiter may
+            # submit at once (a check that went to the pool, then its
+            # conversion), and found the pool full with nothing running.
+            # Found by review after 0.5.2: a spurious 503 "server busy".
             with self._lock:
-                self.inflight -= 1
+                if self._q is q:
+                    self.inflight -= 1
+            if ran:
+                if exc is None:
+                    fut.set_result(out)
+                else:
+                    fut.set_exception(exc)
+                out = exc = None
 
     def shutdown(self):
         with self._lock:
+            old, n = self._q, len(self._threads)
             self._reset()
+        for _ in range(n):
+            old.put(None)           # after the jobs already queued, each worker stops
 
 
 def _in_scope(scope, fn, args):
@@ -1712,8 +1745,13 @@ class _Core:
         if reserved and not reserved.isdisjoint(kwargs):
             # Bound by functools.partial, `self`, or injected: an open
             # schema let a client replace a partial's keyword (registry.tool).
-            names = sorted(k for k in kwargs if k in reserved)
-            return _BadArguments(f"Invalid arguments for tool {name}: unexpected {names!r}")
+            return _BadArguments(f"Invalid arguments for tool {name}: "
+                                 f"{_extra([k for k in kwargs if k in reserved]).text('')}")
+        listed = entry["_names"]
+        if listed is not None and not listed.issuperset(kwargs):
+            # An `input_schema=` for a handler without **kwargs (registry.tool).
+            return _BadArguments(f"Invalid arguments for tool {name}: "
+                                 f"{_extra([k for k in kwargs if k not in listed]).text('')}")
         # An `input_schema=`'s `pattern`s are published, not enforced: its
         # handler validates (registry.tool).
         problem, pooled = await self._bounded(functools.partial(
