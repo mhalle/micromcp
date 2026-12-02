@@ -27,11 +27,12 @@ from .auth import (  # noqa: E402 - after the version check, which names the fix
     superuser_required,
 )
 from .views import get_server, make_view, view
+from .widgets import widget_routes
 
 __all__ = [
     "mcp", "jobs", "view", "make_view", "get_server", "get_user", "aget_user",
     "login_required", "staff_required", "superuser_required", "permission_required",
-    "db_guard",
+    "db_guard", "widget_routes",
 ]
 
 
