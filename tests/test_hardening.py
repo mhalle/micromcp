@@ -58,10 +58,21 @@ def when(d: datetime.date = datetime.date(2020, 1, 1), c: Color = Color.RED) -> 
     """Non-JSON defaults must not kill tools/list."""
     return {"d": str(d), "c": c if isinstance(c, str) else c.value}
 
+# Overlap is shown by order, not by time (tests/README: no upper bound on
+# elapsed time): calls that must run at once meet at a barrier, which
+# breaks (and fails the call) if they cannot. Found by the audit after
+# 0.5.2: the elapsed-time bounds failed under load.
+MEET: dict = {"barrier": None}
+
+
+def meet():
+    MEET["barrier"].wait(timeout=20)     # below the clients' timeouts: a FAIL, not a crash
+
+
 @mcp.tool
 def slow() -> dict:
-    """Sync handler that sleeps; must not serialize or block the loop."""
-    time.sleep(0.3)
+    """Sync handler that waits for the others; must not serialize or block the loop."""
+    meet()
     return {"thread": threading.current_thread().name}
 
 @mcp.tool
@@ -370,10 +381,11 @@ def main():
         r = httpx.post(f"http://127.0.0.1:{wport}/mcp", json=body("tools/call", {"name": "slow", "arguments": {}}),
                        headers=HDRS("slow"), timeout=30)
         return r.json()["result"]["structuredContent"]["thread"]
-    t0 = time.time(); ths = [threading.Thread(target=call_slow) for _ in range(8)]
+    MEET["barrier"] = threading.Barrier(8)
+    got = []
+    ths = [threading.Thread(target=lambda: got.append(call_slow())) for _ in range(8)]
     [t.start() for t in ths]; [t.join() for t in ths]
-    dt = time.time() - t0
-    check(f"waitress: 8 concurrent 0.3s sync calls overlap ({dt:.2f}s)", dt < 1.0, True)
+    check("waitress: 8 concurrent sync calls run at once (all meet)", len(got), 8)
 
 
     async def async_checks():
@@ -381,11 +393,11 @@ def main():
         srv = serve_uvicorn(asgi_app, port)
         url = f"http://127.0.0.1:{port}/mcp"
         async with httpx.AsyncClient(timeout=30) as c:
-            t0 = time.time()
-            await asyncio.gather(*[c.post(url, json=body("tools/call", {"name": "slow", "arguments": {}}),
-                                          headers=HDRS("slow")) for _ in range(4)])
-            dt = time.time() - t0
-            check(f"uvicorn: 4 concurrent sync calls overlap ({dt:.2f}s)", dt < 0.9, True)
+            MEET["barrier"] = threading.Barrier(4)
+            rs = await asyncio.gather(*[c.post(url, json=body("tools/call", {"name": "slow", "arguments": {}}),
+                                               headers=HDRS("slow")) for _ in range(4)])
+            check("uvicorn: 4 concurrent sync calls run at once (all meet)",
+                  [bool(r.json().get("result", {}).get("structuredContent")) for r in rs], [True] * 4)
 
             print("— H5 validation runs before the stream is committed —")
             r = await c.post(url, json=body("tools/call", {"name": "crunch", "arguments": {}}),
@@ -999,7 +1011,7 @@ def round2():
     slow_auth = MCP("slowauth")
     @slow_auth.tool
     def nap() -> dict:
-        time.sleep(0.3); return {"ok": True}
+        meet(); return {"ok": True}
     @slow_auth.tool
     def fast() -> dict:
         return {"ok": True}
@@ -1007,7 +1019,12 @@ def round2():
     def long_nap() -> dict:
         time.sleep(3); return {"ok": True}      # far past the 0.2s timeout below: no race
     def auth_sleep(h):
-        time.sleep(0.2); return {"sub": "x"}
+        if AUTH_MEET["on"]:
+            meet()
+        else:
+            time.sleep(0.2)
+        return {"sub": "x"}
+    AUTH_MEET = {"on": False}
     big_pool = ASGIServer(slow_auth, workers=64, authenticate=auth_sleep)
 
     async def wire():
@@ -1015,16 +1032,24 @@ def round2():
         srv = serve_uvicorn(big_pool, port)
         url = f"http://127.0.0.1:{port}/mcp"
         async with httpx.AsyncClient(timeout=60) as c:
-            t0 = time.time()
-            await asyncio.gather(*[c.post(url, json=body("tools/call", {"name": "fast", "arguments": {}}),
-                                          headers=HDRS("fast")) for _ in range(20)])
-            dt = time.time() - t0
-            check(f"20 concurrent calls with a 0.2s sync authenticate overlap ({dt:.2f}s)", dt < 1.0, True)
-            t0 = time.time()
-            await asyncio.gather(*[c.post(url, json=body("tools/call", {"name": "nap", "arguments": {}}),
-                                          headers=HDRS("nap")) for _ in range(64)])
-            dt = time.time() - t0
-            check(f"workers=64: 64 concurrent 0.3s sync calls overlap ({dt:.2f}s; serial 19.2s)", dt < 5.0, True)
+            n = big_pool._aux.size          # authenticate runs on the auxiliary pool
+            MEET["barrier"], AUTH_MEET["on"] = threading.Barrier(n), True
+            rs = await asyncio.gather(*[c.post(url, json=body("tools/call", {"name": "fast", "arguments": {}}),
+                                               headers=HDRS("fast")) for _ in range(n)])
+            AUTH_MEET["on"] = False
+            check(f"{n} concurrent calls with a sync authenticate run it at once (all meet)",
+                  [r.status_code for r in rs], [200] * n)
+            # Without authenticate: its 16-thread auxiliary pool, not the
+            # 64 workers, would bound this (found by the audit after 0.5.2:
+            # the old elapsed-time check passed while 48 calls were 503).
+            port2 = free_port()
+            serve_uvicorn(ASGIServer(slow_auth, workers=64), port2)
+            MEET["barrier"] = threading.Barrier(64)
+            rs = await asyncio.gather(*[c.post(f"http://127.0.0.1:{port2}/mcp",
+                                               json=body("tools/call", {"name": "nap", "arguments": {}}),
+                                               headers=HDRS("nap")) for _ in range(64)])
+            check("workers=64: 64 concurrent sync calls run at once (all meet)",
+                  [bool(r.json().get("result", {}).get("structuredContent")) for r in rs], [True] * 64)
         # httpx refuses to under-send a declared Content-Length, so go raw.
         def raw_cl():
             sk = socket.create_connection(("127.0.0.1", port), 5)
@@ -1285,20 +1310,8 @@ def round3():
         srv.should_exit = True
     asyncio.run(pools())
     check("pool threads are daemons", all(t.daemon for t in threading.enumerate() if t.name.startswith("micromcp-")), True)
-    fsrv = Server(sm, workers=2, timeout=3, authenticate=lambda h: {"sub": "x"})
-    check("parent warmup on the pool", call(fsrv, "quick", {})[0], 200)
-    rd, wr = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(rd)
-        try:
-            os.write(wr, json.dumps(call(fsrv, "quick", {})[0]).encode())
-        except BaseException as e:
-            os.write(wr, json.dumps(f"exc {e}").encode())
-        os._exit(0)
-    os.close(wr)
-    got = read_child(rd, pid, 10)
-    check("forked child serves on a rebuilt pool", got, 200)
+    # A forked pool is checked in pool_slot (forked while busy, which this
+    # check, forked while idle, did not catch).
 
     print("— H3/H6/H7 stream budget, registry snapshot, timeout=0, loop rebuild —")
     bm = MCP("budget")
@@ -1741,6 +1754,61 @@ def conformance():
         wt.close()
 
 
+def pool_slot():
+    """Found by review after 0.5.2: a worker resolved its future before it
+    freed its slot, so a waiter that submitted again at once (a check that
+    went to the pool, then its conversion) found the pool full with nothing
+    running, and the call was answered 503 "server busy"."""
+    print("\n— a pool slot is free when its future resolves —")
+    for outcome in ("a result", "an exception"):
+        pool, seen, ready = micromcp._Pool(1, "slot-test"), [], threading.Event()
+
+        def work(fail=outcome == "an exception"):
+            ready.wait(30)          # the callback is attached before the job ends
+            if fail:
+                raise ValueError("x")
+            return 1
+        fut = pool.submit(work)
+        fut.add_done_callback(lambda f: seen.append(pool.full))
+        ready.set()
+        try:
+            fut.result(timeout=30)
+        except ValueError:
+            pass
+        check(f"a one-worker pool is not full when it resolves {outcome}", seen, [False])
+        pool.shutdown()
+    # Found by the review of that fix (after 0.5.2): after shutdown() a job still running
+    # freed a slot in the new generation (inflight -1), and its worker took
+    # the new queue's jobs; a pool forked while busy was full forever.
+    pool, go = micromcp._Pool(1, "slot-test"), threading.Event()
+    running = pool.submit(go.wait, 30)
+    pool.shutdown()
+    go.set()
+    running.result(timeout=30)
+    pool.submit(int).result(timeout=30)
+    check("after shutdown() with a job running, the count ends at 0", pool.inflight, 0)
+    pool.shutdown()
+    if hasattr(os, "fork"):
+        pool, go = micromcp._Pool(1, "slot-test"), threading.Event()
+        running = pool.submit(go.wait, 30)
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                ok = not pool.full and pool.submit(int, "7").result(timeout=30) == 7
+            except BaseException:
+                ok = False
+            os.write(w, json.dumps(ok).encode())
+            os._exit(0)
+        os.close(w)
+        got = read_child(r, pid, 30)
+        os.close(r)
+        go.set()
+        running.result(timeout=30)
+        check("a pool forked while busy serves in the child", got, True)
+        pool.shutdown()
+
+
 def checker():
     """The schema checker, the argument conversion and the binding: each check
     below was found by adversarial review after 0.5.2 (its reviews reproduced
@@ -1983,7 +2051,7 @@ def checker_work(pydantic):
 
     # A conversion that may choose a Union member starts on the pool; the
     # return annotation is no argument, and counting it sent every call of a
-    # tool returning a Union to the pool (found by the review of that fix).
+    # tool returning a Union to the pool (found by the review of that fix, after 0.5.2).
     async def either(x: int) -> typing.Union[Leaf, Tree]:
         return Leaf(x)
     m.tool(either)
@@ -2668,14 +2736,21 @@ def checker_binding():
     m4.tool(functools.partial(plain, db="prod-conn"), name="given",
             input_schema={"type": "object", "properties": {"street": {"type": "string"}}})
     m4.tool(wrapped, name="wrapped")
+    def six(street: str = "", **kw) -> dict: return {}
+    m4.tool(functools.partial(six, **{f"b{i}": i for i in range(7)}), name="six")
     for T, go in _transports(m4):
+        # The last row, found by review after 0.5.2: the message's
+        # five-and-count was claimed and untested.
         check(T + " a partial's bound keyword is refused from the client: open schema, given, "
-              "behind functools.wraps",
+              "behind functools.wraps; seven of them are named five and counted",
               [_text(go(t, a)) for t in ("kw", "given", "wrapped")
-               for a in ({"street": "x", "db": "../etc"}, {"street": "x"})],
+               for a in ({"street": "x", "db": "../etc"}, {"street": "x"})]
+              + [_text(go("six", {f"b{i}": 0 for i in range(7)}))],
               ["Invalid arguments for tool kw: unexpected ['db']", {"db": "prod-conn"},
                "Invalid arguments for tool given: unexpected ['db']", {"db": "prod-conn"},
-               "Invalid arguments for tool wrapped: unexpected ['db']", {"db": "prod-conn"}])
+               "Invalid arguments for tool wrapped: unexpected ['db']", {"db": "prod-conn"},
+               "Invalid arguments for tool six: unexpected ['b0', 'b1', 'b2', 'b3', 'b4', "
+               "and 2 more]"])
     check("  the wrapped one does not publish it",
           sorted(m4.tools["wrapped"]["inputSchema"]["properties"]), ["street"])
 
@@ -2900,6 +2975,7 @@ if __name__ == "__main__":
     round3()
     apps()
     conformance()
+    pool_slot()
     checker()
     print(f"\n{OK} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

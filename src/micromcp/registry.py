@@ -442,6 +442,7 @@ class MCP:
                 "_fn": f, "_guards": guards, "_hints": inject["hints"],
                 "_principal": inject["principal"], "_context": inject["context"],
                 "_task": task, "_runner": runner, "_reserved": inject["reserved"],
+                "_names": inject["names"],          # the only names a call may pass, or None
                 # A given schema describes a handler that validates its own
                 # input, often in another regex dialect: its `pattern`s are
                 # published but not enforced here. A derived one's are all

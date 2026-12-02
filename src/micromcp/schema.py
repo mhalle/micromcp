@@ -16,6 +16,7 @@ import sys
 import types
 import typing
 import urllib.parse
+import warnings
 
 from ._constants import MAX_DEPTH, log
 from .docstrings import _parse_doc
@@ -666,6 +667,55 @@ def _given_input_schema(fn, given) -> tuple[dict, dict]:
     return given, _object_root(given)
 
 
+def _listed_names(given, candidates=()) -> set:
+    """Every property name an object value of `given` can carry, as OpenAPI
+    writes an operation's parameters: its root's `properties` (less those
+    whose schema is `false`, which no value may carry) and `required`, and
+    those of what it composes at that level, through `$ref`s: `allOf`,
+    `anyOf`, `oneOf`, `then`/`else`, `dependentSchemas`, `dependentRequired`
+    and draft-07 `dependencies`. A name under `if` or `not` is a test, not a
+    declaration. Of `candidates` (the handler's parameters), those a
+    `patternProperties` pattern matches are listed too. Parts of the wrong
+    shape list nothing (`_vet` does not reach every keyword)."""
+    def strs(v):
+        return [k for k in v if isinstance(k, str)] if isinstance(v, list) else []
+
+    def subs(v):
+        return v if isinstance(v, list) else ()
+
+    names, seen, todo, patterns = set(), set(), [given], []
+    while todo:
+        node = todo.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        props = node.get("properties")
+        if isinstance(props, dict):
+            names.update(k for k, v in props.items() if v is not False)
+        names.update(strs(node.get("required")))
+        if isinstance(node.get("patternProperties"), dict):
+            patterns.extend(node["patternProperties"])
+        if "$ref" in node:
+            todo.append(_resolve(given, node["$ref"]))
+        for key in ("allOf", "anyOf", "oneOf"):
+            todo.extend(subs(node.get(key)))
+        todo.extend(node.get(key) for key in ("then", "else"))
+        for key in ("dependentSchemas", "dependentRequired", "dependencies"):
+            deps = node.get(key)
+            for v in deps.values() if isinstance(deps, dict) else ():
+                names.update(strs(v))           # dependentRequired, dependencies' arrays
+                todo.append(v)                  # dependentSchemas, dependencies' schemas
+    for pattern in patterns:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                compiled = re.compile(pattern)
+            except (re.error, TypeError, OverflowError, RecursionError, ValueError):
+                continue    # a pattern Python cannot read lists nothing here
+        names.update(k for k in candidates if compiled.search(k))
+    return names
+
+
 def _bound_keywords(fn) -> set:
     """The keywords bound with functools.partial anywhere along `fn`'s chain:
     partials of partials, and through `__wrapped__` (functools.wraps around
@@ -697,7 +747,8 @@ def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
     _desc, docs = _parse_doc(inspect.getdoc(fn))
     bound = _bound_keywords(fn)
     props, required = {}, []
-    inject = {"principal": None, "context": None, "hints": hints}
+    inject = {"principal": None, "context": None, "hints": hints, "names": None}
+    takes = {}                     # name -> required, of each parameter a client may set
     ctx = _Derive(_fname(fn))
     var_kw = False
     sig = inspect.signature(fn)
@@ -735,6 +786,7 @@ def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
             raise TypeError(f"{_fname(fn)}: annotation {ann!r} on parameter {name!r} "
                             f"does not resolve at runtime; import micromcp."
                             f"{_string_marker(ann)} normally, or rename your own class")
+        takes[name] = p.default is inspect.Parameter.empty
         if given is not None or not derive:
             continue
         ctx.path = [name]
@@ -779,7 +831,7 @@ def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
         raise TypeError(f"{_fname(fn)}: the input schema carries 'x-mcp-header', which this "
                         f"server does not validate; remove the annotation")
     if given is not None:
-        clash = sorted(k for k in props if k in inject["reserved"])
+        clash = sorted(k for k in _listed_names(given) if k in inject["reserved"])
         if clash:
             # The bound or injected value would silently replace the
             # client's, or the client's would replace a partial's.
@@ -787,6 +839,23 @@ def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
                             f"{'y' if len(clash) == 1 else 'ies'} {', '.join(map(repr, clash))}, "
                             f"which the handler gets from functools.partial or by injection, "
                             f"never from a client; rename it")
+        if not var_kw:
+            # Without **kwargs the handler takes exactly its parameters: the
+            # schema must name only those and every one without a default, and
+            # a call passes only the names it lists, even when it is open (an
+            # unlisted name reached a keyword the schema meant to hide).
+            listed = _listed_names(given, takes)
+            extra = sorted(k for k in listed if k not in takes)
+            if extra:
+                raise TypeError(f"{_fname(fn)}: input_schema lists {', '.join(map(repr, extra))}, "
+                                f"which the handler does not take; add the parameter or "
+                                f"**kwargs")
+            missing = sorted(k for k, need in takes.items() if need and k not in listed)
+            if missing:
+                raise TypeError(f"{_fname(fn)}: parameter {', '.join(map(repr, missing))} has "
+                                f"no default and input_schema does not list it (or its "
+                                f"schema is false)")
+            inject["names"] = frozenset(listed)
         return out, inject
     if required:
         out["required"] = required
