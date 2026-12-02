@@ -40,7 +40,7 @@ from .skills import read_contents
 from .tasks import (_TASK_RUNNING, TASK_STATUSES, MemoryTaskStore, TaskRecord, TaskStore,
                     TaskTokens, _runner_wait)
 from .registry import MCP, _allowed, _annotations_ok, _coerce, _is_async, _meta_ok
-from .schema import _check, _convert, _Overflow, _Refusal
+from .schema import _check, _convert, _converts_by_check, _Overflow, _Refusal
 
 _SENTINEL_RE = re.compile(r"^=\?base64\?(.*)\?=$")
 _CARD_NAME_RE = re.compile(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$")   # Server Card `name`
@@ -1728,7 +1728,11 @@ class _Core:
         try:
             # A value whose check needed the pool is converted there too: the
             # conversion calls pydantic and constructors, whose work no
-            # budget here counts.
+            # budget here counts. So is one that may check a Union member's
+            # schema, the only conversion work a budget counts: over the
+            # inline budget it would run again from the start, and the
+            # constructors and validators that had run would run twice.
+            pooled = pooled or _converts_by_check(entry["_hints"])
             return (await self._bounded(functools.partial(
                 _convert, kwargs, entry["_hints"], entry["inputSchema"]), pooled))[0]
         except Error:
@@ -1745,8 +1749,10 @@ class _Core:
         and whether it ran on the pool: on the event loop with the small
         INLINE_WORK budget, and if it goes over that, again from the start
         on the worker pool with the full budget, where a large body (`big`)
-        goes at once. The pool refuses when full (503), or with `queue` (a
-        pool) waits for a thread."""
+        goes at once. So `work` must be safe to run twice: a conversion
+        that may go over goes to the pool at once (_bind_call). The pool
+        refuses when full (503), or with `queue` (a pool) waits for a
+        thread."""
         if not big:
             try:
                 return work(inline=True), False

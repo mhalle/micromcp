@@ -51,6 +51,7 @@ test = [
   "celery>=5.3",
   "pydantic>=2",
   "PyJWT[crypto]>=2.14",
+  "django-oauth-toolkit>=3.4",   # tests/test_django_oauth.py: the OAuth recipe in docs/django.md
 ]
 # The opt-in suites (tests/clients, tests/live); each directory's README says
 # what else it needs. tests/official runs on the test group and Node.

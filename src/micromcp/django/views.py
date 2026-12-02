@@ -36,7 +36,8 @@ class _Caller:
     """What `serve` puts in the context for the request it answers. The
     context is copied into every task the request starts (an in-process
     task, an `asyncio.create_task`), which can outlive the request: `serve`
-    closes the cell when the request ends, and a closed cell is no caller."""
+    closes the cell when the view returns (before a streamed body is sent),
+    and a closed cell is no caller."""
 
     __slots__ = ("server", "request", "login_required", "authenticate", "open")
 
@@ -95,8 +96,8 @@ def _authenticator(login_required: bool, holder: list):
     `.server.handle(...)`, from an async or a sync handler or an in-process
     task, all of which carry the context) must not lend B A's request, A's
     rules, or A's user. The same server driven again from its own handler is
-    the same request's caller, and is served as it, while that request is
-    being answered: work that outlives it (a task it started) is no caller
+    the same request's caller, and is served as it, until the view returns:
+    work that outlives it (a task it started, a streamed handler) is no caller
     (found by the fourth review, after 0.5.2: it was served as the request's
     user, from that request's stale user object)."""
     async def authenticate(headers):
@@ -213,27 +214,14 @@ async def serve(request, server, login_required=False, authenticate=None):
     """Answer one request with `server`, the caller resolved as Django sees it."""
     cell = _Caller(server, request, login_required, authenticate)
     caller = _current_caller.set(cell)
-    streamed = False
     try:
-        resp = await _serve(request, server)
-        # A stream under ASGI: the request lasts until its body is sent, and
-        # its handler runs until then. The cell closes with the body (_answer).
-        streamed = getattr(resp, "is_async", False)
-        return resp
+        return await _serve(request, server)
     finally:
-        if not streamed:
-            cell.open = False           # for the copies of this context in tasks
+        # Closed when the view returns, a streamed response too: its body may
+        # never be read (a disconnect, a middleware replacing it), and nothing
+        # else would close the cell then.
+        cell.open = False               # for the copies of this context in tasks
         _current_caller.reset(caller)
-
-
-async def _closing(chunks, cell):
-    """`chunks`, closing `cell` when it ends however it ends."""
-    try:
-        async for chunk in chunks:
-            yield chunk
-    finally:
-        cell.open = False
-        await chunks.aclose()
 
 
 async def _serve(request, server):
@@ -307,8 +295,6 @@ async def _answer(request, server, headers, raw, *, buffer):
                 chunks = [chunk async for chunk in frames]
             finally:
                 await frames.aclose()
-        else:
-            chunks = _closing(chunks, _current_caller.get())
         resp = StreamingHttpResponse(chunks, content_type="text/event-stream")
         resp["Cache-Control"] = "no-cache"
         resp["X-Accel-Buffering"] = "no"

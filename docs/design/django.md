@@ -195,10 +195,13 @@ checks. The request is read only by the server the view is answering with:
 the same server driven any other way, including in process from a handler
 of another view, has no request (its caller is anonymous, and `401` when its
 view requires login); driven again from its own handler, it is the same
-request's caller while that request is being answered (a streamed call's
-until its stream ends). Work the request starts that outlives it (an
-in-process task, a coroutine or thread carrying its context) is no caller:
-the view closes what it put in the context when the request ends.
+request's caller until the view returns. Work the request starts that
+outlives the view (an in-process task, a coroutine or thread carrying its
+context, and a streamed handler still running while its body is sent under
+ASGI) is no caller: the view closes what it put in the context when it
+returns, for every response. A streamed body may never be read (a client
+that disconnects, a middleware that replaces the response), so tying the
+close to the body would leave it open.
 
 1. With `AUTHENTICATE` set: what that callable returns for the request. A
    sync callable runs through `sync_to_async` (thread-sensitive); an async
@@ -218,8 +221,11 @@ the view closes what it put in the context when the request ends.
 
 The app does not call `django.contrib.auth.authenticate()` itself: that
 sends `user_login_failed` on every anonymous request. Token schemes belong
-in middleware (django-oauth-toolkit's `OAuth2TokenMiddleware` is one) or in
-`AUTHENTICATE`.
+in `AUTHENTICATE`, which for an OAuth access token must check the scope and
+the token's RFC 8707 `resource` (docs/django.md, "Logging in with OAuth",
+step 5). A token middleware such as django-oauth-toolkit's
+`OAuth2TokenMiddleware` checks neither, and its `OAuth2Backend` turns any
+bearer token into a login session at Django's login form.
 
 A user counts when it is not None, `user.is_authenticated`,
 `getattr(user, "is_active", True)`, and saved (`user.pk` is not None).
@@ -459,6 +465,12 @@ exception in one is reported as `E005`.
   under both the WSGI and the ASGI handler. Skips without Django 5.2; the
   parts that need `django.tasks` skip without Django 6.0. Skips when
   `micromcp.django` cannot be imported (the one-file bundle).
+- `tests/test_django_oauth.py` (default suite, `unit`): the OAuth recipe
+  of docs/django.md, its code and settings read from that page, against
+  django-oauth-toolkit in process (its own flow mints the tokens) under both
+  handlers: scope, RFC 8707 resource, malformed headers and query strings,
+  and that Django's login form cannot turn a token into a session. Skips
+  without django-oauth-toolkit 3.4, and as the suite above does.
 - `tests/live/django_app.py` with `tests/live/django_app_site/` (opt-in,
   `live`): the app under gunicorn and under uvicorn (Django's ASGI
   application), with `manage.py db_worker`: a logged-in caller's identity

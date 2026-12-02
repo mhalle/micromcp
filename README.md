@@ -112,16 +112,23 @@ fails before it descends. Which failure is reported can depend on that
 order; the verdict never does. A verdict for an array or object against a
 `$ref` target is kept for the rest of the check when it took at least 32
 visits to reach (one cheaper is recomputed), up to 100,000 kept per check.
-That keeps unions over shared or recursive models from multiplying the work,
-but it is no promise of linear time: the work is bounded by a budget,
+That keeps unions over shared or recursive models from multiplying the work
+until the 100,000 are kept; past that they multiply again. It is no promise
+of linear time: the work is bounded by a budget,
 1,000,000 visits plus the arguments' size times the schema's, and a value
 over it is refused as too complex to check, as is one nested more than 64
 levels deep. A check on the event loop (a body under `offload_bytes`) gets
 50,000 visits; over that it is abandoned and run again from the start on
 the worker pool, with the full budget and the pool's `503` when it is full.
-Converting the arguments follows the same rule, and runs on the pool
-whenever the check did; an output check over the inline budget waits for a
-worker thread, since the handler has already run.
+Converting the arguments runs on the pool whenever the check did, and also
+when it may check a `Union` member's schema to choose it, so it never runs
+twice; an output check over the inline budget waits for a worker thread,
+since the handler has already run. The budget counts visits only: a
+`pattern` match (one `re.search` over the whole string), the comparisons of
+`enum`, `const` and `uniqueItems`, and pydantic's own validation count as
+one visit or none. That work holds Python's interpreter lock on a worker
+thread too, so it stalls the event loop for as long as it takes wherever it
+runs: give a pattern-checked string a `maxLength`.
 `multipleOf` is exact for an integer multiple (`1e20` is not a multiple of
 3) and, as jsonschema decides it, by the quotient for a float one (`0.5` is
 a multiple of `0.1`). `uniqueItems`, `const` and `enum` use JSON equality:
@@ -183,10 +190,14 @@ dataclass or TypedDict field, and through `Optional`, `Union`, `list`,
 `NonNegativeInt`, `conint()`, `confloat()`, `constr()`, `conlist()`,
 `Field(ge=..., pattern=..., min_length=...)`, `Gt`/`Ge`/`Lt`/`Le`,
 `Interval`, `MultipleOf`, `MinLen`/`MaxLen`/`Len` and `StringConstraints`
-are published as `minimum`, `exclusiveMinimum`, `multipleOf`, `minLength`,
-`minItems`, `pattern` and so on, and enforced by the check. `Strict...`
-types are accepted and change nothing (JSON types are already checked
-strictly, except that a `float` parameter accepts an `int`), and so is
+(and subclasses of these, and an annotated-types `GroupedMetadata`, by what
+it yields) are published as `minimum`, `exclusiveMinimum`, `multipleOf`,
+`minLength`, `minItems`, `pattern` and so on, and enforced by the check. A
+length on `bytes` is a `TypeError` at registration: the JSON string is
+checked in characters, and the handler gets its UTF-8 bytes. `Strict...`
+types are accepted and change nothing (JSON types are checked as JSON
+Schema checks them: a `float` parameter accepts an `int`, and an `int`
+parameter, `StrictInt` too, accepts `5.0` and gets `5`), and so is
 `FiniteFloat` (JSON has no infinity or NaN). A `Field()`'s `description`
 and `title` and a `Doc()` are published; its `default`, `alias`,
 `examples`, `json_schema_extra` and `discriminator` are accepted and
@@ -194,7 +205,9 @@ ignored. Metadata that would change validation in a way JSON Schema cannot
 say (`AfterValidator` and the other validators, `Predicate`, `Timezone`,
 `UUID4`'s version, `FilePath` and the path types, `Json[...]`,
 `Base64Str`, `WithJsonSchema`, `PlainSerializer`, `strip_whitespace`, a
-`max_digits`, a length on a dict) is a `TypeError` at registration naming
+`max_digits`, a length on a dict, and any other metadata whose class is or
+derives from one of those packages' that this library does not know) is a
+`TypeError` at registration naming
 the parameter (and field) and the `Annotated[]` form: move that parameter
 into a pydantic model, whose own validation then runs it. Inside a pydantic
 model, pydantic's own rules apply when the argument is converted, after the
@@ -213,8 +226,11 @@ handler itself, a partial of a partial, or behind `functools.wraps`), and
 when `**kwargs` or an `input_schema=` leaves the schema open: such a call is
 answered "unexpected", a prompt does not list it, and a resource template
 variable of that name is a `TypeError` at registration. A callable object
-that forwards `**kwargs` to a partial it holds is opaque to this: its own
-signature is the one published.
+that forwards `**kwargs` to a partial it holds is not covered: its bound
+keyword is not refused, and when its `__call__` is wrapped with
+`functools.wraps(partial)` (or the object is itself wrapped in a partial),
+the partial's signature less its first parameter is published, the bound
+keyword with its value as the default, and the tool cannot be called.
 
 ### Images and other content
 

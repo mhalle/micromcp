@@ -332,17 +332,29 @@ _BOUNDS = {"Gt": ("gt", "exclusiveMinimum"), "Ge": ("ge", "minimum"),
            "Lt": ("lt", "exclusiveMaximum"), "Le": ("le", "maximum")}
 _NO_EFFECT = frozenset({"Strict", "AllowInfNan"})
 _GENERAL_OK = frozenset({"strict", "allow_inf_nan"})     # a Field()'s other settings
+_KNOWN_META = frozenset({*_BOUNDS, *_NO_EFFECT, "Interval", "MultipleOf", "MinLen", "MaxLen",
+                         "Len", "StringConstraints", "_PydanticGeneralMetadata", "FieldInfo"})
+
+
+def _has_bytes(ann) -> bool:
+    """True when `ann` is bytes or bytearray, also as a Union member."""
+    ann = _unwrap(ann)
+    if hasattr(ann, "__supertype__"):              # a NewType over bytes
+        return _has_bytes(ann.__supertype__)
+    if typing.get_origin(ann) in (typing.Union, types.UnionType):
+        return any(_has_bytes(a) for a in typing.get_args(ann))
+    return isinstance(ann, type) and issubclass(ann, (bytes, bytearray))
 
 
 class _Unsaid(Exception):
     """An Annotated[] metadata object this library cannot express."""
 
 
-def _constraints(m) -> list:
+def _constraints(m, name) -> list:
     """(kind, value) pairs for one metadata object, kind one of "min",
     "max", "xmin", "xmax", "multipleOf", "minLen", "maxLen", "pattern", or
-    raises _Unsaid with the reason."""
-    name = m.__name__ if isinstance(m, type) else type(m).__name__
+    raises _Unsaid with the reason. `name` is that of its class, or of the
+    first class it inherits from pydantic or annotated-types."""
     if name in _BOUNDS:
         attr, key = _BOUNDS[name]
         return [(key, getattr(m, attr, None))]
@@ -422,17 +434,35 @@ def _annotated_schema(ann, closed, ctx) -> dict:
     Schema cannot express (a validator, a predicate, a UUID version...),
     which the server would otherwise drop silently."""
     s = _schema(typing.get_args(ann)[0], closed, ctx)
+    is_bytes = _has_bytes(typing.get_args(ann)[0])
     todo = list(ann.__metadata__)
     while todo:
         m = todo.pop(0)
         if m is None or isinstance(m, str):
             continue
         cls = m if isinstance(m, type) else type(m)
-        name = cls.__name__
-        if name in ("Doc", "DocInfo") and isinstance(getattr(m, "documentation", None), str):
+        if cls.__name__ in ("Doc", "DocInfo") \
+                and isinstance(getattr(m, "documentation", None), str):
             s = {**s, "description": m.documentation}
             continue
-        if (cls.__module__ or "").split(".")[0] not in _META_PACKAGES:
+        # Known by the first class in its MRO from those packages: a subclass
+        # (SQLModel's Field() returns a FieldInfo subclass) was dropped
+        # silently when only its own class was looked at.
+        base = next((c for c in cls.__mro__
+                     if (getattr(c, "__module__", None) or "").split(".")[0] in _META_PACKAGES),
+                    None)
+        name = base.__name__ if base is not None else None
+        if name not in _KNOWN_META and getattr(m, "__is_annotated_types_grouped_metadata__",
+                                               None) is True:
+            # annotated-types' GroupedMetadata (its own or anyone's, as
+            # pydantic finds it): what it yields is the metadata.
+            try:
+                todo[:0] = list(m)
+            except TypeError:              # the flag without the iteration
+                raise _Unsaid(f"{cls.__name__} says it is grouped metadata "
+                              "and cannot be iterated") from None
+            continue
+        if base is None:
             continue                       # someone else's metadata: not a pydantic rule
         if name == "FieldInfo":
             for attr in ("title", "description"):
@@ -441,7 +471,12 @@ def _annotated_schema(ann, closed, ctx) -> dict:
             todo[:0] = list(getattr(m, "metadata", None) or ())
             continue
         try:
-            for kind, value in _constraints(m):
+            for kind, value in _constraints(m, name):
+                if kind in ("minLen", "maxLen") and is_bytes:
+                    # The JSON string is checked in characters, and the
+                    # handler gets its UTF-8 bytes: "é" is 1 and 2.
+                    raise _Unsaid("a length on bytes counts bytes, and the JSON string "
+                                  "that carries them is checked in characters")
                 s = _constrain(s, kind, value)
         except _Unsaid as why:
             raise TypeError(
@@ -1043,6 +1078,61 @@ def _convert(kwargs: dict, hints: dict, schema, *, inline=False) -> dict:
     return out
 
 
+def _chooses(ann, seen) -> bool:
+    """True when converting a value of `ann` can check a Union member's
+    schema to choose it (`_from_json`'s `work.check`): the only conversion
+    work a budget counts, so the only way one can go over INLINE_WORK."""
+    ann = _unwrap(ann)
+    if hasattr(ann, "__supertype__"):
+        return _chooses(ann.__supertype__, seen)
+    if isinstance(ann, type):
+        if issubclass(ann, enum.Enum) or callable(getattr(ann, "model_validate", None)) \
+                or not (dataclasses.is_dataclass(ann) or typing.is_typeddict(ann)) \
+                or ann in seen:
+            return False
+        seen.add(ann)
+        return any(_chooses(h, seen) for h in _fields(ann, initvars=True)[0].values())
+    origin, args = typing.get_origin(ann), typing.get_args(ann)
+    if origin in (typing.Union, types.UnionType):
+        alts = [a for a in args if a is not type(None)]
+        if len(alts) == 1:
+            return _chooses(alts[0], seen)
+        for a in alts:
+            u = _unwrap(a)
+            if not (isinstance(u, type) and (u in _PRIM or issubclass(u, enum.Enum))
+                    or typing.get_origin(u) is typing.Literal):
+                return True
+        return False
+    if origin in (list, set, frozenset, tuple, dict):
+        return any(_chooses(a, seen) for a in args if a is not Ellipsis)
+    return False
+
+
+_CHOOSING: dict = {}
+
+
+def _converts_by_check(hints: dict) -> bool:
+    """True when converting arguments of these hints can check a Union
+    member's schema, and so go over INLINE_WORK partway through. Such a
+    conversion must start on the worker pool: run again from the start
+    there, it ran the constructors and validators it had already run (a
+    dataclass's `__post_init__` 3,208 times for 2,192 values). The return
+    annotation is no argument: counted, a tool returning a Union answered
+    every call from the pool, and 503 when it was full. Kept per hints
+    dict, by its id() (the cache holds the dict)."""
+    hit = _CHOOSING.get(id(hints))
+    if hit is None or hit[0] is not hints:
+        try:
+            seen: set = set()
+            out = any(_chooses(h, seen) for k, h in hints.items() if k != "return")
+        except Exception:                    # noqa: BLE001 - when unsure, the pool
+            out = True
+        if len(_CHOOSING) >= 1024:
+            _CHOOSING.clear()
+        hit = _CHOOSING[id(hints)] = (hints, out)
+    return hit[1]
+
+
 # ---------------------------------------------------------------- validator
 _CHECKS = {
     # JSON Schema's integer is any number with no fractional part: 5.0 is one
@@ -1062,8 +1152,10 @@ _CHECKS = {
 # check"): CHECK_WORK plus the value's size times the schema's. A check run
 # on the event loop (a body under the server's offload_bytes) gets
 # INLINE_WORK instead; over it, the check is abandoned and run again from
-# the start on the worker pool with the full budget. INLINE_WORK visits
-# take tens of milliseconds at most.
+# the start on the worker pool with the full budget. A visit is not a unit
+# of time: a regex match, the comparisons of enum/const/uniqueItems and
+# pydantic's validation count as one visit or none, and they hold the
+# interpreter lock on a worker thread too.
 CHECK_WORK = 1_000_000
 INLINE_WORK = 50_000
 # Verdicts kept per check: that of a container value against a `$ref`

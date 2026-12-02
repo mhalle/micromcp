@@ -49,6 +49,7 @@ SUITES = [
     ("test_ask.py", ["unit"], 120),
     ("test_adapter_seams.py", ["unit"], 120),
     ("test_django_app.py", ["unit"], 180),
+    ("test_django_oauth.py", ["unit"], 120),
     ("conform.py", ["conform"], 60),
     ("interop.py", ["interop", "server"], 120),
     ("test_asgi.py", ["interop", "server"], 180),

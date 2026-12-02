@@ -782,6 +782,11 @@ async def later_spawn(key: str, how: str) -> dict:
     return {"started": True}
 
 
+async def later_stream(key: str, ctx: Context) -> dict:
+    """As later_spawn(key, "coroutine"), streamed (it declares a Context)."""
+    return await later_spawn(key, "coroutine")
+
+
 async def later_task(key: str) -> dict:
     """An in-process task tool that runs _later(key)."""
     await _later(key)
@@ -1190,6 +1195,7 @@ def parent():
     views["relay"] = make_view(rmcp)
     lmcp = MCP("later", "1")
     lmcp.tool(later_spawn)
+    lmcp.tool(later_stream)
     lmcp.tool(later_task, task=True)
     lmcp.tool(ident_sync)
     views["later"] = make_view(lmcp, login_required=True, tasks=MemoryTaskStore())
@@ -1513,10 +1519,11 @@ def parent():
             r = call(caller(k, "plain"), "relay_async", {"target": "own"}, path="/x/relay")
             check(f"[{k}] a handler driving its own view's server in process: the same caller",
                   r.sc, {"status": 200, "who": {"sub": pk}})
-        # A streamed call's request lasts until its stream ends: under ASGI,
-        # after the view has returned. Its handler calls in process only once
-        # the test has the response object (the view has returned), and is
-        # still the request's caller then.
+        # Found by the fifth review (after 0.5.2): a streamed call's caller
+        # lasted until its body ended under ASGI, so a body never read left
+        # it open for good. It now ends when the view returns, while the body
+        # is still being read: the handler calls in process only once the
+        # test has the response object, and is anonymous then.
         hdrs, raw = envelope("tools/call", {"name": "relay_stream",
                                             "arguments": {"target": "own"}}, progress="p1")
         c = caller("ASGI", "plain")
@@ -1533,8 +1540,8 @@ def parent():
             STREAM_GATE.set()
         r = Reply(resp.status_code, {k.lower(): v for k, v in resp.items()}, data)
         check("[ASGI] a streamed call's handler driving its own server after the view "
-              "returned, while the stream is open: the same caller", (bool(r.frames), r.sc),
-              (True, {"status": 200, "who": {"sub": pk}}))
+              "returned, while the stream is open: anonymous", (bool(r.frames), r.sc),
+              (True, {"status": 200, "who": None}))
     section("section 7: a server reads only the requests it answers", other_servers)
 
     def outlived():
@@ -1574,6 +1581,30 @@ def parent():
                 LATER_GATE.set()
                 if loop is not None:
                     loop.close()
+        # Found by the fifth review (after 0.5.2): under ASGI a streamed
+        # call's caller closed only when its body ended, so a body never read
+        # (a disconnect, a middleware replacing the response) left it open
+        # and work the handler started was served as the stale user. Under
+        # WSGI the view reads the stream whole before it returns.
+        loop = ServerLoop()
+        try:
+            c = Caller("ASGI", U["plain"], loop=loop)
+            LATER_GATE.clear()
+            key = "ASGI-unread-stream"
+            LATER_DONE[key] = threading.Event()
+            hdrs, raw = envelope("tools/call", {"name": "later_stream",
+                                                "arguments": {"key": key}}, progress="u1")
+            resp = c._run(c.c.generic("POST", "/x/later", data=raw,
+                                      content_type="application/json", headers=hdrs))
+            check("[ASGI] a streamed call by a logged-in caller, its body never read",
+                  (resp.status_code, resp.streaming), (200, True))
+            LATER_GATE.set()
+            LATER_DONE[key].wait(60)
+            check("[ASGI]   a coroutine its handler started that calls its own login_required "
+                  "server in process: anonymous, 401", LATER.get(key), want)
+        finally:
+            LATER_GATE.set()
+            loop.close()
     section("section 7: work that outlives its request is not its caller", outlived)
 
     def wsgi_timeout():

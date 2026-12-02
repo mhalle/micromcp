@@ -121,10 +121,13 @@ warning logged on `micromcp.django` (once per process): every such user
 would share one `sub`, and so one another's tasks.
 `get_user` in a queue worker does not recheck it (below). The app
 never calls `django.contrib.auth.authenticate()`, so `user_login_failed` is
-not sent for every anonymous request. Bearer tokens belong in middleware
-(django-oauth-toolkit's `OAuth2TokenMiddleware` sets `request.user`; see
-[Logging in with OAuth](#logging-in-with-oauth-django-oauth-toolkit)) or in
-`AUTHENTICATE`:
+not sent for every anonymous request. Bearer tokens belong in
+`AUTHENTICATE`. For an OAuth access token it must check the scope and that
+the token was issued for this server (its RFC 8707 `resource`), as step 5
+of [Logging in with OAuth](#logging-in-with-oauth-django-oauth-toolkit)
+does; a token middleware such as django-oauth-toolkit's
+`OAuth2TokenMiddleware` checks neither. A project's own tokens are looked
+up directly:
 
 ```python
 # reports/tokens.py
@@ -187,23 +190,25 @@ An MCP client signs a user in with OAuth. With django-oauth-toolkit as the
 project's own authorization server, the user signs in on the project's
 Django login page, in a browser, once, when the client first connects; the
 client then sends a bearer token with every request, and the app sees the
-token's user as the caller, exactly as for a session. The live suite
-`tests/live/django_app.py` runs this with the official `mcp` SDK as the
-client, under gunicorn and under uvicorn; its project,
-`tests/live/django_app_site/`, is the example below. It needs
+token's user as the caller, exactly as for a session. It needs
 django-oauth-toolkit 3.4 or later (verified with 3.4.0 and 3.4.1).
+`tests/test_django_oauth.py` runs the code of step 5, read from this page,
+under both of Django's handlers. The live suite `tests/live/django_app.py`
+runs the sign-in with the official `mcp` SDK as the client, under gunicorn
+and under uvicorn; its project, `tests/live/django_app_site/`, predates
+step 5 (see "The test site's differences" below).
 
-**Which tokens are accepted.** Steps 1 to 5 alone accept any valid access
-token the authorization server issued, whatever its scope and whichever
-client it was issued to: a token with scope `read` for an unrelated API
-client, or with no scope at all, is a caller, although the server advertises
-`scopes_supported: ["mcp"]`. Step 6 limits callers to tokens with the `mcp`
-scope; add it. Tokens are bound to this server by audience only in part:
-django-oauth-toolkit records the RFC 8707 `resource` a client asks for (MCP
-clients send it) and refuses a token restricted to another resource, but a
-token issued without one is valid for every resource. Run one authorization
-server per trust domain, and do not let it issue `mcp`-scoped tokens to
-clients you would not let call the server.
+**Not secure without step 5.** A login session alone gives an MCP client no
+way to sign in, and django-oauth-toolkit's own token check (its
+`OAuth2TokenMiddleware` and `OAuth2Backend`, or a bare `verify_request`)
+does not meet the MCP authorization requirements: with it, any valid access
+token of the authorization server is a caller, whatever its scope,
+whichever client it was issued to, and whether or not it was issued for
+this server. django-oauth-toolkit checks a token's RFC 8707 `resource` only
+when the token has one, and then by URL prefix against the request's URL,
+so a token issued with no resource, or for `https://<site>/`, passes. Step
+5 is what refuses those tokens; without it, and without that middleware and
+backend, no token is a caller at all.
 
 A project adds, in this order:
 
@@ -223,10 +228,8 @@ INSTALLED_APPS = [
 ]
 ```
 
-and `python manage.py migrate`.
-
-**2. The token middleware**, after `AuthenticationMiddleware`, and its
-authentication backend beside the password one:
+and `python manage.py migrate`. The middleware and the authentication
+backends stay Django's own, with no token middleware and no token backend:
 
 ```python
 MIDDLEWARE = [
@@ -234,17 +237,21 @@ MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "oauth2_provider.middleware.OAuth2TokenMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 AUTHENTICATION_BACKENDS = [
-    "oauth2_provider.backends.OAuth2Backend",       # bearer tokens
     "django.contrib.auth.backends.ModelBackend",    # the login page's passwords
 ]
 ```
 
-**3. The authorization server's settings:**
+Do not add django-oauth-toolkit's `OAuth2TokenMiddleware` or
+`oauth2_provider.backends.OAuth2Backend`. That backend signs in whoever
+sends a valid bearer token, of any scope, so Django's login form turns any
+token into a session cookie, and the session keeps working after the token
+expires or is revoked. Step 5 checks the token on the MCP endpoint instead.
+
+**2. The authorization server's settings:**
 
 ```python
 OAUTH2_PROVIDER = {
@@ -272,7 +279,7 @@ OAUTH2_PROVIDER = {
 }
 ```
 
-**4. The URLs:** the MCP endpoint, the authorization server under `o/` (its
+**3. The URLs:** the MCP endpoint, the authorization server under `o/` (its
 issuer is then `https://<site>/o`), its RFC 8414 document at the root path
 clients look at first, and Django's login views:
 
@@ -295,8 +302,9 @@ site's is `reports/templates/registration/login.html`, a plain form with
 `{% csrf_token %}`, `{{ form.as_p }}`, and the `next` field). The consent
 page is django-oauth-toolkit's own.
 
-**5. The MCP server's settings:** a login is required, and the 401 points
-clients at the authorization server through the RFC 9728 document:
+**4. The MCP server's settings:** a login is required, the 401 points
+clients at the authorization server through the RFC 9728 document, and the
+callable of step 5 decides who the caller is:
 
 ```python
 BASE_URL = "https://mcp.example.com"          # the site's public origin
@@ -312,15 +320,19 @@ MICROMCP = {
             "bearer_methods_supported": ["header"],
         },
     },
+    "AUTHENTICATE": "reports.auth.mcp_token_user",
 }
 ```
 
-**6. Only tokens with the `mcp` scope.** An `AUTHENTICATE` callable
-validates the bearer token itself, requiring the scope, and leaves a
-request without a token to the session:
+**5. The token check.** The `AUTHENTICATE` callable validates the bearer
+token itself. It accepts a token only when it carries the `mcp` scope and
+was issued for this server and no other: its RFC 8707 `resource` list is
+the `resource` of step 4 and nothing else. A request with no `Authorization`
+header is left to the session:
 
 ```python
 # reports/auth.py
+from django.conf import settings
 from oauth2_provider.oauth2_backends import get_oauthlib_core
 from oauth2_provider.utils import parse_bearer_token
 
@@ -330,33 +342,54 @@ SCOPE = "mcp"
 
 
 def mcp_token_user(request):
-    """A bearer token's user, only when the token carries the mcp scope;
-    without a token, the session's user. Sync: the app runs it on a thread,
-    where it may query."""
-    if not parse_bearer_token(request.headers.get("Authorization", "")):
+    """A bearer token's user, only for a token with the mcp scope that was
+    issued for this server; without an Authorization header, the session's
+    user. Sync: the app runs it on a thread, where it may query."""
+    if "Authorization" not in request.headers:
         return request.user                     # a browser session, or anonymous
-    valid, r = get_oauthlib_core().verify_request(request, scopes=[SCOPE])
+    if not parse_bearer_token(request.headers["Authorization"]):
+        raise Unauthorized.invalid()            # not one well-formed Bearer token
+    try:
+        valid, r = get_oauthlib_core().verify_request(request, scopes=[SCOPE])
+    except ValueError:                          # a malformed query string
+        raise Unauthorized.invalid() from None
     if valid:
+        # A list of URIs (django-oauth-toolkit 3.4), empty when the client
+        # asked for none. A token also issued for another server is one
+        # that server holds, and could replay here.
+        resource = settings.MICROMCP["SERVER"]["resource_metadata"]["resource"]
+        if r.access_token.resource != [resource]:
+            raise Unauthorized.invalid("The access token was not issued for this server")
         return r.user
     if (getattr(r, "oauth2_error", None) or {}).get("error") == "insufficient_scope":
         raise Unauthorized.insufficient_scope(SCOPE)    # 403, naming the scope
-    raise Unauthorized()                        # invalid, expired, revoked: 401
+    raise Unauthorized.invalid()                # unknown, expired, revoked: 401
 ```
 
-```python
-MICROMCP = {
-    ...,
-    "AUTHENTICATE": "reports.auth.mcp_token_user",
-}
-```
+The answers:
 
-A token without the scope is answered `403` with
-`WWW-Authenticate: Bearer ..., scope="mcp", error="insufficient_scope"`, so
-the client can ask for it. A token, valid or not, takes precedence over a
-session cookie on the same request. The middleware of step 2 is then not
-needed for the MCP endpoint; keep it if other views take bearer tokens.
-(Checked against django-oauth-toolkit 3.4.1 under both of Django's
-handlers; the live suite runs steps 1 to 5 only.)
+- a token with the scope, issued for this server: its user is the caller;
+- a token without the scope: `403` with
+  `WWW-Authenticate: Bearer ..., scope="mcp", error="insufficient_scope"`,
+  so the client can ask for it;
+- a token issued for another server, for this server and another, for the
+  site root, or with no resource; an unknown, expired or revoked token; an
+  `Authorization` header that is not one well-formed Bearer token
+  (`Basic ...`, `Bearer a b`, an empty one): `401` with
+  `error="invalid_token"`;
+- a header, valid or not, takes precedence over a session cookie on the same
+  request: a bad token is never answered as the session's user.
+
+A client that does not send the RFC 8707 `resource` parameter when it asks
+for a token gets a token with no resource, and is refused. The MCP
+authorization spec requires clients to send it, and the `mcp` SDK does;
+this has not been checked against every client.
+
+Not covered here: which scopes a client that asks for none receives
+(`DEFAULT_SCOPES`) and who may register (open dynamic registration), redirect
+URI rules for registration, token lifetimes, running behind a proxy that
+terminates TLS (`SECURE_PROXY_SSL_HEADER`), and per-tool scopes (a holder of
+an `mcp` token may call every tool its user may).
 
 **What happens.** A client with no token is answered `401` with
 `WWW-Authenticate: Bearer resource_metadata="https://<site>/.well-known/oauth-protected-resource/mcp"`.
@@ -378,19 +411,19 @@ client exchanges the code for a token and a refresh token. From then on:
   the client refreshes it without the user, and the replaced token is
   refused (`401`); a refresh token used a second time is refused and revokes
   the token issued from it;
-- a revoked or garbage token is `401` with the same challenge; the `mcp` SDK
-  then signs the user in again (it does not try its refresh token after a
-  `401`). Without step 6 that holds only for a request with no session: when
-  the request also carries a valid session cookie, django-oauth-toolkit's
-  middleware leaves the session's user in place, and that user is the
-  caller.
+- a revoked or garbage token is `401` with the same challenge, also when the
+  request carries a session cookie; the `mcp` SDK then signs the user in
+  again (it does not try its refresh token after a `401`).
 
 A browser signed in to the site also counts as the user for a request
 without an `Origin` header; the same session cookie on a cross-origin
 request is refused with `403` (see Deployment, CSRF and origins).
 
 **The test site's differences.** `tests/live/django_app_site/mcpsite/settings.py`
-is these settings, read from the environment (`DJANGO_SECRET_KEY`,
+predates step 5: it installs `OAuth2TokenMiddleware` and `OAuth2Backend`
+(step 1 says why a project should not) and sets no `AUTHENTICATE`, so it
+accepts any valid token of its own authorization server. Otherwise it is
+these settings, read from the environment (`DJANGO_SECRET_KEY`,
 `DJANGO_DB_PATH`, and `SITE_BASE_URL` for `BASE_URL`), plus a few lines
 marked LOOPBACK TEST that apply only when `SITE_BASE_URL` is plain http on a
 loopback address. None of them belongs in a production site, which serves
@@ -430,7 +463,8 @@ Beyond the suite, a Claude.ai connector was checked once by hand, on
 2026-11-30, against the test site deployed with
 `examples/django_app_modal.py`: sign-in through the site's login and consent
 pages, tools as the signed-in user, and task tools completing in the queue
-worker.
+worker. That site had no step 5; Claude.ai has not been checked against it
+(whether it sends `resource` decides whether it can connect).
 
 `manage.py check --deploy` on the test site reports no `micromcp` message.
 Among its warnings (the others are Django's https settings, which the
@@ -563,9 +597,11 @@ first request fail the same way.
   other way is a handler of another view, calling this server in process:
   the request that view is answering, its rules, and its user are not lent
   to this server. (The same server called again from its own handler is the
-  same request's caller while that request is being answered. Work the
+  same request's caller until the view returns. Under ASGI a streamed
+  call's view returns before its body is sent, so a streamed handler that
+  calls the server in process after that point is anonymous, as is work the
   request leaves running after it (an in-process task, a coroutine or a
-  thread it started) is anonymous when it calls the server in process.)
+  thread it started).)
 - **WSGI or ASGI.** One view serves both. Under WSGI (gunicorn, uWSGI)
   Django runs the async view on a loop that lasts one request, and a
   `Context` tool's progress arrives in one buffered response at the end.

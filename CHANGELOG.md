@@ -7,6 +7,26 @@ Django app and the argument checker (several rounds of independent reviewers,
 each finding reproduced before it was fixed).
 
 ### Django
+- **Security, in the guide:** the django-oauth-toolkit recipe in
+  `docs/django.md`, "Logging in with OAuth", is corrected. Projects that
+  followed it should update:
+  - Remove `oauth2_provider.middleware.OAuth2TokenMiddleware` and
+    `oauth2_provider.backends.OAuth2Backend`. With that backend, Django's
+    login form turned any valid bearer token, of any scope, into a session
+    that outlived the token.
+  - The `AUTHENTICATE` callable now requires the token's RFC 8707 `resource`
+    to be `resource_metadata["resource"]` and nothing else. Tokens issued
+    with no resource, or for the site root, were accepted. A client that
+    does not send `resource` is now refused, and so is a token issued for
+    this server and another.
+  - The callable answers `error="invalid_token"` for an unknown, expired or
+    malformed token, where it gave a bare `401` or fell back to the session
+    cookie, and `401` where a malformed query string gave `500`.
+
+  `tests/test_django_oauth.py` (default suite) runs the recipe, read from
+  the page, against django-oauth-toolkit in process under WSGI and ASGI;
+  django-oauth-toolkit joins the `test` dependency group. What the recipe
+  does not cover is listed in `docs/design/hardening.md`.
 - **Behavior change: an inactive user is not a caller.** A user with
   `is_active` false, resolved from a token issued before the account was
   disabled or returned by `AUTHENTICATE`, was a caller: it passed
@@ -38,10 +58,16 @@ each finding reproduced before it was fixed).
   handlers or in-process tasks) does not lend it its request, rules or
   user: that server sees an anonymous caller, and answers `401` when its
   view requires login. A server mounted outside its view behaves the same.
-  So does work a request leaves running after it ends (an in-process task,
-  a coroutine or thread carrying its context) calling the request's own
-  server in process: it was served as the request's user, from that
-  request's stale user object (a user deactivated since still passed).
+  The request's own server, called again in process from its handler, is
+  that request's caller until the view returns (0.5.2 answered such a call
+  as anonymous). Work that outlives the view (an in-process task, a
+  coroutine or thread carrying its context) is anonymous when it calls that
+  server, as in 0.5.2. Under ASGI a streamed call's view returns once its
+  response has started, while the handler is still running: an in-process
+  call the handler makes after that point is anonymous, so which one it
+  gets depends on when it calls. A streamed body may never be read (a
+  disconnect, a middleware replacing the response), so the caller cannot
+  last as long as the body.
 - **Behavior change:** a user whose `pk` is None (an `AUTHENTICATE`
   returning an unsaved `User(...)`) is anonymous, with a warning on
   `micromcp.django` (once per process, so clients cannot flood the log).
@@ -110,12 +136,16 @@ each finding reproduced before it was fixed).
   check on the event loop (a body under `offload_bytes`) gets 50,000 visits;
   over that it is run again from the start on the worker pool, so a small
   body can now be answered `503` "server busy" when the pool is full.
-  Argument conversion follows the same rule, and runs on the pool whenever
-  the check did, answering `503` when the pool is full (it ran on the event
-  loop for every body in 0.5.2); an output check over the inline budget
-  waits for a worker thread instead (the handler has already run). The verdict
-  never depends on the order; which failure is reported can differ from
-  0.5.2's.
+  Argument conversion runs on the pool whenever the check did, and when it
+  may check a `Union` member's schema to choose it, answering `503` when
+  the pool is full (it ran on the event loop for every body in 0.5.2); an
+  output check over the inline budget
+  waits for a worker thread instead (the handler has already run). The
+  budget does not count a `pattern` match, `enum`/`const`/`uniqueItems`
+  comparisons or pydantic's validation, and these hold the interpreter lock
+  on a worker thread too: the pool does not keep them off the event loop.
+  The verdict never depends on the order; which failure is reported can
+  differ from 0.5.2's.
 - **Behavior change:** a value nested more than 64 levels deep is refused,
   "nested too deeply", wherever the check meets it, including inside an
   array with `uniqueItems`, an `enum` or a `const` (0.5.2 compared those
@@ -183,7 +213,9 @@ each finding reproduced before it was fixed).
   `Gt`/`Ge`/`Lt`/`Le`, `Interval`, `MultipleOf`, `MinLen`/`MaxLen`/`Len`,
   `StringConstraints`) on a parameter, a dataclass or TypedDict field, and
   through `Optional`, `Union`, `list`, `tuple`, `dict`, `NewType` and `type`
-  aliases, are published as JSON Schema keywords and enforced by the check;
+  aliases, and subclasses of these and an annotated-types `GroupedMetadata`
+  (by what it yields), are published as JSON Schema keywords and enforced
+  by the check;
   0.5.2 dropped them silently, so values they forbid are now refused, in
   input and in derived output schemas. `Strict...` types and `FiniteFloat`
   are accepted with no effect. A `Field()`'s `description` and `title`, and
@@ -191,8 +223,9 @@ each finding reproduced before it was fixed).
   Schema cannot say (validators, `Predicate`, `Timezone`, `UUID4`,
   `FilePath` and the other path types, `Json[...]`, `Base64Str`,
   `WithJsonSchema`, `PlainSerializer`, `strip_whitespace`, `max_digits`, a
-  length on a dict, or metadata from those packages this library does not
-  know) is a `TypeError` at registration naming the parameter (and field)
+  length on a dict or on `bytes`, or metadata whose class is or derives from
+  one of those packages' that this library does not know) is a `TypeError`
+  at registration naming the parameter (and field)
   and the `Annotated[]` form: in 0.5.2 such a tool registered and the
   metadata was dropped.
 - Prompt and resource-template arguments are coerced through `Annotated[]`:
@@ -211,9 +244,10 @@ each finding reproduced before it was fixed).
   `TypeError` at registration. A callable object that forwards `**kwargs`
   to a partial it holds is not covered.
 - **Behavior change:** `Server(timeout=)` must be None or a finite number of
-  seconds, 0 or more (0: no limit); anything else (`"x"`, `-1`, `True`) is a
-  `ValueError` at construction. It made every request under the WSGI
-  handler a 500.
+  seconds, 0 or more (0: no limit); `"x"`, `-1`, `True`, infinity and NaN
+  are a `ValueError` at construction. They made every request under the WSGI
+  handler a 500. A finite value above `threading.TIMEOUT_MAX` (about 292
+  years) is still accepted, and still does.
 - Derived schemas: a TypedDict or dataclass that refers to itself is
   published once in `$defs` (registration raised `RecursionError`), and so
   is one used in more than one place in a schema (each use was expanded
@@ -244,6 +278,25 @@ each finding reproduced before it was fixed).
 - **Behavior change:** a guard that returns a generator (written with
   `yield`, sync or async) denies: a generator is truthy, and it allowed
   everyone.
+- Argument conversion that may check a `Union` member's schema to choose it
+  starts on the worker pool. Started on the event loop, it could go over the
+  inline budget partway through and be run again from the start on the
+  pool, so a dataclass's `__post_init__`, a constructor or a pydantic
+  validator that had already run ran a second time (3,208 calls for 2,192
+  values). Such a call can now be answered `503` when the pool is full.
+- `Annotated[]` metadata whose class derives from one of pydantic's or
+  annotated-types' (SQLModel's `Field()` returns a `FieldInfo` subclass, or
+  a subclass of `Gt`), and a `GroupedMetadata` of the user's own, was
+  dropped silently: published as nothing and not enforced. It is now
+  applied as the class it derives from, a `GroupedMetadata` by what it
+  yields. **Behavior change:** one that derives from a class this library
+  does not know (`annotated_types.BaseMetadata`, `Predicate`) is a
+  `TypeError` at registration, as that class itself is.
+- **Behavior change:** a length on `bytes` (`conbytes(max_length=...)`,
+  `Annotated[bytes, MaxLen(...)]`, `Field(min_length=...)`) is a
+  `TypeError` at registration. It was published as the JSON string's
+  `maxLength` and counted characters, while the handler gets the string's
+  UTF-8 bytes: `"é"` passed `max_length=1` as `b"\xc3\xa9"`.
 
 
 ## 0.5.2 — 2026-11-30

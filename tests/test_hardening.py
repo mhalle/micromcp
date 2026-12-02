@@ -1775,6 +1775,25 @@ class Pair(typing.TypedDict):
     more: typing.Optional["Pair"]
 
 
+INITS = {"leaf": 0, "tree": 0}
+
+
+@dataclasses.dataclass
+class Leaf:
+    v: int
+
+    def __post_init__(self):
+        INITS["leaf"] += 1
+
+
+@dataclasses.dataclass
+class Tree:
+    kids: list[typing.Union["Tree", Leaf]]
+
+    def __post_init__(self):
+        INITS["tree"] += 1
+
+
 class _Asgi:
     """An ASGIServer driven in process, on one long-lived loop."""
 
@@ -1961,6 +1980,13 @@ def checker_work(pydantic):
     m.tool(take, name="costly", input_schema=costly)
     m.tool(take, name="cheap", input_schema={"type": "object",
                                              "properties": {"xs": {"type": "array"}}})
+
+    # A conversion that may choose a Union member starts on the pool; the
+    # return annotation is no argument, and counting it sent every call of a
+    # tool returning a Union to the pool (found by the review of that fix).
+    async def either(x: int) -> typing.Union[Leaf, Tree]:
+        return Leaf(x)
+    m.tool(either)
     xs = [0] * (g["INLINE_WORK"] // 30 + 100)     # over INLINE_WORK, a few kB
     for T, go in _transports(m, whole=True, workers=1):
         check(T + " a small body over the inline budget is checked on the pool: answered",
@@ -1972,8 +1998,11 @@ def checker_work(pydantic):
         started.wait(60)                 # the one worker is taken
         busy = go("costly", {"xs": xs})
         free = go("cheap", {"xs": xs})
+        plain = go("either", {"x": 1})
         gate.set()
         t.join(60)
+        check(T + "   a tool that only returns a Union converts its arguments inline",
+              "result" in plain, True)
         check(T + "   with the pool full it is 'server busy', a cheap one is answered inline",
               (busy.get("error", {}).get("message"), _text(free["result"])),
               ("server busy", {"n": len(xs)}))
@@ -2542,6 +2571,24 @@ def checker_conversion(pydantic):
         check(T + " a large body's arguments are converted off the event loop, a small one's on it",
               where, ["loop", "thread"])
 
+    # Conversion went over the inline budget partway through and was run
+    # again from the start on the pool, so the constructors and validators
+    # that had run ran twice (a1fd805: __post_init__ 3,208 times for 2,192
+    # values). Choosing each Tree-or-Leaf member checks its schema, which
+    # makes this conversion ~97,000 visits against the check's ~17,500: the
+    # check fits INLINE_WORK, the conversion does not.
+    def grow(depth):
+        return {"v": 1} if depth == 0 else {"kids": [grow(depth - 1) for _ in range(3)]}
+    m7 = MCP("twice", "1")
+
+    @m7.tool
+    def plant(first: list[Leaf], t: Tree) -> dict: return {}
+    for T, go in _transports(m7):
+        INITS.update(leaf=0, tree=0)
+        out = _text(go("plant", {"first": [{"v": i} for i in range(5)], "t": grow(7)}))
+        check(T + " a conversion over the inline budget runs each constructor once",
+              (out, INITS), ({}, {"leaf": 5 + 3 ** 7, "tree": (3 ** 7 - 1) // 2}))
+
     # A large enum was scanned per element, and its repr built for a message
     # anyOf threw away: a list of a 1000-code Literal or an int took minutes.
     codes = tuple(f"code-{i:04d}" for i in range(1000))
@@ -2685,6 +2732,23 @@ def checker_annotated(pydantic):
     import annotated_types as at
     from typing import Annotated, NewType, Optional
     from micromcp import _check
+
+    class MyFieldInfo(pydantic.fields.FieldInfo):
+        pass
+
+    class MyGt(at.Gt):
+        pass
+
+    class Between(at.GroupedMetadata):
+        def __init__(self, lo, hi):
+            self.lo, self.hi = lo, hi
+
+        def __iter__(self):
+            yield at.Ge(self.lo)
+            yield at.Le(self.hi)
+
+    class MyRule(at.BaseMetadata):
+        pass
     enforced = [
         ("PositiveInt", pydantic.PositiveInt, 1, 0),
         ("NonNegativeInt", pydantic.NonNegativeInt, 0, -1),
@@ -2712,6 +2776,13 @@ def checker_annotated(pydantic):
         ("dict[str, NonNegativeInt]", dict[str, pydantic.NonNegativeInt], {"a": 0}, {"a": -1}),
         ("NewType over PositiveInt", NewType("Count", pydantic.PositiveInt), 1, 0),
         ("Literal with Ge", Annotated[typing.Literal[1, 2], at.Ge(2)], 2, 1),
+        # Metadata whose own class is not from pydantic or annotated-types
+        # was dropped silently (a1fd805): a FieldInfo subclass (what
+        # SQLModel's Field() returns), a constraint's subclass, and a
+        # GroupedMetadata of the user's own, annotated-types' extension point.
+        ("a FieldInfo subclass", Annotated[int, MyFieldInfo(gt=0)], 1, 0),
+        ("a Gt subclass", Annotated[int, MyGt(0)], 1, 0),
+        ("a GroupedMetadata", Annotated[int, Between(1, 5)], 5, 6),
     ]
     got, want = [], []
     for label, ann, ok, bad in enforced:
@@ -2784,6 +2855,17 @@ def checker_annotated(pydantic):
         ("Field(max_digits=3)", Annotated[float, pydantic.Field(max_digits=3)], "max_digits"),
         ("MinLen on a dict", Annotated[dict, at.MinLen(1)], "MinLen"),
         ("Gt on a str", Annotated[str, at.Gt(0)], "Gt"),
+        # Silently dropped before (a1fd805): metadata of the user's own class
+        # built on one from annotated-types that says nothing known.
+        ("a BaseMetadata subclass", Annotated[int, MyRule()], "MyRule"),
+        # A length on bytes was published as a string's maxLength, counted in
+        # characters (a1fd805): "é" passed MaxLen(1) and the handler got 2 bytes.
+        ("MaxLen on bytes", Annotated[bytes, at.MaxLen(1)], "counts bytes"),
+        ("conbytes(max_length=1)", pydantic.conbytes(max_length=1), "counts bytes"),
+        ("MaxLen on a NewType over bytes",
+         Annotated[typing.NewType("Blob", bytes), at.MaxLen(1)], "counts bytes"),
+        ("Field(min_length=1) on Optional[bytes]",
+         Annotated[Optional[bytes], pydantic.Field(min_length=1)], "counts bytes"),
     ]
     got = []
     for label, ann, name in refused:
