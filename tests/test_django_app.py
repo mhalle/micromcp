@@ -149,6 +149,7 @@ write("mmtest_broken/__init__.py", "")
 write("mmtest_broken/mcp.py", "import mmtest_module_that_does_not_exist  # noqa: F401\n")
 # A middleware module whose import raises a BaseException, not an Exception.
 write("mmtest_exit_mw.py", "raise SystemExit(3)\n")
+write("mmtest_broken_mw.py", "raise RuntimeError('broken')\n")
 write("mmtestsite/__init__.py", "")
 # The project's URLconf: the include, plus whatever this script adds to
 # EXTRA_URLS (the same list object) before the first URL is resolved.
@@ -873,8 +874,10 @@ GUARDS_ADMIT = {"g_login": {"plain", "staff", "super", "perm"}, "g_staff": {"sta
                 # returning a lazy QuerySet raised on the event loop (bool()
                 # ran the query there), and one returning an awaitable was
                 # judged with bool(), so a coroutine admitted everyone. Truth
-                # is now taken on the thread and an awaitable is awaited.
-                "g_qs": {"staff", "super"}, "g_coro": set(),
+                # was taken on the thread and an awaitable awaited; since a
+                # simplification after 0.5.2 a guard must return a bool, and any
+                # other result (QuerySet, awaitable, generator) is refused.
+                "g_qs": set(), "g_coro": set(),
                 # Found by the third review (after 0.5.2): a guard returning
                 # an async generator was truthy and admitted everyone.
                 "g_agen": set(),
@@ -890,6 +893,37 @@ async def deny_async(who) -> bool:
 def staff_by_query(who) -> bool:
     return who is not None and type(who.user).objects.filter(pk=who.user.pk,
                                                              is_staff=True).exists()
+
+
+GUARD_THREADS: list = []
+
+
+def thread_recorder(who) -> bool:
+    GUARD_THREADS.append(threading.current_thread().name)
+    return True
+
+
+class ThreadBackend:
+    """Records the thread `has_perm` runs on, and grants nothing."""
+
+    def authenticate(self, request, **credentials):
+        return None
+
+    def has_perm(self, user_obj, perm, obj=None):
+        GUARD_THREADS.append(threading.current_thread().name)
+        return False
+
+
+class RefusingBackend:
+    """A sync-only authentication backend (no ahas_perm) that refuses every
+    permission by raising PermissionDenied, as Django lets a backend do."""
+
+    def authenticate(self, request, **credentials):
+        return None
+
+    def has_perm(self, user_obj, perm, obj=None):
+        from django.core.exceptions import PermissionDenied
+        raise PermissionDenied
 
 
 def make_users():
@@ -1167,6 +1201,7 @@ def parent():
                         ("g_agen", db_guard(lambda who: _agen_guard_result())),
                         ("g_gen", db_guard(lambda who: (x for x in [True])))):
         mcp.tool(guarded, name=name, guards=[guard])
+    mcp.tool(guarded, name="g_thread", guards=[db_guard(thread_recorder)])
     mcp.resource("mmtest://staff-only", guards=[staff_required])(staff_doc)
     mcp.resource("mmtest://open")(open_doc)
     mcp.prompt(member_prompt, guards=[login_required])
@@ -1466,6 +1501,8 @@ def parent():
                   (r.status, (r.sc or {}).get("who", "missing")), (200, None))
             # Found by the third review (after 0.5.2): only one lazy level was
             # unwrapped, and a lazy object wrapping request.user was a 500.
+            # Refusing it again (a simplification after 0.5.2) broke django-otp,
+            # whose middleware makes request.user exactly that.
             r = call(caller(k, "plain"), "ident_sync", path="/x/lazy2")
             check(f"[{k}] authenticate= a lazy object wrapping request.user: that user",
                   (r.status, (r.sc or {}).get("who")), (200, {"sub": pk}))
@@ -1631,6 +1668,21 @@ def parent():
     section("section 6: the server's timeout under the WSGI handler", wsgi_timeout)
 
     def guards():
+        # Found by review after 0.5.2: the promise that db_guard and
+        # permission_required run on the request's thread (so Django closes
+        # its connection) was untested; thread_sensitive=False passed.
+        main = threading.main_thread().name
+        backends = [f"{__name__}.ThreadBackend", "django.contrib.auth.backends.ModelBackend"]
+        for k in KINDS:
+            GUARD_THREADS.clear()
+            call(caller(k, "plain"), "g_thread")
+            check(f"[{k}] db_guard runs on the request's thread under WSGI, off the loop "
+                  f"under ASGI", bool(GUARD_THREADS) and GUARD_THREADS[-1] == main, k == "WSGI")
+            GUARD_THREADS.clear()
+            with override_settings(AUTHENTICATION_BACKENDS=backends):
+                call(caller(k, "perm"), "g_perm")
+            check(f"[{k}] permission_required too",
+                  bool(GUARD_THREADS) and GUARD_THREADS[-1] == main, k == "WSGI")
         everyone = (None, "plain", "staff", "super", "perm")
         for k in KINDS:
             for who in everyone:
@@ -1660,33 +1712,94 @@ def parent():
 
         async def async_gen_fn(who):
             yield True
-        # Found by the second adversarial review (after 0.5.2): see GUARDS_ADMIT
-        # (g_qs, g_coro). db_guard is for sync functions.
-        check("db_guard(an async def): TypeError at once",
-              kind(raised(lambda: db_guard(async_fn))), "TypeError")
-        # Found by the third review (after 0.5.2), as g_agen.
-        check("db_guard(an async generator function): TypeError at once",
-              kind(raised(lambda: db_guard(async_gen_fn))), "TypeError")
-
-        # Found by the fourth review (after 0.5.2), as g_gen; a partial of
-        # an object with an async __call__ was accepted too.
         def gen_fn(who):
             yield True
 
         class GenCall:
             def __call__(self, who):
                 yield True
+        # db_guard is for sync functions. Found by the second adversarial
+        # review (after 0.5.2), see GUARDS_ADMIT (g_qs, g_coro): an async def;
+        # by the third, as g_agen: an async generator function; by the
+        # fourth, as g_gen: a generator function, and behind a partial.
+        check("db_guard of an async def, an async generator function, a generator "
+              "function, a partial of an async def: TypeError at once",
+              [kind(raised(lambda f=fn: db_guard(f)))
+               for fn in (async_fn, async_gen_fn, gen_fn, functools.partial(async_fn))],
+              ["TypeError"] * 4)
+        # A callable that hides what it returns is made, and refused when it
+        # runs: its result is not a bool, so the guard raises, and so denies.
+        made = db_guard(GenCall())
+        check("db_guard(an object whose __call__ is a generator function): made, then "
+              "refused when it runs", kind(raised(lambda: asyncio.run(made(None)))), "TypeError")
+        # Found by the review of that change (after 0.5.2): `who is not None and ...` gives
+        # None for an anonymous caller, and every such evaluation was logged
+        # as an error. None is a quiet no.
+        with collected("micromcp", logging.WARNING) as logged:
+            got = asyncio.run(db_guard(lambda who: who and True)(None))
+        check("db_guard returning None: no, and nothing logged", (got, logged), (False, []))
 
-        class AsyncCall:
-            async def __call__(self, who):
-                return True
-        for label, fn in (("a generator function", gen_fn),
-                          ("an object whose __call__ is a generator function", GenCall()),
-                          ("functools.partial of an async def", functools.partial(async_fn)),
-                          ("functools.partial of an object with an async __call__",
-                           functools.partial(AsyncCall()))):
-            check(f"db_guard({label}): TypeError at once",
-                  kind(raised(lambda f=fn: db_guard(f))), "TypeError")
+        # Found by the review of the simplification (after 0.5.2): ahas_perms skips a
+        # backend with no ahas_perm, and a user model may have none at all;
+        # has_perms is what decides.
+        class SyncOnlyUser:
+            pk, is_authenticated, is_active = 7, True, True
+
+            def has_perms(self, perms):
+                return perms == ("auth.view_group",)
+        from micromcp.django.auth import UserPrincipal
+        g = permission_required("auth.view_group")
+        check("permission_required asks has_perms (a user with no ahas_perms)",
+              asyncio.run(g(UserPrincipal(SyncOnlyUser()))), True)
+        # Found by the review of that fix (after 0.5.2): the test above could not tell
+        # has_perms from ahas_perms. A sync-only backend that refuses, ahead
+        # of one that grants, refuses; ahas_perms skipped it and allowed.
+        backends = [f"{__name__}.RefusingBackend", "django.contrib.auth.backends.ModelBackend"]
+        g = permission_required("auth.view_group")
+        with override_settings(AUTHENTICATION_BACKENDS=backends):
+            user = get_user_model().objects.get(pk=U["perm"].pk)
+            check("permission_required: a sync-only backend's PermissionDenied refuses",
+                  asyncio.run(g(UserPrincipal(user))), False)
+        # Found by the same review (after 0.5.2): the docs say any non-bool denies; an int
+        # (a .count()) was untested.
+        with collected("micromcp", logging.WARNING):
+            got = raised(lambda: asyncio.run(db_guard(lambda who: 1)(None)))
+        check("db_guard returning an int (a .count()): raises, so denies", kind(got), "TypeError")
+        # And closing a returned coroutine (never awaited) was untested.
+        import gc
+        import warnings
+
+        async def never():
+            return True
+        with warnings.catch_warnings(record=True) as warned, \
+                collected("micromcp", logging.WARNING):
+            warnings.simplefilter("always")
+            raised(lambda: asyncio.run(db_guard(lambda who: never())(None)))
+            gc.collect()
+        check("db_guard returning a coroutine closes it: no 'never awaited' warning",
+              [str(w.message) for w in warned if issubclass(w.category, RuntimeWarning)], [])
+        # And the lazy-object depth limit was untested.
+        from micromcp.django.views import _concrete
+        # Found by review after 0.5.2: with no AUTHENTICATE, a request.user
+        # already read (django-otp's lazy object around AuthenticationMiddleware's)
+        # gave a lazy object as the caller's user.
+        from micromcp.django.views import _request_user
+
+        class Req:
+            pass
+        req = Req()
+        req.user = SimpleLazyObject(lambda: SimpleLazyObject(lambda: U["plain"]))
+        req.user._setup()
+        check("a request.user already read, wrapping a lazy user: the user itself",
+              type(asyncio.run(_request_user(req))) is get_user_model(), True)
+        deep = target = object()
+        for _ in range(8):                      # the 8 levels the CHANGELOG promises
+            deep = SimpleLazyObject(lambda d=deep: d)
+        check("8 nested lazy objects resolve",
+              asyncio.run(_concrete(deep)) is target, True)
+        check("  and 9: TypeError",
+              kind(raised(lambda: asyncio.run(_concrete(SimpleLazyObject(lambda: deep))))),
+              "TypeError")
         g = permission_required("auth.view_group")
         check("permission_required(...) is an async guard",
               inspect.iscoroutinefunction(g)
@@ -2254,28 +2367,26 @@ def case_e003_short():
     import micromcp.django as app
     app.jobs.tool(app.mcp)(job_where)
     msgs = micromcp_checks()
-    check("E003: a jobs tool, no JOBS secret, a short SECRET_KEY", check_ids(msgs),
-          ["micromcp.E003"])
-    if not isinstance(msgs, Exception) and msgs:
-        check("  an error", msgs[0].level >= ERROR, True)
-    # Found by the third review (after 0.5.2): a SECRET_KEY UTF-8 cannot
-    # encode made the check itself raise UnicodeEncodeError.
-    with override_settings(SECRET_KEY="\udcff" * 40):
-        msgs = micromcp_checks()
-    check("E003: a SECRET_KEY UTF-8 cannot encode (a lone surrogate), not a crash",
-          check_ids(msgs), ["micromcp.E003"])
-    if not isinstance(msgs, Exception) and msgs:
-        check("  saying it cannot be used", "cannot" in msgs[0].msg, True)
-    # Found by the fourth review (after 0.5.2): an empty SECRET_KEY (which
-    # Django raises on reading) made the check raise, and an int passed it
-    # (bytes(n) is n zero bytes). The jobs check is called alone: Django's
-    # own checks read these settings too.
+    check("E003: a jobs tool, no JOBS secret, a short SECRET_KEY: an error saying so",
+          [(m.id, m.level >= ERROR, "cannot sign" in m.msg) for m in msgs]
+          if not isinstance(msgs, Exception) else msgs, [("micromcp.E003", True, True)])
+    # Each SECRET_KEY the signer refuses, through the jobs check alone
+    # (Django's own checks read these settings too). Found by the third
+    # review (after 0.5.2): a key UTF-8 cannot encode made the check raise.
+    # By the fourth: an empty key (Django raises on reading it) made it
+    # raise, and an int passed (bytes(n) is n zero bytes). By the review of
+    # the simplification: any object exposing 32 bytes passed, and a
+    # memoryview (docs/design/hardening.md). The check asks the signer's own
+    # rule (micromcp.tasks), so it accepts exactly the keys that sign.
     from micromcp.django import checks as app_checks
-    for label, key, word in (("empty", "", "empty"), ("an int", 10 ** 6, "cannot")):
+    import array
+    for label, key in (("a lone surrogate", "\udcff" * 40), ("empty", ""), ("an int", 10 ** 6),
+                       ("an array of 32 bytes", array.array("i", [1] * 8)),
+                       ("a memoryview of 40 bytes", memoryview(b"x" * 40))):
         with override_settings(SECRET_KEY=key):
             got = app_checks.check_job_secret()
         check(f"E003: a SECRET_KEY that is {label}, not a crash",
-              [(m.id, word in m.msg) for m in got], [("micromcp.E003", True)])
+              [(m.id, "cannot sign" in m.msg) for m in got], [("micromcp.E003", True)])
 
 
 def case_e003_secret():
@@ -2306,12 +2417,23 @@ def case_e004():
     if not isinstance(msgs, Exception) and msgs:
         check("  an error", msgs[0].level >= ERROR, True)
     # Found by the third review (after 0.5.2): a MIDDLEWARE entry that is not
-    # a str (AttributeError) or whose module raises SystemExit on import
-    # escaped the check. Each is now an entry it could not examine: W003.
+    # a str (AttributeError) escaped the check; it is an entry it could not
+    # examine: W003. A module that raises SystemExit on import is not caught
+    # (a simplification after 0.5.2): Django's own import of it exits the same way.
     from micromcp.django import checks as app_checks
+    with override_settings(MIDDLEWARE=[*MW_NOAUTH, "mmtest_exit_mw.Middleware"]):
+        got = None
+        try:
+            app_checks.check_login_possible()
+        except SystemExit:
+            got = "SystemExit"
+    check("a middleware module that exits on import: SystemExit, as Django's own import",
+          got, "SystemExit")
+    # Found by review after 0.5.2: with the SystemExit case gone, nothing
+    # covered a module raising anything else on import (except ImportError).
     for label, entry, named in (("an entry that is not a str", 42, "42"),
-                                ("a module that raises SystemExit on import",
-                                 "mmtest_exit_mw.Middleware", "mmtest_exit_mw")):
+                                ("a module that raises RuntimeError on import",
+                                 "mmtest_broken_mw.Middleware", "mmtest_broken_mw")):
         with override_settings(MIDDLEWARE=[*MW_NOAUTH, entry]):
             try:
                 got = app_checks.check_login_possible()

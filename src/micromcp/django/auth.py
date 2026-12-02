@@ -6,7 +6,6 @@ process reads `who.user`, and a queued job gets `{"sub": ...}` alone."""
 
 from __future__ import annotations
 
-import functools
 import inspect
 import logging
 from collections.abc import Mapping
@@ -108,18 +107,6 @@ def superuser_required(who) -> bool:
     return user is not None and bool(getattr(user, "is_superuser", False))
 
 
-def _not_sync_fn(fn) -> bool:
-    # An `async def` function, an async generator function, a generator
-    # function, or an object whose `__call__` is one (the inspect predicates
-    # miss the latter), through any functools.partial around it.
-    while isinstance(fn, functools.partial):
-        fn = fn.func
-    call = getattr(fn, "__call__", None)  # noqa: B004
-    return any(pred(f) for f in (fn, call)
-               for pred in (inspect.iscoroutinefunction, inspect.isasyncgenfunction,
-                            inspect.isgeneratorfunction))
-
-
 def db_guard(fn):
     """A sync guard that queries the database, as a guard the server can
     run: `db_guard(lambda who: who is not None
@@ -128,55 +115,54 @@ def db_guard(fn):
     guard raises, and so denies everyone); this runs `fn` through
     `sync_to_async`, as Django runs sync code for an async view. A guard
     that reads attributes only does not need it, and an `async def` guard
-    with the async ORM is the other way to write one.
+    is the other way to write one.
+
+    `fn` returns a bool, or None for no (`who is not None and ...` gives
+    None for an anonymous caller). Anything else (a QuerySet, a coroutine,
+    a generator) is refused when the guard runs: it raises, so it denies,
+    and the server logs it.
 
     It relies on Django's request handling for connection hygiene: under
     the app's view, `fn` runs on the request's own thread, whose connection
     Django closes when the request ends. On a server driven outside a Django
     view (`get_server()` or a view's `.server` mounted as a raw ASGI app),
-    `fn` runs on asgiref's one shared thread and its connection is never
-    closed: use an `async def` guard with the async ORM there."""
-    if not callable(fn) or _not_sync_fn(fn):
+    `fn` runs on asgiref's one shared thread and nothing closes its
+    connection. The async ORM runs there too (it is `sync_to_async` with
+    the same default), so an `async def` guard does not avoid it: serve the
+    server through the app's view."""
+    if not callable(fn) or any(pred(fn) for pred in (
+            inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction)):
         raise TypeError("db_guard takes a sync guard: (who) -> bool; an async guard needs "
                         "no wrapper, and a generator is not a guard")
-    name = getattr(fn, "__name__", "guard")
+    name = f"db_guard({getattr(fn, '__name__', 'guard')})"
 
     def judged(who):
-        # Truth is taken here, on the thread: a lazy QuerySet queries when
-        # asked. An awaitable or an async generator goes back as it is; it is
-        # truthy, and judging it here would allow everyone.
         out = fn(who)
-        if inspect.isgenerator(out):
-            # Found by the fourth review (after 0.5.2): a generator was truthy
-            # and allowed everyone. As an async generator below: closed, and
-            # the guard raises (so denies, and the server logs it).
-            out.close()
-            raise TypeError(f"db_guard({name}) returned a generator, not a bool")
-        return out if inspect.isawaitable(out) or inspect.isasyncgen(out) else bool(out)
+        if out is None:
+            return False
+        if type(out) is not bool:
+            if inspect.iscoroutine(out):
+                out.close()                     # it will never be awaited
+            kind = type(out)
+            raise TypeError(f"{name} returned {kind.__module__}.{kind.__qualname__}, "
+                            f"not a bool")
+        return out
 
     async def guard(who) -> bool:
         from asgiref.sync import sync_to_async
-        out = await sync_to_async(judged, thread_sensitive=True)(who)
-        if inspect.isasyncgen(out):
-            # Found by the third review (after 0.5.2): an async generator
-            # (a guard written `async def ...: yield`) was truthy and allowed
-            # everyone. It has no answer to give: the guard raises, and so
-            # denies, and the server logs it.
-            await out.aclose()
-            raise TypeError(f"db_guard({getattr(fn, '__name__', 'guard')}) returned an async "
-                            f"generator, not a bool")
-        if inspect.isawaitable(out):
-            out = await sync_to_async(bool, thread_sensitive=True)(await out)
-        return out
+        return await sync_to_async(judged, thread_sensitive=True)(who)
 
-    guard.__name__ = guard.__qualname__ = f"db_guard({getattr(fn, '__name__', 'guard')})"
+    guard.__name__ = guard.__qualname__ = name
     return guard
 
 
 def permission_required(*perms):
     """Guard factory: the caller is logged in and has every permission named
-    (`"app_label.codename"`), as `user.has_perms` judges it. An async guard,
-    so the permission query runs as Django's async ORM expects."""
+    (`"app_label.codename"`), as `user.has_perms` judges it, run through
+    `sync_to_async`. Not `ahas_perms`: Django's async check skips an
+    authentication backend that has no `ahas_perm`, so a sync-only backend
+    that refuses (raising PermissionDenied) would be passed over; and a
+    custom user model may have no `ahas_perms` at all."""
     if not perms:
         raise TypeError("permission_required needs at least one permission")
     for perm in perms:
@@ -188,10 +174,8 @@ def permission_required(*perms):
         user = _user(who)
         if user is None:
             return False
-        if hasattr(user, "ahas_perms"):
-            return bool(await user.ahas_perms(perms))
         from asgiref.sync import sync_to_async
-        return bool(await sync_to_async(user.has_perms)(perms))
+        return bool(await sync_to_async(user.has_perms, thread_sensitive=True)(perms))
 
     guard.__name__ = guard.__qualname__ = f"permission_required{perms!r}"
     return guard

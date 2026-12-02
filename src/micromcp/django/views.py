@@ -113,8 +113,9 @@ _LAZY_DEPTH = 8
 
 async def _concrete(user):
     """`user`, evaluated while it is a lazy object (an AUTHENTICATE that
-    returns `request.user`, or a lazy object wrapping another): on a thread,
-    since reading it may query. More than `_LAZY_DEPTH` levels is an error."""
+    returns `request.user`, which django-otp's middleware makes a lazy object
+    wrapping AuthenticationMiddleware's): on a thread, since reading it may
+    query. More than `_LAZY_DEPTH` levels is an error."""
     from django.utils.functional import LazyObject, empty
     for _ in range(_LAZY_DEPTH):
         if not isinstance(user, LazyObject):
@@ -169,7 +170,9 @@ async def _request_user(request):
     if user is not None and not lazy:
         return user
     if lazy and user._wrapped is not empty:
-        return user._wrapped
+        # django-otp's lazy object, already read, wraps
+        # AuthenticationMiddleware's: unwrapped like AUTHENTICATE's result.
+        return await _concrete(user._wrapped)
     if "_cached_user" in attrs:
         return attrs["_cached_user"]
     auser = getattr(request, "auser", None)

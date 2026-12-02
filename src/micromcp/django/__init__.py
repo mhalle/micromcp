@@ -15,7 +15,14 @@ low-level layer under it, for a project that wants none of this."""
 
 from __future__ import annotations
 
-from .auth import (
+import django
+
+if django.VERSION < (5, 2):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured(
+        f"micromcp.django needs Django 5.2 or later; this is Django {django.get_version()}")
+
+from .auth import (  # noqa: E402 - after the version check, which names the fix
     aget_user, db_guard, get_user, login_required, permission_required, staff_required,
     superuser_required,
 )

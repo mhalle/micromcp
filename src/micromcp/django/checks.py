@@ -81,33 +81,23 @@ def check_job_secret(app_configs=None, **kwargs):
         return []
     from django.conf import settings as django_settings
     from django.core.exceptions import ImproperlyConfigured
+
+    from micromcp.tasks import _tokens_secret     # what signs the task IDs
     try:
         key = django_settings.SECRET_KEY
-    except (ImproperlyConfigured, AttributeError):
-        # Found by the fourth review (after 0.5.2): Django raises on reading
-        # an empty or missing SECRET_KEY, and the check raised with it.
-        key = None
-    size = None
-    if isinstance(key, str):
-        try:
-            size = len(key.encode())
-        except UnicodeError:
-            # A key UTF-8 cannot encode (a lone surrogate, say) cannot sign
-            # anything (found by the third review).
-            pass
-    elif isinstance(key, (bytes, bytearray, memoryview)):
-        # Only these: bytes(an int) is that many zero bytes (fourth review).
-        size = len(bytes(key))
-    if size is not None and size >= 32:
+    except ImproperlyConfigured:                    # Django raises on an empty one
+        key = ""
+    try:
+        _tokens_secret(key)
         return []
-    what = ("SECRET_KEY is empty or not set" if key is None or size == 0 else
-            f"SECRET_KEY is {size} bytes" if size is not None else
-            "SECRET_KEY cannot be used (it is not a str UTF-8 can encode, or bytes)")
+    except ValueError as e:
+        problem = str(e)
     return [checks.Error(
-        f"{what}, and the task IDs of micromcp.django.jobs are signed with it: they need "
-        f"at least 32 bytes, so the first task request would fail",
-        hint="Use a longer SECRET_KEY (django-admin generates 50 characters), or give "
-             "MICROMCP['JOBS']['secret'] a secret of its own (python -m micromcp secret).",
+        f"SECRET_KEY cannot sign the task IDs of micromcp.django.jobs ({problem}), so "
+        f"the first task request would fail",
+        hint="Set SECRET_KEY to a str of 32 bytes or more (django-admin generates 50 "
+             "characters), or give MICROMCP['JOBS']['secret'] a secret of its own "
+             "(python -m micromcp secret).",
         id="micromcp.E003")]
 
 
@@ -116,17 +106,13 @@ _UNEXAMINED = object()
 
 def _middleware_class(dotted):
     """The class (or factory) MIDDLEWARE names, or `_UNEXAMINED` when it is
-    not a str or does not import (Django reports that itself). A check must
-    not raise: a module that raises anything on import, SystemExit included,
-    is an entry this check could not examine (found by the third review)."""
+    not a str or does not import (Django reports that itself)."""
     from django.utils.module_loading import import_string
     if not isinstance(dotted, str):
         return _UNEXAMINED
     try:
         return import_string(dotted)
-    except KeyboardInterrupt:
-        raise
-    except BaseException:  # noqa: BLE001 - judged unknown, never raised from a check
+    except Exception:  # noqa: BLE001 - judged unknown; Django reports the import itself
         return _UNEXAMINED
 
 
