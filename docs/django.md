@@ -101,7 +101,8 @@ and a notification none at all.
   `sync_to_async`, an async one is awaited. Raising micromcp's `Unauthorized`
   (or another micromcp `Error`) makes that the answer; any other exception
   is a logged `500`. It may return `request.user` itself: a lazy user is
-  evaluated on a thread.
+  evaluated on a thread, through any lazy objects wrapping it (django-otp's
+  middleware wraps it in another).
 - Otherwise the user Django's middleware put on the request. When a
   middleware has already set `request.user` to a user (a token middleware
   such as django-oauth-toolkit's `OAuth2TokenMiddleware` does: it sets
@@ -172,8 +173,8 @@ decided by `LOGIN_REQUIRED` and the guards.
 | `login_required` | a logged-in caller |
 | `staff_required` | a logged-in caller with `is_staff` |
 | `superuser_required` | a logged-in caller with `is_superuser` |
-| `permission_required("app.codename", ...)` | a logged-in caller with every permission named (`user.ahas_perms`) |
-| `db_guard(fn)` | what the sync guard `fn(who)` allows; it may query the database: it runs through `sync_to_async`, truth is taken on that thread, and an awaitable it returns is awaited (an `async def`, async generator, or generator function, or an object whose `__call__` is one, also inside a `functools.partial`, is refused with `TypeError`; a returned generator or async generator denies, logged). It relies on Django's request handling to close its connection: on a server driven outside a Django view (mounted raw) it runs on asgiref's one shared thread, whose connection is never closed, so write an `async def` guard there |
+| `permission_required("app.codename", ...)` | a logged-in caller with every permission named (`user.has_perms`, through `sync_to_async`, as Django's own `@permission_required` judges it on a sync view: an active superuser has every permission, and a sync-only backend that raises `PermissionDenied` refuses. On an async view Django's decorator asks `ahas_perms`, which skips that backend and consults one that refuses only in `ahas_perm`; this guard does neither) |
+| `db_guard(fn)` | what the sync guard `fn(who)` allows; it may query the database: it runs through `sync_to_async`. `fn` returns a bool, or None for no (`.exists()`, not the QuerySet): any other result denies, logged. An `async def`, async generator, or generator function (also behind `functools.partial`) is refused with `TypeError` when the guard is made. It relies on Django's request handling to close its connection: on a server driven outside a Django view (mounted raw) it runs on asgiref's one shared thread, whose connection nothing closes. The async ORM runs on that thread too, so serve the server through the app's view |
 
 A guard that denies hides the entry from the caller, as everywhere in
 micromcp.
@@ -568,18 +569,113 @@ that are not on `jobs`) is passed to the server as given. Such tasks run on
 the request's event loop, so they need Django's ASGI handler: under the WSGI
 handler that loop ends with the request.
 
+## Widgets (MCP Apps)
+
+An [MCP Apps](apps.md) widget can be served by the project's own views and
+templates. `widget_routes` registers the app-only tool that widgets send
+their requests to, on the app's `mcp`:
+
+```python
+# reports/mcp.py
+from pathlib import Path
+
+from micromcp.apps import Widget
+from micromcp.django import login_required, mcp, widget_routes
+
+HTMX = Path(__file__).parent / "static" / "htmx.min.js"      # inlined into the page
+ROUTE = widget_routes(["/app/"])        # registers "django_http": once, then reuse the name
+
+orders = Widget("orders", scripts=[HTMX], route=ROUTE,
+                body='<div id="app" hx-get="/app/orders/" hx-trigger="mcp:ready" '
+                     'hx-target="#app"></div>')
+
+
+@orders.tool(mcp, guards=[login_required], read_only=True)
+def show_orders() -> str:
+    """Open the orders widget."""
+    return "Showing your orders."
+```
+
+**The caller is `request.user`.** A view under the prefixes sees the MCP
+caller as `request.user`, and `await request.auser()` returns it too, so
+`@login_required`, `@permission_required`, `LoginRequiredMiddleware`, and
+`{{ user }}` in a template work as they do for a browser. The caller is the
+one [Identity](#identity) describes, the same as for a tool call.
+
+- **Guarded by default.** The route tool takes `login_required` as its guard,
+  so an anonymous MCP client reaches no view. `widget_routes(..., guards=())`
+  opens it, and `micromcp.W001` then names it.
+- **GET only by default.** Any other method is answered `405` before Django
+  sees it, also when a redirect would keep it (`307`, `308`);
+  `widget_routes(["/app/"], methods=("GET", "POST"))` serves a form's `POST`
+  too. (Of POST, PUT, PATCH and DELETE, name only the ones the views need.)
+- **No streamed responses.** A `StreamingHttpResponse` (SSE, a Datastar
+  stream) may never end, and would hold a worker thread while it ran: it is
+  answered `502` and not read.
+- **Django's redirect to sign in** (to `LOGIN_URL`, with `next=`, as
+  `login_required`, `permission_required` and `LoginRequiredMiddleware`
+  write it) is answered instead of followed, since a widget can't use a login
+  page: `401` for an anonymous caller, `403` for a signed-in one of whom the
+  page wants more (a permission; with django-otp's `otp_required`, a second
+  factor, which a caller signed in by a token never has). Only that redirect
+  counts, on this host (or on `LOGIN_URL`'s host, when it names one). A
+  decorator with its own `login_url=` or `redirect_field_name=` is not
+  recognized: its redirect is followed like any other. The rule cannot tell
+  a refusal from a view that did its work and then called
+  `redirect_to_login`: that too is answered `401`/`403`.
+- **No session.** The request carries no cookies, so each widget request has
+  a new, empty session: `django.contrib.messages` and multi-step forms keep
+  nothing between requests. Keep state in the database, or in the page. A
+  view that writes to that session saves a row no one will read again;
+  `clearsessions` removes it once it expires.
+- **No CSRF check.** The inner request has no cookies and no token, so
+  Django's CSRF middleware is told to skip it. What stands in for it is the
+  outer `/mcp` request's: when the MCP caller is a browser session (a
+  cookie), the server's Origin rule (see Deployment, CSRF and origins) is
+  what keeps another site from posting to `/mcp` as that user, and an origin
+  added to `SERVER["allowed_origins"]` can then drive these views too.
+- **Host.** The views see `Host: localhost` unless `host=` names another; it
+  must pass `ALLOWED_HOSTS`.
+- **`RemoteUserMiddleware`** logs the caller out again on the inner request,
+  which carries no `REMOTE_USER` header: its sync views see an anonymous
+  user, and a `login_required` view is answered `403`. On Django 5.2
+  `logout()` does not reset `request.auser()`, so an async view still sees
+  the caller there. Don't serve widget routes under it.
+- **A user is read once per call.** A redirect chain reuses it, permission
+  cache included: a view that revokes a permission and redirects is followed
+  as the user was when the call began.
+- **Call `widget_routes` once per name.** It registers a tool; a second call
+  with the same name raises `ValueError`. Several widgets share one route.
+
+**What the route lets a caller do.** The route tool acts as the caller
+against every view under the prefixes, with the methods it serves, and with
+CSRF off. It is app-only, but that is a label for hosts: Claude keeps such a
+tool from the model, while a client that does not support MCP Apps may list
+it and call it. A model there, steered by text it read (prompt injection),
+could send any of those methods to those views as the user. That is why only
+GET is served unless you name more, and why a view under the prefixes must
+not change data on a GET. Serve only views that are safe for that, under a
+prefix of their own, and keep the rest outside it.
+
+Each request runs through Django's whole handler, middleware included, in the
+web process. `micromcp.apps.django.django_routes` is the same tool on any
+`MCP` and with no default guard. The caller is `request.user` whenever the
+principal is this app's (on the app's `mcp`, or a server built with
+`make_view`); with a principal of any other kind it is only
+`request.mcp_principal`, and `request.user` is anonymous.
+
 ## System checks
 
 | ID | level | when |
 |---|---|---|
 | `micromcp.E001` | error | `MICROMCP` is not a dict, has an unknown key, a value of the wrong type (an `MCP` `name` or `version` not a str, a `SERVER` `timeout` not None or a finite number of seconds, ...), a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
 | `micromcp.E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
-| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` is empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode |
+| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` cannot sign the task IDs: empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode |
 | `micromcp.E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware |
 | `micromcp.W003` | warning | as E004, but `MIDDLEWARE` holds middleware of the project's or a third party's, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them. Silence it if one does |
 | `micromcp.W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and a tool, resource, or prompt has no guard; it names up to five |
 | `micromcp.W002` | warning | a tool on `jobs` uses a backend that cannot read results back, so it runs in the web process |
-| `micromcp.E005` | error | one of these checks raised (a setting it reads has a value of an unexpected type); it names the check and the exception class, and no check raises out of `manage.py check` |
+| `micromcp.E005` | error | one of these checks raised (a setting it reads has a value of an unexpected type); it names the check and the exception class. A `SystemExit` raised while a check imports a module (a middleware, or `AUTHENTICATE`'s) escapes, as it does from Django's own import |
 
 `E002` builds the server through `get_server()`, so `manage.py check` and the
 first request fail the same way.
@@ -668,7 +764,7 @@ def orders_for(user, item=None, limit=20):
 # shop/api.py: the HTTP API, as it was
 from typing import Optional
 
-from ninja import Field, ModelSchema, NinjaAPI, Schema
+from ninja import Field, ModelSchema, NinjaAPI, Query, Schema
 from ninja.security import django_auth
 
 from . import services
@@ -699,8 +795,8 @@ def create_order(request, data: OrderIn):
 
 
 @api.get("/orders", response=list[OrderOut])
-def list_orders(request, item: Optional[str] = None, limit: int = 20):
-    return services.orders_for(request.user, item, limit)
+def list_orders(request, filters: Query[OrderFilter]):
+    return services.orders_for(request.user, filters.item, filters.limit)
 ```
 
 ```python

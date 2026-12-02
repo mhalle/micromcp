@@ -243,6 +243,12 @@ def call_checks(kind):
     check(f"[{kind}] the HTTP API answers from the same function, for the same user",
           ann.get("/api/orders?item=" + f"tea-{kind}"),
           (200, [{"id": made["id"], "item": f"tea-{kind}", "quantity": 2}]))
+    # Found after the guide was first written: its API took a bare `limit`,
+    # so the endpoint had no bound while the tool refused 500.
+    check(f"[{kind}] one filter schema: the API refuses the limit the tool refuses",
+          (ann.get("/api/orders?limit=500")[0],
+           str(ann.call("list_orders", {"filters": {"limit": 500}})).startswith("refused:")),
+          (422, True))
 
 
 def guard_checks(kind):
