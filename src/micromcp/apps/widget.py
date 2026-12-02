@@ -1012,7 +1012,8 @@ def fragment(html: HTMLLike, *, status: int = 200,
     """A tool result carrying an HTML fragment for the widget to swap in. A
     status of 400 or more marks the result `isError`; the bridge then reports
     the text instead of swapping it. The HTML goes to the widget only when the
-    tool is app-only (`visibility="app"`).
+    tool is app-only (`visibility="app"`) and the host honors that; a client
+    without MCP Apps may show it to its model.
 
     `html` is a str, or an object whose class defines `__html__` (the protocol
     Jinja and markupsafe use): FastHTML components, htpy elements,
