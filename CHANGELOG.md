@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-02
 
-`input_schema=` on tools, and the fixes from an adversarial review of the
-Django app and the argument checker (several rounds of independent reviewers,
-each finding reproduced before it was fixed).
+`input_schema=` on tools, widget views that see the MCP caller as
+`request.user`, and the fixes from an adversarial review of the Django app
+and the argument checker (several rounds of independent reviewers, each
+finding reproduced before it was fixed). Several behavior changes in the
+Django app, each marked below; the widest are that an inactive user is not
+a caller and that `micromcp.django` needs Django 5.2 or later.
 
 ### Django
 - **Behavior change:** `permission_required` asks `user.has_perms` (through
