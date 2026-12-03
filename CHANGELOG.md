@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — 2026-12-03
 
-Fixes from an outside review of 0.6.0, each reproduced before it was fixed
-and each with a check that fails without it.
+Fixes from three rounds of outside review of 0.6.0, each reproduced before
+it was fixed and each with a check that fails without it. Upgrade if you use
+channels with `async def` guards: they admitted every caller (see Security).
+Two narrow behavior changes: an `input_schema=` root must say
+`"type": "object"`, and `mcp.fetch` refuses a `Request`.
 
 ### Security
 - **A channel's `async def` guard was never run.** `Channel(guards=...)`
