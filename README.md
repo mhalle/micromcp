@@ -72,9 +72,10 @@ parameter a `patternProperties` pattern matches is listed too. A name under
 
 The given schema is published as you wrote it and deep-copied when the tool
 is registered; its `$ref`s are resolved from its root (`"#"`, or `"#/"` and a
-JSON pointer: `#/$defs/X`, `#/definitions/X`). Its root must be an object
-schema: `"type": "object"` (or `["object"]`), or a `$ref` to one, as pydantic
-publishes for a recursive model. This server enforces `type` (a
+JSON pointer: `#/$defs/X`, `#/definitions/X`). Its root must say
+`"type": "object"`, as MCP requires; beside a root `$ref` to an object schema
+too, which pydantic publishes for a recursive model without the type:
+`{**Model.model_json_schema(), "type": "object"}`. This server enforces `type` (a
 name or a list), `enum`, `const`, `$ref`, `anyOf`, `oneOf`, `allOf`,
 `properties`, `required`, `additionalProperties`, `items`, `prefixItems`,
 `minItems`, `maxItems`, `uniqueItems`, `minimum`, `maximum`,

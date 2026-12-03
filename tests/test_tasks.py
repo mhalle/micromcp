@@ -724,6 +724,149 @@ def s_slot_free(kind):
         wait_for(c, nxt.get("taskId") or tid)
 
 
+@section("4: a task cancelled before its first step", ONCE)
+def s_cancel_before_start(kind):
+    # Found by review after 0.6.0: a tasks/cancel that reached the loop before
+    # the task's first step cancelled a coroutine that never ran its body, so
+    # its cleanup never ran: the record stayed "working" and the slot was
+    # never given back (503 server busy for good with max_tasks=1). Two
+    # handle() calls with nothing between them leave the loop no step to take.
+    srv = ASGIServer(build(), tasks=MemoryTaskStore(), max_tasks=1)
+
+    async def go():
+        async def ask(method, params):
+            return (await srv.handle("POST", *request(method, params)))[1]
+        tid = (await ask("tools/call", {"name": "stubborn", "arguments": {}}))["result"]["taskId"]
+        await ask("tasks/cancel", {"taskId": tid})
+        for _ in range(3000):           # its end is being recorded; the bound only guards a hang
+            ended = await ask("tasks/get", {"taskId": tid})
+            if ended["result"]["status"] != "working":
+                break
+            await asyncio.sleep(0.01)
+        nxt = await ask("tools/call", {"name": "quick", "arguments": {"x": 1}})
+        return ended["result"]["status"], (nxt.get("result") or nxt.get("error"))
+    status, nxt = asyncio.run(go())
+    check("the cancel ends it: cancelled", status, "cancelled")
+    check("  and its slot is free: the next task starts", nxt.get("resultType"), "task")
+
+    # Found by review after 0.6.0: a close() already scheduled when the task
+    # was created cancels it before its first step, which the yield above
+    # cannot prevent. The store's create() schedules it there.
+    class Closing(MemoryTaskStore):
+        armed = True
+
+        def create(self, rec):
+            out = super().create(rec)
+            if Closing.armed:                    # the first task only
+                Closing.armed = False
+                asyncio.get_running_loop().call_soon(srv.close)
+            return out
+    srv = ASGIServer(build(), tasks=Closing(), max_tasks=1)
+
+    async def shut():
+        async def ask(method, params):
+            return (await srv.handle("POST", *request(method, params)))[1]
+        tid = (await ask("tools/call", {"name": "stubborn", "arguments": {}}))["result"]["taskId"]
+        ended = (await ask("tasks/get", {"taskId": tid}))["result"]["status"]
+        for _ in range(100):            # the slot comes back once the cancel lands
+            nxt = await ask("tools/call", {"name": "quick", "arguments": {"x": 1}})
+            if "result" in nxt:
+                break
+            await asyncio.sleep(0.01)
+        return ended, (nxt.get("result") or nxt.get("error"))
+    ended, nxt = asyncio.run(shut())
+    check("closed before its first step: failed", ended, "failed")
+    check("  and its slot is free all the same", nxt.get("resultType"), "task")
+
+
+class CancelHeld(MemoryTaskStore):
+    """Holds a tasks/cancel in its store call, on an aux thread, until the
+    test opens `gate`."""
+    blocking = True
+
+    def __init__(self):
+        super().__init__()
+        self.cancelling, self.gate = threading.Event(), threading.Event()
+
+    def request_cancel(self, task_id, now):
+        out = super().request_cancel(task_id, now)
+        self.cancelling.set()
+        self.gate.wait(60)                 # only against hanging: the test opens it
+        return out
+
+
+@section("4: a cancel as the task ends cancels no write", ONCE)
+def s_cancel_at_end(kind):
+    # Found by review after 0.6.0 (and in 0.5.2): a tasks/cancel that landed
+    # while a finished task's end waited for a store thread cancelled the
+    # write itself. The record said "working" until it expired, its result
+    # lost, and a client could only run the work again. Held open here: the
+    # cancel holds one aux thread, a job the other, and a second job queues
+    # ahead of the end, for the cancel's thread to take when it returns.
+    def held_end(shut):
+        m, gate = MCP("end", "1"), {}
+
+        @m.tool(task=True)
+        async def tail() -> dict:
+            await gate["go"].wait()
+            return {"v": 42}
+        store, busy = CancelHeld(), threading.Event()
+        srv = ASGIServer(m, tasks=store, workers=4)
+
+        async def go():
+            gate["go"] = asyncio.Event()
+
+            async def ask(method, params):
+                return (await srv.handle("POST", *request(method, params)))[1]
+
+            async def until_(pred):             # the bound only guards a hang
+                for _ in range(6000):
+                    if pred():
+                        return True
+                    await asyncio.sleep(0.01)
+                return False
+            tid = (await ask("tools/call", {"name": "tail", "arguments": {}}))["result"]["taskId"]
+            run = srv._runs[tid]
+            cancelling = asyncio.create_task(ask("tasks/cancel", {"taskId": tid}))
+            held = await until_(store.cancelling.is_set)
+            srv._aux.submit(busy.wait, 60)
+            srv._aux.submit(busy.wait, 60)
+            gate["go"].set()
+            held = held and await until_(lambda: srv._aux.size == 2 and srv._aux.inflight == 4)
+            store.gate.set()
+            await cancelling                    # the cancel has reached the run
+            if shut:
+                # Once the run's own task has ended: close(), then what a
+                # loop's shutdown does to what is left.
+                held = held and await until_(run.handle.done)
+                await asyncio.sleep(0)          # its done-callbacks, already queued, run
+                srv.close()
+                rest = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+                for t in rest:
+                    t.cancel()
+                await asyncio.gather(*rest, return_exceptions=True)
+            busy.set()
+            held = held and await until_(lambda: srv._aux.inflight == 0)
+            return held, store.get(tid, time.time())
+        try:
+            return asyncio.run(go())
+        finally:
+            store.gate.set()
+            busy.set()
+            srv.close()
+    held, rec = held_end(shut=False)
+    check("held: the end queued behind the cancel and two jobs", held, True)
+    check("the end is recorded all the same: completed, with its result",
+          (rec.status, (rec.result or {}).get("structuredContent")), ("completed", {"v": 42}))
+    # Found by the review of that fix: a cancelled run left `_runs` while its
+    # end was still being written, so a close() then could not find it, and
+    # the loop's shutdown cancelled the write: "working" again, for good.
+    held, rec = held_end(shut=True)
+    check("closed while its end waits, then the loop shut down: held", held, True)
+    check("  the record ends all the same: failed, server shut down",
+          (rec.status, rec.message), ("failed", "server shut down"))
+
+
 @section("4: task_timeout, and a result over max_body")
 def s_timeout(kind):
     c = serve(kind, task_timeout=0.2)

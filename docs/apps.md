@@ -281,7 +281,8 @@ arguments the schema refuses, a timeout) **rejects**, so catch it or a stray
 argument becomes an unhandled rejection, `mcp.setContext(text, data?)` tells the model
 what the user sees, `mcp.say(text)` posts as the user, `mcp.channel(name)`
 opens a channel, and `mcp.fetch(url, init?)` routes a request through the
-host. A widget built from `body=` always has the bridge; a complete `html=`
+host (a URL and an init object: a `Request` is refused with a `TypeError`,
+rather than sent without its headers and body). A widget built from `body=` always has the bridge; a complete `html=`
 page gets it with `bridge=True`.
 
 For TypeScript, `BRIDGE_TYPES` declares `window.mcp`:

@@ -44,7 +44,7 @@ from .markers import Answer, CannotAsk, Context, Principal, question, url_questi
 # Importable, not everyday: sampling and roots requests the spec deprecates.
 from .markers import input_request  # noqa: F401
 from .registry import MCP, _coerce  # noqa: F401
-from .schema import _check  # noqa: F401
+from .schema import _check, _converts_by_check  # noqa: F401
 from .skills import FrontmatterError, parse_frontmatter  # noqa: F401
 from .tasks import (  # noqa: F401
     JOB_STATES, TASK_STATUSES, TASK_TERMINAL, JobState, MemoryTaskStore, QueueRunner,

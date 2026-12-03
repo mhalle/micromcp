@@ -335,6 +335,8 @@ PROMPT = {"text": "first"}
 FIELDS = {"value": None}        # what `fieldcheck` asks with
 ROUNDS: list = []
 GATE = threading.Event()        # what `t_resume` waits on after its answer
+ASK_HELD = threading.Event()    # `abandons`: its question's write is under way
+ASK_GO_ON = threading.Event()   # `abandons`: the test has looked; it may return
 
 
 def bump(name):
@@ -597,6 +599,27 @@ def build() -> MCP:
         return f"deleted {filename}" if a.accepted and a["confirm"] else "kept"
 
     @mcp.tool(task=True)
+    async def abandons(ctx: Context) -> str:
+        """Gives up on its question while the question is being written, and
+        goes on without it."""
+        asking = asyncio.ensure_future(ctx.ask("Never mind?", {"ok": bool}))
+        for _ in range(6000):           # the bounds only guard a hang
+            if ASK_HELD.is_set():
+                break
+            await asyncio.sleep(0.01)
+        asking.cancel()
+        try:
+            await asking
+        except asyncio.CancelledError:
+            pass
+        bump("abandons_went_on")
+        for _ in range(6000):
+            if ASK_GO_ON.is_set():
+                break
+            await asyncio.sleep(0.01)
+        return "went on"
+
+    @mcp.tool(task=True)
     def multi_input(ctx: Context) -> str:
         """The conformance fixture, as a sync handler: two at once."""
         a, b = ctx.ask_all_sync(question("Name?", {"name": str}),
@@ -693,6 +716,47 @@ class HeldEnd(MemoryTaskStore):
         if kw.get("status") != "input_required":
             self.gate.wait(60)         # only against hanging: the test opens it
         return super().transition(task_id, now, **kw)
+
+
+class HeldWorking(MemoryTaskStore):
+    """Holds the first `working` write (an answer being recorded) until the
+    test opens `gate`, so the request that carried the answer can go away
+    while it waits."""
+    blocking = True
+
+    def __init__(self):
+        super().__init__()
+        self.writing, self.gate, self.held = threading.Event(), threading.Event(), False
+
+    def transition(self, task_id, now, **kw):
+        if kw.get("status") == "working" and not self.held:
+            self.held = True
+            self.writing.set()
+            self.gate.wait(60)         # only against hanging: the test opens it
+        return super().transition(task_id, now, **kw)
+
+
+class HeldAsk(MemoryTaskStore):
+    """Holds the first question's write until the test opens `gate`, or until
+    a later write lands first, which lets it go: the order a write that
+    jumped its turn leaves behind."""
+    blocking = True
+
+    def __init__(self):
+        super().__init__()
+        self.gate, self.first_done, self.first, self.order = (threading.Event(),
+                                                              threading.Event(), True, [])
+
+    def transition(self, task_id, now, **kw):
+        first = kw.get("status") == "input_required" and self.first
+        if first:
+            self.first = False
+            ASK_HELD.set()
+            self.gate.wait(60)         # only against hanging
+        out = super().transition(task_id, now, **kw)
+        self.order.append(kw.get("status"))
+        (self.first_done if first else self.gate).set()
+        return out
 
 
 def server(kind, **kw):
@@ -1853,6 +1917,66 @@ def task_suite(kind):
     check(T + "tasks/cancel records the request on an input_required record",
           (result(ack)["resultType"], store.get("orphan-1", time.time()).cancel_requested),
           ("complete", True))
+
+    print(f"{kind}: an answer outlives the request that brought it")
+    # Found by review after 0.6.0 (and in 0.5.2): tasks/update took the
+    # answers, then waited for the store before it woke the handler. A request
+    # that went away there (a WSGI timeout, a dropped ASGI client) never woke
+    # it, and a retry found nothing outstanding: the task hung until
+    # task_timeout.
+    held = HeldWorking()
+    ch, apph = server(kind, tasks=held, **({"timeout": 2.0} if kind == "WSGI" else {}))
+    try:
+        tid = start_task(ch, "confirm_delete", {"filename": "c.txt"})["taskId"]
+        asked = wait_status(ch, tid, ("input_required",)).get("inputRequests", {})
+        answer = {k: accept({"confirm": True}) for k in asked}
+        if kind == "WSGI":
+            gone = tupdate(ch, tid, answer)[0]           # held past timeout=
+        else:
+            fut = asyncio.run_coroutine_threadsafe(apph.handle("POST", *request(
+                "tasks/update", {"taskId": tid, "inputResponses": answer}, caps=EXT)), LOOP)
+            until(held.writing.is_set)
+            fut.cancel()                                 # the client went away
+            gone = until(fut.done) and fut.cancelled()
+        held.gate.set()
+        done = wait_status(ch, tid, TASK_TERMINAL, limit=15.0)
+    finally:
+        held.gate.set()
+        apph.close()
+    check(T + "the request went away while the answer was recorded",
+          gone, 500 if kind == "WSGI" else True)
+    check(T + "the handler was woken all the same, and completed",
+          (done.get("status"), (done.get("result") or {}).get("content")),
+          ("completed", [{"type": "text", "text": "deleted c.txt"}]))
+
+    print(f"{kind}: a question given up on stays gone")
+    # Found by review after 0.6.0 (and in 0.5.2): an ask cancelled while its
+    # question was being written let go of the write's turn, though its store
+    # thread wrote on. The cleanup write ("working") landed first, then the
+    # older one: the task showed a question no handler was waiting for.
+    ASK_HELD.clear()
+    ASK_GO_ON.clear()
+    held = HeldAsk()
+    ca, appa = server(kind, tasks=held)
+    try:
+        tid = start_task(ca, "abandons")["taskId"]
+        went_on = until(lambda: COUNTS.get("abandons_went_on"))
+        # Out of turn, the cleanup write lands at once and lets the held one
+        # go (HeldAsk). In turn, it waits behind it, and so does this, for 1 s.
+        until(held.first_done.is_set, limit=1.0)
+        held.gate.set()
+        until(lambda: len(held.order) >= 2)
+        order, g = held.order[:2], result(tget(ca, tid))
+    finally:
+        held.gate.set()
+        ASK_GO_ON.set()
+        appa.close()
+    check(T + "the handler gave up on its question and went on", bool(went_on), True)
+    check(T + "  the writes landed in turn: the question, then its withdrawal",
+          order, ["input_required", "working"])
+    check(T + "  and the task shows no question", (g["status"], "inputRequests" in g),
+          ("working", False))
+    COUNTS.pop("abandons_went_on", None)
 
     print(f"{kind}: shutdown fails a waiting task")
     SEEN.clear()

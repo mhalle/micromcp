@@ -446,7 +446,10 @@ class _Pool:
                                      name=f"{self.name}-{len(self._threads)}")
                 self._threads.append(t)
                 t.start()
-        q.put((fut, fn, args))
+            # Queued under the lock, so a job is always ahead of the stop
+            # markers shutdown() queues (found by review after 0.6.0: put
+            # after them, it was left with no worker and its future unresolved).
+            q.put((fut, fn, args))
         return fut
 
     def _worker(self, q):
@@ -826,6 +829,8 @@ class _TaskRun:
         self.core, self.store, self.task_id, self.tool, self.loop = core, store, task_id, tool, loop
         self.stop = threading.Event()        # what `ctx.cancelled` reads; set it with halt()
         self.handle = None                   # the asyncio.Task, once scheduled
+        self.held = True                     # holds a max_tasks slot (under the core's _task_lock)
+        self.ending = None                   # the kept write of its end, once begun
         self._lock = threading.Lock()
         self._pending = None                 # the latest message not yet written
         self._last = float("-inf")           # time.monotonic() of the last write
@@ -839,7 +844,7 @@ class _TaskRun:
         self._keys: set[str] = set()         # every key used: unique over the task's life
         self._count = 0
         self._qwrite = asyncio.Lock()        # one store write of the questions at a time
-        self._resyncs: set = set()           # background rewrites, kept from the GC
+        self._kept: set = set()              # store writes in flight, kept from the GC
 
     def halt(self):
         """Stop the run: `ctx.cancelled` turns true, and a sync handler that
@@ -890,13 +895,21 @@ class _TaskRun:
                 self._waiting.remove(w)
             return bool(w.asked) and not self.stop.is_set()
 
+    def keep(self, coro):
+        """Run `coro`, a store write of something already decided, as a task
+        of its own on the run's loop (call this there). Whoever waits for it
+        waits through asyncio.shield: a cancel ends the wait, never the write,
+        which would leave the store telling an old state for good (found by
+        review after 0.6.0: a task left "working" after it completed, and
+        answers taken that never woke the handler)."""
+        t = self.loop.create_task(coro)
+        self._kept.add(t)
+        t.add_done_callback(self._kept.discard)
+        return t
+
     def _resync(self):
         """Rewrite the questions from any thread, without waiting."""
-        def spawn():
-            t = self.loop.create_task(self.sync_store())
-            self._resyncs.add(t)
-            t.add_done_callback(self._resyncs.discard)
-        _call_on(self.loop, spawn)
+        _call_on(self.loop, lambda: self.keep(self._write_questions()))
 
     async def sync_store(self):
         """Write the questions now outstanding to the store: `input_required`
@@ -904,7 +917,17 @@ class _TaskRun:
         and each takes the questions as they are when it starts, so the last
         write always tells the latest state, however askers and answers
         interleave. A task that has ended is never revived: `expect` names
-        only the running statuses."""
+        only the running statuses. Call it on the run's loop.
+
+        The write is kept (`keep`): a caller that stops waiting (an ask
+        abandoned, a request gone away) leaves it, and the one after it, in
+        order. Found by review after 0.6.0: a cancelled wait let go of the
+        turn while its store thread still wrote, so the next write could land
+        first and be overwritten by the older one: an abandoned question
+        shown again."""
+        await asyncio.shield(self.keep(self._write_questions()))
+
+    async def _write_questions(self):
         async with self._qwrite:
             with self._qlock:
                 asked = {k: q.request() for w in self._waiting for k, q in w.asked.items()}
@@ -980,10 +1003,15 @@ class _TaskRun:
         return taken, done
 
     async def deliver(self, responses):
-        """`tasks/update`: answer outstanding questions. Returns once the
-        store shows the new state (the answered keys gone, or `working`), so
-        a `tasks/get` right after the acknowledgment sees it; then wakes each
-        handler whose questions are all answered."""
+        """`tasks/update`: answer outstanding questions, wake each handler
+        whose questions are all answered, and return once the store shows the
+        new state (the answered keys gone, or `working`), so a `tasks/get`
+        right after the acknowledgment sees it. What was taken is never lost
+        to a request that goes away meanwhile: the wake comes first, and the
+        write is kept (`sync_store`). A woken handler may write its next
+        question before or after this write; either way each write takes the
+        questions as they are when its turn comes, so the last one tells the
+        latest state, and a terminal write is never overwritten (`expect`)."""
         if not _on_loop(self.loop):
             # The run's lock and futures belong to its loop.
             try:
@@ -993,12 +1021,12 @@ class _TaskRun:
             await asyncio.wrap_future(handed)
             return
         taken, done = self._offer(responses)
-        if taken:
-            await self.sync_store()
         for w in done:
             w.wake.set()
             if w.fut is not None:
                 _wake_future(w.fut)
+        if taken:
+            await self.sync_store()
 
     def status(self, message):
         with self._lock:
@@ -1855,22 +1883,35 @@ class _Core:
         except Exception as exc:
             return _error_result(str(exc))
         # The handler has run: an output check over the inline budget waits
-        # for a worker thread rather than answering 503 for work done.
-        return (await self._bounded(functools.partial(self._shape, entry, value), False,
+        # for a worker thread rather than answering 503 for work done. Only
+        # the check is retried there: the content is built once, so a
+        # model's serializers run once (found by review after 0.6.0: they
+        # ran again, and the second serialization was the one sent).
+        result = self._content(value)
+        return (await self._bounded(functools.partial(self._checked, entry, result), False,
                                     queue=pool or self._pool))[0]
 
-    def _shape(self, entry, value, *, inline=False) -> dict:
+    def _shape(self, entry, value) -> dict:
         """What a tool returned, as a CallToolResult: content conversion and
         the `outputSchema` check. The one tail shared by inline calls,
         in-process tasks, and `tool_result` (task runners), so no two of them
         can ever answer the same value differently."""
-        name = entry["name"]
+        return self._checked(entry, self._content(value))
+
+    @staticmethod
+    def _content(value) -> dict:
         try:
-            result = _as_content(value)
+            return _as_content(value)
         except Error:
             raise
         except Exception as exc:
             return _error_result(str(exc))
+
+    @staticmethod
+    def _checked(entry, result, *, inline=False) -> dict:
+        """`result` itself, or an `isError` result when it breaks the tool's
+        `outputSchema`. Reads `result` and changes nothing, so it is safe to
+        run again (`_bounded`)."""
         if "outputSchema" in entry and not result.get("isError"):
             # An error result is the handler saying what went wrong, not a
             # value of the declared shape: the schema does not apply to it.
@@ -1878,7 +1919,7 @@ class _Core:
             problem = ("no structuredContent returned" if sc is None
                        else _check(sc, entry["outputSchema"], inline=inline))
             if problem:
-                return _error_result(f"tool {name!r} result does not match "
+                return _error_result(f"tool {entry['name']!r} result does not match "
                                      f"its outputSchema: {problem}")
         return result
 
@@ -2495,10 +2536,17 @@ class _Core:
                 self._runs[rec.task_id] = run
             # The arguments live only in this coroutine, never in the store.
             run.handle = loop.create_task(self._run_task(run, entry, kwargs, rec.deadline))
+            run.handle.add_done_callback(lambda _t: self._task_over(run))
         except BaseException:
             with self._task_lock:
                 self._active -= 1
             raise
+        # One step of the loop, so the handler has started before anyone has
+        # the task's id: a tasks/cancel then reaches it, and the body records
+        # "cancelled". A task cancelled before its first step never runs its
+        # body, so nothing would record its end (found by review after 0.6.0;
+        # close() records its own, and _task_over frees the slot).
+        await asyncio.sleep(0)
         log.debug("task %s started for tool %r", rec.task_id, name)
         return self._task_wire(rec, "task")
 
@@ -2507,78 +2555,95 @@ class _Core:
         a result (an ordinary exception included, as `isError`) completes it;
         an `Error` fails it with that JSON-RPC error; cancellation cancels it;
         running past `task_timeout` fails it with -32603."""
-        store, name = run.store, entry["name"]
+        name = entry["name"]
         fields = {}
-        held = True
-
-        def release():
-            nonlocal held
-            if held:
-                held = False
-                with self._task_lock:
-                    self._active -= 1
-
         try:
+            async with asyncio.timeout(max(0.0, deadline - time.time())):
+                result = await self._tool_result(entry, kwargs, self._task_pool)
+        except TimeoutError:
+            status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "task timed out")
+        except asyncio.CancelledError:
+            status, fields["message"] = "cancelled", "Cancelled"
+        except _AskStop:
+            # A sync handler woken from ask_sync by a cancel that reached
+            # its thread before the loop: the same end, by another route.
+            status, fields["message"] = "cancelled", "Cancelled"
+        except Error as e:
+            status, fields["error"] = "failed", _rpc_error(e.code, e.message, e.data)
+        except Exception:
+            log.exception("task for tool %r failed", name)
+            status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "Internal error")
+        else:
+            # Stored as the inline call would have answered: what tasks/get
+            # inlines is "exactly what the underlying request would have
+            # returned". Its size counts against max_body.
+            result = self._complete(result)
             try:
-                async with asyncio.timeout(max(0.0, deadline - time.time())):
-                    result = await self._tool_result(entry, kwargs, self._task_pool)
-            except TimeoutError:
-                status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "task timed out")
-            except asyncio.CancelledError:
-                status, fields["message"] = "cancelled", "Cancelled"
-            except _AskStop:
-                # A sync handler woken from ask_sync by a cancel that reached
-                # its thread before the loop: the same end, by another route.
-                status, fields["message"] = "cancelled", "Cancelled"
-            except Error as e:
-                status, fields["error"] = "failed", _rpc_error(e.code, e.message, e.data)
-            except Exception:
-                log.exception("task for tool %r failed", name)
-                status, fields["error"] = "failed", _rpc_error(INTERNAL_ERROR, "Internal error")
+                size = len(json.dumps(result, allow_nan=False))
+            except (TypeError, ValueError):
+                log.exception("task result of tool %r is not JSON", name)
+                size = None
+            if size is None or size > self.max_body:
+                if size is not None:
+                    log.warning("tool %r returned %d bytes for a task; the cap is "
+                                "max_body=%d", name, size, self.max_body)
+                status, fields["error"] = "failed", _rpc_error(
+                    INTERNAL_ERROR, "task result is too large" if size else "Internal error")
             else:
-                # Stored as the inline call would have answered: what tasks/get
-                # inlines is "exactly what the underlying request would have
-                # returned". Its size counts against max_body.
-                result = self._complete(result)
-                try:
-                    size = len(json.dumps(result, allow_nan=False))
-                except (TypeError, ValueError):
-                    log.exception("task result of tool %r is not JSON", name)
-                    size = None
-                if size is None or size > self.max_body:
-                    if size is not None:
-                        log.warning("tool %r returned %d bytes for a task; the cap is "
-                                    "max_body=%d", name, size, self.max_body)
-                    status, fields["error"] = "failed", _rpc_error(
-                        INTERNAL_ERROR, "task result is too large" if size else "Internal error")
-                else:
-                    status, fields["result"] = "completed", result
-            run.halt()                       # an abandoned sync handler sees ctx.cancelled
-            pending = run.end()
-            if "error" in fields:
-                fields["message"] = fields["error"]["message"]
-            elif pending is not None and status == "completed":
-                fields["message"] = pending
-            # The slot is given back before the end is recorded, not after:
-            # the handler is done, and a client that reads "completed" and
-            # starts its next task at once must not be refused as busy for a
-            # task it has just been told is over.
-            release()
-            now = time.time()
-            try:
-                await self._sc(store, "transition", run.task_id, now, expect=_TASK_RUNNING,
-                               status=status, expires=now + self.task_result_ttl, wait=True,
-                               **fields)
-            except Exception:
-                log.exception("could not record the end of a task for tool %r", name)
-            log.debug("task %s ended %s", run.task_id, status)
-        finally:
-            run.halt()
-            run.end()
-            with self._task_lock:
-                if self._runs.get(run.task_id) is run:
-                    del self._runs[run.task_id]
-            release()
+                status, fields["result"] = "completed", result
+        run.halt()                       # an abandoned sync handler sees ctx.cancelled
+        pending = run.end()
+        if "error" in fields:
+            fields["message"] = fields["error"]["message"]
+        elif pending is not None and status == "completed":
+            fields["message"] = pending
+        # The slot is given back before the end is recorded, not after:
+        # the handler is done, and a client that reads "completed" and
+        # starts its next task at once must not be refused as busy for a
+        # task it has just been told is over.
+        self._free(run)
+        # Kept: a tasks/cancel that arrives now ends this wait, not the write,
+        # and the run stays where close() finds it until the write is done.
+        run.ending = run.keep(self._record_end(run, status, fields))
+        run.ending.add_done_callback(lambda _t: self._task_over(run))
+        await asyncio.shield(run.ending)
+
+    async def _record_end(self, run, status, fields):
+        now = time.time()
+        try:
+            await self._sc(run.store, "transition", run.task_id, now, expect=_TASK_RUNNING,
+                           status=status, expires=now + self.task_result_ttl, wait=True,
+                           **fields)
+        except Exception:
+            log.exception("could not record the end of a task for tool %r", run.tool)
+        log.debug("task %s ended %s", run.task_id, status)
+
+    def _free(self, run):
+        """Give back the run's max_tasks slot, once."""
+        with self._task_lock:
+            if run.held:
+                run.held = False
+                self._active -= 1
+
+    def _task_over(self, run):
+        """The one cleanup of a task's run, however its asyncio task ended:
+        its body done, cancelled, or cancelled before its first step (by
+        close(), say), when the body never ran and kept its slot for good
+        (found by review after 0.6.0). Recording the end is the body's (or
+        close()'s) part; this frees what the run holds. A run whose end is
+        still being written stays in `_runs` until it is (the write's own
+        callback comes back here), so a close() meanwhile finds it and fails
+        it: found by review after 0.6.0, a close() that missed it left the
+        record "working" when the loop's shutdown cancelled the write.
+        Idempotent."""
+        run.halt()
+        run.end()
+        self._free(run)
+        if run.ending is not None and not run.ending.done():
+            return
+        with self._task_lock:
+            if self._runs.get(run.task_id) is run:
+                del self._runs[run.task_id]
 
     async def _task_method(self, method, params, principal):
         """`tasks/get`, `tasks/cancel`, and `tasks/update`. An unknown, expired,

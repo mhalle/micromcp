@@ -201,6 +201,8 @@ def header_user(request):
     if name == "boom":
         raise RuntimeError(SECRET_MARK)
     from django.contrib.auth import get_user_model
+    if name.startswith("only:"):                # is_active deferred: read with a query
+        return get_user_model().objects.only("id").filter(username=name[5:]).first()
     return get_user_model().objects.filter(username=name).first()
 
 
@@ -1466,6 +1468,12 @@ def parent():
             r = call(anon, "ident_sync", path="/x/sync", headers={"X-Test-User": "inactive_super"})
             check(f"[{k}] authenticate= returns an inactive user: anonymous",
                   (r.status, (r.sc or {}).get("who", "missing")), (200, None))
+            # Found by review after 0.6.0: a user loaded with .only("id") had
+            # `is_active` read on the event loop, a query Django refuses: 500.
+            for name, want in (("plain", {"sub": pk}), ("inactive_super", None)):
+                r = call(anon, "ident_sync", path="/x/sync", headers={"X-Test-User": f"only:{name}"})
+                check(f"[{k}] authenticate= returns {name} with is_active deferred: read",
+                      (r.status, (r.sc or {}).get("who", "missing")), (200, want))
             # Through 0.5.2 AUTHENTICATE ran before the Origin, Content-Type and
             # JSON checks: a request refused anyway still cost a lookup.
             AUTH_THREADS.clear()
@@ -1655,6 +1663,11 @@ def parent():
             took = time.monotonic() - t0
             check(f"[WSGI] {tool}: a call waiting in asyncio past the server's timeout: "
                   f"500 / -32603", r.error, (500, -32603, "Internal error"))
+            if tool == "stuck":
+                # Found by review after 0.6.0: it sent "id": null, which the
+                # schema's RequestId (a string or an integer) does not allow.
+                check(f"[WSGI] {tool}:   its error carries no id, as the WSGI Server's",
+                      "id" in r.body, False)
             # Not before the timeout ran out (no upper bound).
             check(f"[WSGI] {tool}:   no sooner than timeout seconds", took >= TIMED_TIMEOUT,
                   True)

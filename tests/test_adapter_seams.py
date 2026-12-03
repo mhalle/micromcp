@@ -1217,7 +1217,7 @@ def given_mcp():
     # then/else or dependentSchemas, matched by patternProperties, or
     # given only in `required`, were refused, and a name whose schema is
     # `false` (no value may carry it) had to be a parameter.
-    @m.tool(input_schema={"$ref": "#/$defs/Base", "required": ["need"],
+    @m.tool(input_schema={"type": "object", "$ref": "#/$defs/Base", "required": ["need"],
                           "properties": {"extra": {"type": "integer"}, "legacy": False,
                                          "shape": {}},
                           "if": {"properties": {"shape": {"const": "c"}}},
@@ -1250,16 +1250,20 @@ def given_mcp():
     def bare() -> dict:
         return {}
 
-    # A root typed ["object"], and a root that is a `$ref` to an object
-    # schema (what pydantic publishes for a recursive model), were refused.
-    @m.tool(input_schema={"type": ["object"], "properties": {"n": {"type": "integer"}}})
-    def listed(**arguments) -> dict:
-        return arguments
-
-    @m.tool(input_schema={"$ref": "#/$defs/Args", "$defs": {"Args": {
+    # A root `$ref` to an object schema (what pydantic publishes for a
+    # recursive model), with the "type": "object" MCP requires beside it.
+    @m.tool(input_schema={"type": "object", "$ref": "#/$defs/Args", "$defs": {"Args": {
         "type": "object", "required": ["n"], "additionalProperties": False,
         "properties": {"n": {"type": "integer"}, "next": {"$ref": "#/$defs/Args"}}}}})
     def by_ref(**arguments) -> dict:
+        return arguments
+
+    # Found by review of the fix that made the root's "type": "object" the
+    # rule (after 0.6.0): it wanted the type repeated in the $ref's target
+    # too, and refused this valid schema. The root's type is the one rule.
+    @m.tool(input_schema={"type": "object", "$ref": "#/$defs/A", "$defs": {"A": {
+        "properties": {"x": {"type": "integer"}}, "required": ["x"]}}})
+    def untyped_ref(**arguments) -> dict:
         return arguments
     return m
 
@@ -1318,6 +1322,13 @@ def takes_q(q: str, limit: int = 10):
     return {}
 
 
+# Found by review after 0.6.0: a root typed ["object"], or a root $ref with no
+# type, registered, and made tools/list invalid (MCP requires the literal
+# "type": "object" there). Refused, as a root of any other type is.
+for root in ({"type": ["object"]}, {"$ref": "#/$defs/A", "$defs": {"A": {"type": "object"}}}):
+    check(f"input_schema= root {root}: TypeError",
+          raises(lambda root=root: MCP("c", "1").tool(lambda **kw: kw, name="t", input_schema=root),
+                 TypeError), "TypeError")
 check("input_schema= listing a name the handler (no **kwargs) does not take: TypeError",
       raises(lambda: MCP("c", "1").tool(takes_q, input_schema={
           "type": "object", "properties": {"q": {}, "page": {}}}), TypeError), "TypeError")
@@ -1462,13 +1473,14 @@ for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
             "pp": {"x-a": "1"}}
     check(T + "every keyword of the loose schema accepts what it allows (patterns unchecked)",
           call(cl, "loose", good).get("structuredContent"), good)
-    check(T + "a root typed [\"object\"] or a $ref to an object schema: checked from there",
-          [call(cl, "listed", {"n": 1}).get("structuredContent"),
-           call(cl, "by_ref", {"n": 1, "next": {"n": 2}}).get("structuredContent"),
-           call(cl, "listed", {"n": "x"})["content"][0]["text"],
+    check(T + "a root $ref to a schema with no type of its own: checked from there",
+          [call(cl, "untyped_ref", {"x": 1}).get("structuredContent"),
+           call(cl, "untyped_ref", {})["content"][0]["text"]],
+          [{"x": 1}, "Invalid arguments for tool untyped_ref: missing required x"])
+    check(T + "a root $ref to an object schema: checked from there",
+          [call(cl, "by_ref", {"n": 1, "next": {"n": 2}}).get("structuredContent"),
            call(cl, "by_ref", {"n": 1, "next": {"m": 2}})["content"][0]["text"]],
-          [{"n": 1}, {"n": 1, "next": {"n": 2}},
-           "Invalid arguments for tool listed: n must be integer",
+          [{"n": 1, "next": {"n": 2}},
            "Invalid arguments for tool by_ref: missing required next.n"])
     check(T + "  and refuses what it forbids",
           [call(cl, "loose", a)["content"][0]["text"].split(": ", 1)[1]

@@ -512,6 +512,19 @@ def _fields(ann, initvars=False):
     else:
         names = list(hints) or list(_raw_annotations(ann))
         optional = set(names) - set(getattr(ann, "__required_keys__", names))
+        for k in names:
+            # A key's own Required[]/NotRequired[] decides, as the resolved
+            # hint has it: under `from __future__ import annotations` the
+            # class's __required_keys__ misses them (found by review after
+            # 0.6.0). Annotated[] and ReadOnly[] may wrap the marker.
+            h = hints.get(k)
+            while typing.get_origin(h) not in (None, typing.Required, typing.NotRequired):
+                h = typing.get_args(h)[0] if typing.get_origin(h) is typing.Annotated \
+                    or typing.get_origin(h) in _KEY_MARKERS else None
+            if typing.get_origin(h) is typing.Required:
+                optional.discard(k)
+            elif typing.get_origin(h) is typing.NotRequired:
+                optional.add(k)
     return {k: hints.get(k) for k in names}, optional
 
 
@@ -635,18 +648,16 @@ def _has_key(node, key, depth=0) -> bool:
 
 
 def _object_root(schema):
-    """The object schema at the root of a given input schema: the root itself
-    when its type is "object" (or ["object"]), or, for a root that is only a
-    `$ref` (a pydantic recursive model's), the object schema it names. Else
-    None: MCP arguments are passed by name."""
-    def is_object(node):
-        return isinstance(node, dict) and node.get("type") in ("object", ["object"])
-    if is_object(schema):
-        return schema
-    if isinstance(schema, dict) and "type" not in schema and "$ref" in schema:
+    """Where a given input schema lists its parameters, when its root says
+    `"type": "object"`, as MCP requires (the one rule): the root itself, or
+    the schema its root `$ref` names (a pydantic recursive model's, with the
+    type added beside it), which the root already makes an object. Else None."""
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return None
+    if "$ref" in schema:
         target = _resolve(schema, schema["$ref"])
-        return target if is_object(target) else None
-    return None
+        return target if isinstance(target, dict) else None
+    return schema
 
 
 def _given_input_schema(fn, given) -> tuple[dict, dict]:
@@ -655,9 +666,9 @@ def _given_input_schema(fn, given) -> tuple[dict, dict]:
     are published and not enforced (the handler is the validator), so they
     are not compiled."""
     if _object_root(given) is None:
-        raise TypeError(f"{_fname(fn)}: input_schema must be a JSON Schema dict with "
-                        f"\"type\": \"object\" (or a root $ref to one): MCP arguments "
-                        f"are passed by name")
+        raise TypeError(f"{_fname(fn)}: input_schema must be a JSON Schema dict whose "
+                        f"root says \"type\": \"object\", as MCP requires (beside a root "
+                        f"$ref too: add it to a pydantic model's schema)")
     if not isinstance(_object_root(given).get("properties", {}), dict):
         raise TypeError(f"{_fname(fn)}: input_schema 'properties' must be a dict")
     given = _json_copy(given, f"{_fname(fn)}: input_schema", TypeError)
@@ -888,6 +899,12 @@ _UNCHECKED = frozenset({
 
 def _output_schema(fn, explicit):
     if explicit is not None:
+        if not isinstance(explicit, dict):
+            # The wire field is a schema object: `True` made tools/list
+            # invalid, and `False` was dropped unseen (found by review after
+            # 0.6.0). A boolean is still fine anywhere below the root.
+            raise ValueError(f"{_fname(fn)}: output_schema must be a JSON Schema object "
+                             f"(a dict), not {type(explicit).__name__}")
         explicit = _json_copy(explicit, f"{_fname(fn)}: output_schema", ValueError)
         problem = _vet(explicit, "output_schema", patterns=True, unchecked=True)
         if problem:
@@ -911,7 +928,11 @@ def _output_schema(fn, explicit):
 def _conversion(ann):
     """How `_from_json` converts every valid JSON value of `ann`, when it
     needs no walk: "same" (returned as it is), "int" (an integral float
-    becomes an int, as for `int`), or None (anything else)."""
+    becomes an int, as for `int`), or None (anything else). A union is
+    "same" only when every member is: any other is converted value by value,
+    where the member is chosen as the check chose it (found by review after
+    0.6.0: shortcuts for unions with float, int or a constrained member
+    handed over the wrong type inside a list or dict)."""
     ann = _unwrap(ann)
     if ann is int:
         return "int"
@@ -919,16 +940,7 @@ def _conversion(ann):
             or ann is inspect.Parameter.empty or isinstance(ann, str):
         return "same"
     if typing.get_origin(ann) in (typing.Union, types.UnionType):
-        out = "same"
-        for a in typing.get_args(ann):
-            kind = _conversion(a)
-            if kind is None:
-                return None
-            if _unwrap(a) is float and out == "same":
-                return "same"        # a float member before any int takes 5.0 as it is
-            if kind == "int":
-                out = "int"
-        return out
+        return "same" if all(_conversion(a) == "same" for a in typing.get_args(ann)) else None
     return None
 
 
@@ -936,13 +948,10 @@ _PLAIN: dict = {}
 
 
 def _plain_kind(ann):
-    # Keyed by the repr too: Union[int, float] == Union[float, int], and the
-    # order of the members decides what 5.0 becomes.
     try:
-        key = (ann, repr(ann))
-        if key not in _PLAIN:
-            _PLAIN[key] = _conversion(ann)
-        return _PLAIN[key]
+        if ann not in _PLAIN:
+            _PLAIN[ann] = _conversion(ann)
+        return _PLAIN[ann]
     except TypeError:                        # an unhashable Annotated[] metadata
         return _conversion(ann)
 
@@ -1063,7 +1072,7 @@ def _from_json(v, ann, depth=0, work=None):
         return v
     origin, args = typing.get_origin(ann), typing.get_args(ann)
     if origin is typing.Literal:
-        return v if isinstance(v, (list, dict)) else _literal_members(ann).get(_key(v), v)
+        return _literal_members(ann).get(_key(v), v)
     if origin in (typing.Union, types.UnionType):
         alts = [a for a in args if a is not type(None)]
         if len(alts) == 1:
@@ -1073,19 +1082,18 @@ def _from_json(v, ann, depth=0, work=None):
         failed, plain = None, True
         for a in alts:
             # The first member the value matches, as the check's anyOf found
-            # it. A plain JSON type is decided by its type; anything else by
-            # its own schema, checked under this conversion's budget.
-            u = _unwrap(a)
-            if isinstance(u, type) and u in _PRIM:
-                if _CHECKS[_PRIM[u]](v):
-                    return _from_json(v, u, depth, work)
+            # it, chosen as `_choice` says.
+            how = _choice(a)
+            if how == "type":
+                if _CHECKS[_PRIM[a]](v):
+                    return _from_json(v, a, depth, work)
                 continue
-            plain = plain and u is typing.Any
-            if typing.get_origin(u) is typing.Literal \
-                    or isinstance(u, type) and issubclass(u, enum.Enum):
-                # Its schema is an `enum`: looked up, not checked per element
-                # (a 1000-code Literal in a Union cost 250 us an element).
-                if isinstance(v, (list, dict)) or _key(v) not in _literal_members(u):
+            plain = plain and _unwrap(a) is typing.Any
+            if how == "lookup":
+                # Any JSON value, arrays and objects too: `_key` keys them all
+                # (found by review after 0.6.0: they were skipped, and a
+                # member whose value is an object was never found).
+                if _key(v) not in _literal_members(a):
                     continue
             else:
                 sch = _alt_schema(a)
@@ -1147,6 +1155,22 @@ def _convert(kwargs: dict, hints: dict, schema, *, inline=False) -> dict:
     return out
 
 
+def _choice(a) -> str:
+    """How `_from_json` chooses Union member `a` for a value, the one rule
+    that and `_chooses` share: "type" for a bare str, int, float, bool, list
+    or dict (by the value's JSON type), "lookup" for a bare Enum or Literal
+    (by its members: a 1000-code Literal checked per element cost 250 us),
+    and "schema" for anything else, by its own schema under the conversion's
+    budget. A member with constraints (Annotated[...]) or behind an alias is
+    never bare: its constraints choose it too (found by review after 0.6.0: a
+    value only the next member allowed went to the constrained one)."""
+    if typing.get_origin(a) is typing.Literal or isinstance(a, type) and issubclass(a, enum.Enum):
+        return "lookup"
+    if isinstance(a, type) and a in _PRIM:
+        return "type"
+    return "schema"
+
+
 def _chooses(ann, seen) -> bool:
     """True when converting a value of `ann` can check a Union member's
     schema to choose it (`_from_json`'s `work.check`): the only conversion
@@ -1166,12 +1190,7 @@ def _chooses(ann, seen) -> bool:
         alts = [a for a in args if a is not type(None)]
         if len(alts) == 1:
             return _chooses(alts[0], seen)
-        for a in alts:
-            u = _unwrap(a)
-            if not (isinstance(u, type) and (u in _PRIM or issubclass(u, enum.Enum))
-                    or typing.get_origin(u) is typing.Literal):
-                return True
-        return False
+        return any(_choice(a) == "schema" for a in alts)
     if origin in (list, set, frozenset, tuple, dict):
         return any(_chooses(a, seen) for a in args if a is not Ellipsis)
     return False

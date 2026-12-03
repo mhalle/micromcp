@@ -780,8 +780,31 @@ if node:
     proc = subprocess.run([node, "--check", tmp.name], capture_output=True, text=True)
     os.unlink(tmp.name)
     check("BRIDGE_JS parses (node --check)", (proc.returncode, proc.stderr[:300]), (0, ""))
+    # The bridge against a fake host (bridge_harness.js). Found by review
+    # after 0.6.0: a socket closed while connecting reopened once the open
+    # answered, and mcp.fetch dropped [name, value] headers and read only the
+    # URL and method of a Request.
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tmp:
+        tmp.write(BRIDGE_JS)
+    proc = subprocess.run([node, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                              "bridge_harness.js"), tmp.name],
+                          capture_output=True, text=True, timeout=60)
+    os.unlink(tmp.name)
+    seen = json.loads(proc.stdout or "{}")
+    check("a channel closed while connecting stays closed, and its connection is closed",
+          seen.get("closedWhileConnecting"),
+          {"events": ["close"], "readyState": 3, "calls": ["channel_open", "channel_close"]})
+    fetched = seen.get("fetchForms") or {}
+    check("mcp.fetch reads [name, value] headers: content type and forwarded ones",
+          fetched.get("pairs"), {"method": "POST", "path": "/app/x", "body": '{"a":1}',
+                                 "headers": {"hx-target": "t"},
+                                 "content_type": "application/json"})
+    check("mcp.fetch reads a Headers object", (fetched.get("headers") or {}).get("headers"),
+          {"fx-request": "true"})
+    check("mcp.fetch refuses a Request rather than drop its body", fetched.get("request"),
+          "TypeError")
 else:
-    print("  skip  BRIDGE_JS syntax (node not installed)")
+    print("  skip  BRIDGE_JS syntax and behavior (node not installed)")
 
 # ── django_routes ──────────────────────────────────────────────────────────
 print("django_routes")
@@ -1049,6 +1072,20 @@ def room_left(conn):
 
 
 Channel(cm, "private", guards=[lambda p: p is not None])
+
+
+async def signed_in(p):
+    return p is not None
+
+
+def yielding(p):
+    yield True
+
+
+# Found by review after 0.6.0: an async guard was never awaited, and its
+# coroutine (truthy) admitted everyone.
+Channel(cm, "private_async", guards=[signed_in])
+Channel(cm, "yielding", guards=[yielding])
 small = Channel(cm, "small", max_queue=3)
 brief = Channel(cm, "brief", idle=0.2)
 crpc = client(cm, authenticate=lambda h: {"sub": "u1"}
@@ -1104,6 +1141,12 @@ check("broadcast reaches every open connection",
 check("guards refuse an open", ctool("channel_open", {"channel": "private"})["conn"], None)
 check("guards admit a permitted principal",
       bool(ctool("channel_open", {"channel": "private"}, auth="Bearer t")["conn"]), True)
+check("an async guard refuses an open",
+      ctool("channel_open", {"channel": "private_async"})["conn"], None)
+check("an async guard admits a permitted principal",
+      bool(ctool("channel_open", {"channel": "private_async"}, auth="Bearer t")["conn"]), True)
+check("a guard that yields refuses even a signed-in caller",
+      ctool("channel_open", {"channel": "yielding"}, auth="Bearer t")["conn"], None)
 check("an unknown channel refuses", ctool("channel_open", {"channel": "nowhere"})["conn"], None)
 ctool("channel_close", {"conn": o["conn"]})
 check("close runs on_disconnect", events[-1], ("disconnect", o["conn"]))
@@ -1126,6 +1169,16 @@ y = ctool("channel_open", {"channel": "brief"})
 time.sleep(0.35)
 ctool("channel_open", {"channel": "brief"})             # any channel request sweeps
 check("an idle connection is dropped", ctool("channel_recv", {"conn": y["conn"]})["closed"], True)
+# Found by review after 0.6.0: a connection's own request refreshed it before
+# the sweep looked, so one idle past `idle` came back to life and on_disconnect
+# never ran. Its last activity is set back here, rather than slept out.
+gone = []
+stale = Channel(cm, "stale", idle=1)
+stale.on_disconnect(lambda conn: gone.append(conn.id))
+z = ctool("channel_open", {"channel": "stale"})
+stale._conns[z["conn"]]._seen -= 2
+check("an idle connection's own receive finds it closed, and on_disconnect runs",
+      (ctool("channel_recv", {"conn": z["conn"], "wait": 0})["closed"], gone), (True, [z["conn"]]))
 check("Connection.send takes text", raises(lambda: a and room.connections[0].send({"x": 1}), TypeError),
       "TypeError")
 check("a channel's wait must not be negative",

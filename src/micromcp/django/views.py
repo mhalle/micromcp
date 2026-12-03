@@ -207,7 +207,17 @@ async def _caller(request, login_required, authenticate):
             return Error(INTERNAL_ERROR, "Internal error", 500)
     else:
         user = await _request_user(request)
-    who = principal_for(user)
+    deferred = getattr(user, "get_deferred_fields", None)
+    if callable(deferred) and deferred():
+        # A user loaded with .only() or .defer() reads a deferred field
+        # (`is_active`) with a query, which Django refuses on the event loop
+        # (found by review after 0.6.0: a 500 for a valid caller). Only then
+        # is it read in a thread: every request through Django's one shared
+        # thread would queue them all behind each other.
+        from asgiref.sync import sync_to_async
+        who = await sync_to_async(principal_for, thread_sensitive=True)(user)
+    else:
+        who = principal_for(user)
     if who is None and login_required:
         return Unauthorized()
     return who
@@ -264,7 +274,10 @@ async def _serve(request, server):
                 out = await asyncio.wait_for(work, server.timeout)
             except TimeoutError:
                 log.error("request exceeded timeout=%ss", server.timeout)
-                out = (500, {"jsonrpc": "2.0", "id": None, "error": {
+                # No id, as the WSGI Server answers: the schema's RequestId is
+                # a string or an integer, never null (found by review after
+                # 0.6.0: this sent "id": null, which a strict client refuses).
+                out = (500, {"jsonrpc": "2.0", "error": {
                     "code": INTERNAL_ERROR, "message": "Internal error"}})
         else:
             out = await work

@@ -1,5 +1,111 @@
 # Changelog
 
+## Unreleased
+
+Fixes from an outside review of 0.6.0, each reproduced before it was fixed
+and each with a check that fails without it.
+
+### Security
+- **A channel's `async def` guard was never run.** `Channel(guards=...)`
+  judged what each guard returned by its truth, and a coroutine is truthy:
+  an async guard (`permission_required` from `micromcp.django` among them)
+  admitted every caller, signed in or not. Channel guards are now judged as
+  a tool's are: an awaitable is awaited first, a guard that yields refuses,
+  and one that raises refuses. Present since channels had guards.
+
+### MCP Apps
+- A channel socket closed while it was connecting (`close()`, or the host
+  tearing the widget down) opened anyway once `channel_open` answered: a
+  close event, then an open one, and a poll left running. It now stays
+  closed, and a connection the server opened meanwhile is closed there.
+- **Behavior change:** `mcp.fetch` takes a URL and an init object, and
+  refuses a `Request` with a `TypeError`: it read only a Request's URL and
+  method, and sent the call without its headers and body. Headers given as
+  `[name, value]` pairs are now read (the content type and forwarded headers
+  were lost); every form goes through `Headers`.
+- A channel connection idle past `idle` came back to life when its own
+  widget next called: the call refreshed it before any sweep looked, so it
+  was never closed and `on_disconnect` never ran. The call now finds it
+  closed, and finishes it.
+- The bridge now has behavior tests against a fake host
+  (`tests/bridge_harness.js`, run by the apps suite when Node is installed).
+
+### Core
+- A task cancelled before its first step ran (a `tasks/cancel` that reached
+  the loop first, or a `close()` already scheduled) never ran its cleanup:
+  its `max_tasks` slot was never given back, so with `max_tasks=1` every
+  later task was refused as busy, and after a cancel its record stayed
+  `working`. A task's run is now freed by one callback however its asyncio
+  task ends, and a task takes its first step before its id is answered.
+- A `tasks/cancel` that landed as a task ended, while its end waited for a
+  store thread (a blocking store, a busy aux pool), cancelled the write of
+  the end itself: the record said `working` until it expired, and the
+  result was lost. A store write of something already decided (a task's
+  end, every write of its questions) now runs as a task of its own, and a
+  cancel ends only the wait for it; a run stays where `close()` finds it
+  until its end is written, so a shutdown meanwhile fails it instead of
+  leaving it `working`. Present before 0.6.0.
+- An `ask` cancelled while its question was being written (an
+  `asyncio.wait_for` around it, say) let the next question write go ahead of
+  its own, which then landed last: the task showed a question no handler was
+  waiting for. Question writes now land in turn. Present before 0.6.0.
+- A `tasks/update` whose request went away (a WSGI `timeout=`, a dropped
+  ASGI client) while its answers were being recorded never woke the
+  handler, and a retry found no question outstanding: the task hung until
+  `task_timeout`. The handler is now woken before the answers are recorded.
+  Present before 0.6.0.
+- A job submitted to the worker pool while it shut down could be queued
+  behind the stop markers, and was left with no worker and its future never
+  resolved. Jobs are now queued under the pool's lock.
+- An enum member whose value is an object or an array (`Shape | str`, or
+  `Literal[Shape.BOX]`) was skipped by the member lookup: refused in a union,
+  and handed over as the raw value through a `Literal`. Every JSON value is
+  now looked up. A regression since 0.5.2.
+- **Behavior change:** an `input_schema=` root must say `"type": "object"`,
+  as MCP requires, also beside a root `$ref` (add it to a pydantic recursive
+  model's schema: `{**Model.model_json_schema(), "type": "object"}`). 0.6.0
+  also took a root typed `["object"]` or a bare root `$ref` and published it
+  as given, and one such tool made the whole `tools/list` invalid to a
+  strict client. Both are now refused at registration. The root's type is
+  the one rule: what a root `$ref` names needs no type of its own.
+- `output_schema=True` or `False` is refused at registration: the wire field
+  is a schema object. `True` was published and broke `tools/list`; `False`
+  was dropped unseen. A boolean below the root is still fine. New in 0.6.0.
+- Unions inside a list or dict took shortcuts that handed the handler the
+  wrong type: `list[float | date]` left dates as strs (a regression since
+  0.5.2), and `list[Annotated[int, Gt(10)] | float]` turned `2.0` into `2`.
+  The shortcut now applies only to a union whose every member keeps every
+  value as it is; any other union is converted value by value, as a single
+  argument is.
+- A union member with constraints (`Annotated[str, StringConstraints(...)]`,
+  `Annotated[SomeEnum, Gt(10)]`, a constrained `Literal`) was chosen by its
+  JSON type or by looking the value up among its members, constraints aside:
+  a value only a later member allowed was handed to the handler as the
+  constrained member. One rule now says how a member is chosen, for the
+  conversion and for deciding where it runs: by its JSON type or by lookup
+  only when it is bare, otherwise by its own schema, constraints and all.
+- A TypedDict in a module with `from __future__ import annotations`: its
+  keys' `Required[]`/`NotRequired[]` were read from the class's
+  `__required_keys__`, which misses them there, so an omitted `NotRequired`
+  key was refused and an omitted `Required` key of a `total=False` class
+  reached the handler. Each key's own marker, from the resolved hint, now
+  decides. Present before 0.6.0.
+- When a tool's output check went over the inline budget, the whole step
+  ran again on the worker pool, the result's conversion included: a model's
+  serializer ran twice, and the second serialization was the one sent. The
+  content is now built once and only the check is run again. New in 0.6.0
+  (it was on the hardening list).
+
+### Django
+- A user loaded with `.only(...)` or `.defer(...)` (from `AUTHENTICATE`, or
+  a middleware) had `is_active` read on the event loop, a query Django
+  refuses: a valid caller got a 500. Such a user is now read in a thread; any
+  other is read in place, as before. A regression since 0.5.2.
+- The `500` for a call over `SERVER["timeout"]` under Django's WSGI handler
+  sent `"id": null`, which the schema's request id (a string or an integer)
+  does not allow. It now carries no id, as micromcp's own WSGI server
+  answers. New in 0.6.0.
+
 ## 0.6.0 — 2026-12-02
 
 `input_schema=` on tools, widget views that see the MCP caller as

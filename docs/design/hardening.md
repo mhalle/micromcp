@@ -171,11 +171,8 @@ replaces the toolkit's middleware and backend. What it does not cover:
    `MultipleOf(2.5)` on an `int` accepts 5; a refused `Optional[Annotated[...]]`
    reports "matches none of the allowed types" rather than the constraint.
 
-7. **Output shaping can run twice.** A handler's result is turned into
-   content and checked against its output schema under the same inline
-   budget; when the check overflows, the whole step is rerun on the pool, so
-   a model's serializers run again. New since v0.5.2. Fix: build the content
-   once and restart only the check.
+7. **Output shaping can run twice.** Fixed after 0.6.0: the content is
+   built once, and only the output check is run again on the pool.
 8. **Refusing unexpected names runs on the event loop**, even for a body
    large enough that its parse and check are offloaded. Observed: about
    40 ms for 285,000 unexpected keys (a 4 MB body), on top of a stall of

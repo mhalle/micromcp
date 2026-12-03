@@ -5,7 +5,7 @@ In-process WSGI where a finding is transport-neutral; uvicorn, waitress, and
 gunicorn where it was not.   needs: uvicorn, httpx, waitress, gunicorn, mcp
 """
 import asyncio, contextlib, dataclasses, datetime, enum, io, json, os, signal, socket, subprocess
-import sys, threading, time, types, typing
+import concurrent.futures, queue, sys, threading, time, types, typing
 import httpx
 from micromcp import (MCP, Server, ASGIServer, Context, Principal,
                       PROTOCOL, META_VER, META_CAPS, META_LOG)
@@ -1613,6 +1613,15 @@ def conformance():
         except ValueError as e:
             got = repr(kw) in str(e)
         check(f"output_schema with {kw!r}: refused at registration, naming it", got, True)
+    # Found by review after 0.6.0: `True` was published as the tool's
+    # outputSchema (the wire field is an object), and `False` was dropped.
+    for root in (True, False):
+        try:
+            MCP("s", "1").tool(lambda: {}, name="t", output_schema=root)
+            got = "accepted"
+        except ValueError as e:
+            got = "must be a JSON Schema object" in str(e)
+        check(f"output_schema={root}: refused at registration", got, True)
     m2 = MCP("s", "1")
     try:
         m2.tool(lambda: {}, name="t", output_schema={
@@ -1807,6 +1816,55 @@ def pool_slot():
         running.result(timeout=30)
         check("a pool forked while busy serves in the child", got, True)
         pool.shutdown()
+    # Found by review after 0.6.0: submit() queued its job after letting go of
+    # the lock, so a shutdown() in between queued its stop marker first; the
+    # worker stopped and the job was left with no worker. The schedule is held
+    # open here: the job's put() starts shutdown() and lets it run until it
+    # either ends or waits for the lock, and only then queues the job.
+    class Watched:
+        def __init__(self):
+            self.lock, self.waiting = threading.Lock(), threading.Event()
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                self.waiting.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+    pool = micromcp._Pool(1, "race-test")
+    pool._lock = Watched()
+    stopped = threading.Event()
+
+    class Hooked(queue.SimpleQueue):
+        armed = True
+
+        def put(self, item, *a, **k):
+            if item is not None and Hooked.armed:
+                Hooked.armed = False
+                threading.Thread(target=stop).start()
+                end = time.monotonic() + 30     # the bound only guards a hang
+                while not (stopped.is_set() or pool._lock.waiting.is_set()) \
+                        and time.monotonic() < end:
+                    stopped.wait(0.01)
+            super().put(item, *a, **k)
+
+    def stop():
+        try:
+            pool.shutdown()
+        except BaseException as e:              # noqa: BLE001 - reported below
+            errors.append(e)
+        finally:
+            stopped.set()
+    errors: list = []
+    pool._q = Hooked()
+    fut = pool.submit(int, "5")
+    try:
+        got = fut.result(timeout=30)            # the bound only guards a hang
+    except concurrent.futures.TimeoutError:
+        got = "left with no worker"
+    check("a job submitted as the pool shuts down still runs", got, 5)
+    check("  and the shutdown beside it raised nothing", (stopped.wait(30), errors), (True, []))
 
 
 def checker():
@@ -2087,6 +2145,29 @@ def checker_work(pydantic):
               [_text(go("report", {"bad": b})) for b in (False, True)],
               [{"xs": xs}, f"tool 'report' result does not match its outputSchema: "
                            f"xs[{len(xs) + 1}] matches none of the allowed types"])
+
+    # Found by review after 0.6.0: when the output check went over the
+    # inline budget, the whole step ran again on the pool, the result's
+    # conversion included, so a model's serializer ran twice and the second
+    # serialization was the one sent. Only the check is run again now.
+    dumps = []
+
+    class Dumped:
+        def model_dump(self, mode="python"):
+            dumps.append(mode)
+            return {"xs": xs, "n": len(dumps)}
+
+    m3 = MCP("out-once", "1")
+
+    @m3.tool(output_schema={"type": "object", "properties": {"xs": {"type": "array",
+                                                                  "items": alts}}})
+    async def dumped() -> dict:
+        return Dumped()
+    for T, go in _transports(m3):
+        dumps.clear()
+        r = _text(go("dumped", {}))
+        check(T + "   and the result's serializer runs once, its one output sent",
+              (len(dumps), r.get("n")), (1, 1))
 
     # Each part of the value carried its path as a string, kept in the memo:
     # a long key above a long list cost key length x items (34 GB for a
@@ -2516,6 +2597,124 @@ def checker_derived(pydantic):
                                                       {"n": "x"}, {"n": 1, "day": "soon"})],
               [{"day": "date"}, "Invalid arguments for tool keys: k.n must be integer",
                "Invalid arguments for tool keys: k.day is not a valid date"])
+
+    # Found by review after 0.6.0: under `from __future__ import annotations`
+    # the class's __required_keys__ misses the markers, and was trusted: an
+    # omitted NotRequired key was refused, an omitted Required key of a
+    # total=False class reached the handler.
+    import __future__
+    mod = types.ModuleType("postponed_keys")      # importable, so its hints resolve
+    sys.modules[mod.__name__] = mod
+    ns = mod.__dict__
+    exec(compile("import typing\n"
+                 "class Total(typing.TypedDict):\n"
+                 "    a: int\n"
+                 "    b: typing.NotRequired[int]\n"
+                 "class Partial(typing.TypedDict, total=False):\n"
+                 "    c: typing.Required[int]\n"
+                 "    d: int\n", "<postponed>", "exec",
+                 flags=__future__.annotations.compiler_flag), ns)
+    Total, Partial = ns["Total"], ns["Partial"]
+    m8 = MCP("k8", "1")
+
+    def total(x: Total) -> dict: return dict(x)
+
+    def partial(x: Partial) -> dict: return dict(x)
+    m8.tool(total)
+    m8.tool(partial)
+    for T, go in _transports(m8):
+        check(T + " postponed annotations: a TypedDict key's own marker decides",
+              [_text(go("total", {"x": {"a": 1}})), _text(go("partial", {"x": {"d": 1}})),
+               _text(go("partial", {"x": {"c": 1}}))],
+              [{"a": 1}, "Invalid arguments for tool partial: missing required x.c", {"c": 1}])
+
+    # Found by review after 0.6.0: a union with float among its members was
+    # taken as needing no conversion, so a later member (a date) was never
+    # converted. And a constrained member was chosen by its JSON type alone:
+    # a date string passed through the date member and arrived as the str.
+    from pydantic import StringConstraints
+    m9 = MCP("u9", "1")
+
+    @m9.tool
+    def mixed(xs: list[float | datetime.date], d: dict[str, float | datetime.date]) -> dict:
+        return {"xs": [type(x).__name__ for x in xs], "d": [type(x).__name__ for x in d.values()]}
+
+    @m9.tool
+    def raw_or_day(x: typing.Annotated[str, StringConstraints(pattern="^raw:")] | datetime.date
+                   ) -> dict:
+        return {"x": type(x).__name__}
+    import annotated_types
+    Choice = typing.Annotated[int, annotated_types.Gt(10)] | float
+
+    # Found by review after 0.6.0, one neighbor after another: so every way a
+    # union member is chosen is crossed with constraints and with where the
+    # value sits. A member is a primitive, an Enum or a Literal, bare or under
+    # Gt(10), beside float; the value is 1.0 (only a bare member or float
+    # allows it) or 20 (every member does), alone, in a list, in a dict.
+    class Code(enum.Enum):
+        LOW = 1
+        HIGH = 20
+    gt = annotated_types.Gt(10)
+    members = {"int": int, "Code": Code, "Literal": typing.Literal[1, 20]}
+    mx = MCP("matrix", "1")
+    for label, member in members.items():
+        for constrained in (False, True):
+            u = (typing.Annotated[member, gt] if constrained else member) | float
+
+            def kinds(one: u, many: list[u], keyed: dict[str, u]) -> dict:
+                return {"types": [type(x).__name__ for x in (one, *many, *keyed.values())]}
+            mx.tool(kinds, name=f"{label}_{'gt' if constrained else 'bare'}")
+    for T, go in _transports(mx):
+        got, want = {}, {}
+        for label in members:
+            chosen = "int" if label == "Literal" else label      # a Literal's member is the int
+            for tag, low in (("bare", chosen), ("gt", "float")):
+                for v, kind in ((1.0, low), (20, chosen)):
+                    r = _text(go(f"{label}_{tag}", {"one": v, "many": [v], "keyed": {"k": v}}))
+                    got[f"{label}_{tag} {v}"] = r.get("types", r) if isinstance(r, dict) else r
+                    want[f"{label}_{tag} {v}"] = [kind] * 3
+        check(T + " every union member kind, bare or constrained, alone or in a container, "
+              "takes the member the check chose", got, want)
+    # The values above come out right on the loop or on the pool alike, so
+    # they cannot show which: a conversion that can check a member's schema
+    # must start on the pool (a constrained member, and only that), or one
+    # that goes over INLINE_WORK partway runs its constructors twice.
+    picked = {f"{label}_{tag}": micromcp._converts_by_check(
+        {"x": list[(typing.Annotated[member, gt] if tag == "gt" else member) | float]})
+        for label, member in members.items() for tag in ("bare", "gt")}
+    check("a conversion starts on the pool when, and only when, a member has constraints",
+          picked, {"int_bare": False, "int_gt": True, "Code_bare": False, "Code_gt": True,
+                   "Literal_bare": False, "Literal_gt": True})
+
+    @m9.tool
+    def choices(xs: list[Choice], d: dict[str, Choice], one: Choice = 0) -> dict:
+        return {"xs": [type(x).__name__ for x in xs], "d": [type(x).__name__ for x in d.values()],
+                "one": type(one).__name__}
+    # Found by review after 0.6.0: an enum member whose value is an object or
+    # an array was skipped by the member lookup: refused in a union, and
+    # passed as the raw value through a Literal of it.
+    class Shape(enum.Enum):
+        BOX = {"w": 1, "h": 2}
+        LINE = [1, 2]
+
+    @m9.tool
+    def shapes(x: Shape | str, y: typing.Literal[Shape.BOX] = Shape.BOX) -> dict:
+        return {"x": getattr(x, "name", x), "y": y.name}
+    for T, go in _transports(m9):
+        check(T + " an enum member whose value is an object or array: found in a union "
+              "and in a Literal",
+              [_text(go("shapes", {"x": v, "y": {"w": 1, "h": 2}}))
+               for v in ({"w": 1, "h": 2}, [1, 2], "s")],
+              [{"x": "BOX", "y": "BOX"}, {"x": "LINE", "y": "BOX"}, {"x": "s", "y": "BOX"}])
+        check(T + " in a list or dict too, each value takes the member the check chose",
+              _text(go("choices", {"xs": [2.0, 12.0], "d": {"x": 2.0}, "one": 2.0})),
+              {"xs": ["float", "int"], "d": ["float"], "one": "float"})
+        check(T + " every union member counts: float | date still converts the date",
+              _text(go("mixed", {"xs": [1.5, "2026-12-02"], "d": {"a": 1.5, "b": "2026-12-02"}})),
+              {"xs": ["float", "date"], "d": ["float", "date"]})
+        check(T + " a constrained member is chosen only by a value its constraints allow",
+              [_text(go("raw_or_day", {"x": v})) for v in ("2026-12-02", "raw:x")],
+              [{"x": "date"}, {"x": "str"}])
 
     # `output_schema=` could hide a keyword the checker does not enforce
     # behind a `$ref` to any JSON pointer: only properties, items and $defs

@@ -94,8 +94,6 @@
   // <meta name="mcp-fetch" content="global"> (libraries without a hook, such as Datastar).
   const params = src => { const o = {}; if (src) for (const [k, v] of new URLSearchParams(src)) o[k] = String(v); return o; };
   const FORWARD = /^(hx|fx|datastar)-[a-z0-9-]+$/i;
-  const entries = h => !h ? [] : (typeof h.entries === "function" && !Array.isArray(h) ? [...h.entries()] : Object.entries(h));
-  const header = (h, name) => { for (const [k, v] of entries(h)) if (k.toLowerCase() === name) return String(v); return ""; };
   function bodyText(b) {
     if (b == null) return "";
     if (typeof b === "string") return b;
@@ -104,10 +102,15 @@
     return String(b);
   }
   async function toolFetch(input, init) {
+    // A URL and init only: a Request's own headers and body would be lost (found by review
+    // after 0.6.0), so one is refused rather than half read.
+    if (typeof Request !== "undefined" && input instanceof Request)
+      throw new TypeError("mcp.fetch takes a URL and an init object, not a Request");
     init = init || {};
-    const url = typeof input === "string" ? input : (input && input.url) || String(input);
-    const method = String(init.method || (input && input.method) || "GET").toUpperCase();
-    const json = /json/i.test(header(init.headers, "content-type"));
+    const url = String(input);
+    const method = String(init.method || "GET").toUpperCase();
+    const given = new Headers(init.headers || {});   // an object, [name, value] pairs, or Headers
+    const json = /json/i.test(given.get("content-type") || "");
     const raw = bodyText(init.body);
     let res;
     if (url.startsWith("tool:")) {
@@ -125,7 +128,7 @@
       let path = url;
       if (!path.startsWith("/")) { try { const u = new URL(path); path = u.pathname + u.search; } catch (e) { /* left as is; the route tool refuses it */ } }
       const headers = {};
-      for (const [k, v] of entries(init.headers)) if (FORWARD.test(k)) headers[k.toLowerCase()] = String(v);
+      for (const [k, v] of given) if (FORWARD.test(k)) headers[k] = v;   // Headers yields lowercase names
       const args = {method, path, body: raw, headers};
       if (json) args.content_type = "application/json";
       res = await mcp.callTool(route.content, args);
@@ -230,6 +233,12 @@
     async _open() {
       try {
         const r = (await mcp.callTool("channel_open", {channel: this.channel, params: this._params})).structuredContent || {};
+        if (this.readyState !== MCPWebSocket.CONNECTING) {
+          // close() ran meanwhile and its close event has gone out: a socket never reopens
+          // (found by review after 0.6.0). A connection the server opened is closed there.
+          if (r.conn) mcp.callTool("channel_close", {conn: r.conn}).catch(() => {});
+          return;
+        }
         if (!r.conn) throw new Error("channel " + this.channel + " refused the connection");
         this._conn = r.conn;
         this.readyState = MCPWebSocket.OPEN;
@@ -238,6 +247,7 @@
         if (r.closed) return this._closed(1000, "closed by the server", true);
         this._loop();
       } catch (e) {
+        if (this.readyState >= MCPWebSocket.CLOSING) return;   // closed meanwhile: no error after it
         this._fire("error");
         this._closed(1006, String((e && e.message) || e), false);
       }

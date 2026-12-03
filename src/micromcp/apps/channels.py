@@ -158,7 +158,8 @@ class Channel:
     (run on a worker thread) or async. A callback that raises is logged and its connection
     closed; the widget sees the close, never the exception.
 
-    guards      run on open with the principal; a connection stays bound to its principal
+    guards      run on open with the principal, sync or `async def`, as a tool's guards are;
+                a connection stays bound to its principal
     wait        longest a receive may wait for a frame, in seconds
     idle        a connection unheard from this long is dropped (there is no socket to notice a
                 widget going away); `on_disconnect` runs on a later channel request
@@ -231,24 +232,50 @@ class Channel:
         self.broadcast(json.dumps(value, allow_nan=False, separators=(",", ":")),
                        exclude=exclude)
 
-    def _admits(self, principal) -> bool:
-        try:
-            return all(g(principal) for g in self.guards)
-        except Exception:
-            log.exception("guard for channel %r raised; refusing", self.name)
-            return False
+    async def _admits(self, principal) -> bool:
+        """Every guard says yes, judged as the server judges a tool's: an
+        `async def` guard (or one returning any awaitable) is awaited first,
+        since a coroutine is truthy; a generator is no answer; one that
+        raises refuses. Found by review after 0.6.0: an async guard was never
+        run, and its coroutine admitted everyone."""
+        for g in self.guards:
+            try:
+                ok = g(principal)
+                if inspect.isawaitable(ok):
+                    ok = await ok
+                if inspect.isasyncgen(ok) or inspect.isgenerator(ok):
+                    await ok.aclose() if inspect.isasyncgen(ok) else ok.close()
+                    log.error("guard for channel %r returned a generator (a guard with "
+                              "yield); refusing", self.name)
+                    return False
+                if not ok:
+                    return False
+            except Exception:
+                log.exception("guard for channel %r raised; refusing", self.name)
+                return False
+        return True
 
-    def _get(self, conn_id: str, principal) -> Connection | None:
+    def _idle(self, conn, now) -> bool:
+        return now - conn._seen > self.idle and not conn._waiters
+
+    async def _get(self, conn_id: str, principal) -> Connection | None:
+        """The caller's open connection, its activity refreshed. One idle past
+        `idle` is finished here, as a sweep would (`on_disconnect` runs), not
+        refreshed back to life (found by review after 0.6.0)."""
+        now = time.monotonic()
         with self._lock:
             conn = self._conns.get(conn_id)
         if conn is None or conn._finished or conn.principal != principal:
             return None
-        conn._seen = time.monotonic()
+        if self._idle(conn, now):
+            await self._finish(conn)
+            return None
+        conn._seen = now
         return conn
 
     async def _open(self, principal, params: dict[str, str]) -> Connection | None:
         await self._sweep()
-        if not self._admits(principal):
+        if not await self._admits(principal):
             return None
         with self._lock:
             full = len(self._conns) >= self.max_connections
@@ -294,7 +321,7 @@ class Channel:
             self._swept = now
             stale = [c for c in self._conns.values()
                      if (c.closed and not c._frames)
-                     or (now - c._seen > self.idle and not c._waiters)]
+                     or self._idle(c, now)]
         for conn in stale:
             await self._finish(conn)
 
@@ -302,9 +329,9 @@ class Channel:
 def _channel_tools(mcp, channels: dict) -> None:
     """Register the app-only tools every channel of `mcp` (the `channels` dict) shares."""
 
-    def find(conn_id, principal):
+    async def find(conn_id, principal):
         for channel in list(channels.values()):
-            conn = channel._get(conn_id, principal)
+            conn = await channel._get(conn_id, principal)
             if conn is not None:
                 return channel, conn
         return None, None
@@ -325,7 +352,7 @@ def _channel_tools(mcp, channels: dict) -> None:
     @mcp.tool(name="channel_send", visibility="app")
     async def channel_send(conn: str, data: str, who: Principal):
         """Send one text frame on a connection (widgets only)."""
-        channel, c = find(conn, who)
+        channel, c = await find(conn, who)
         if c is None or c.closed:
             return reply(closed=True)
         try:
@@ -340,7 +367,7 @@ def _channel_tools(mcp, channels: dict) -> None:
     @mcp.tool(name="channel_recv", visibility="app")
     async def channel_recv(conn: str, who: Principal, wait: float = 0):
         """Receive queued frames, waiting up to `wait` seconds for one (widgets only)."""
-        channel, c = find(conn, who)
+        channel, c = await find(conn, who)
         if c is None:
             return reply(frames=[], closed=True)
         await channel._sweep()
@@ -355,7 +382,7 @@ def _channel_tools(mcp, channels: dict) -> None:
     @mcp.tool(name="channel_close", visibility="app")
     async def channel_close(conn: str, who: Principal):
         """Close a connection (widgets only)."""
-        channel, c = find(conn, who)
+        channel, c = await find(conn, who)
         if c is not None:
             await channel._finish(c)
         return reply(closed=True)

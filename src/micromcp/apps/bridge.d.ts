@@ -82,8 +82,9 @@ export interface MCPBridge {
   /** Rejects if the call itself fails (no such tool, bad arguments, timeout); a tool
    *  that ran and failed resolves with `isError: true`. */
   callTool(name: string, args?: Record<string, unknown>): Promise<ToolResult>;
-  /** fetch()-shaped: `tool:name?a=1` calls that tool; other URLs go to the `route=` tool. */
-  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+  /** fetch()-shaped: `tool:name?a=1` calls that tool; other URLs go to the `route=` tool.
+   *  A URL and init only: a Request is refused (TypeError). */
+  fetch(input: string | URL, init?: RequestInit): Promise<Response>;
   /** Tell the model what the user sees (debounced; each update replaces the last). */
   setContext(text: string, data?: Record<string, unknown>, delay?: number): Promise<Outcome>;
   /** Post a message into the conversation as the user (starts a turn). */
