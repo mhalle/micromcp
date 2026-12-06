@@ -803,8 +803,57 @@ if node:
           {"fx-request": "true"})
     check("mcp.fetch refuses a Request rather than drop its body", fetched.get("request"),
           "TypeError")
+    links = seen.get("links") or {}
+    check("mcp.openLink asks the host and reports its answer",
+          (links.get("ok"), links.get("denied")), ("ok", "error: Link opening denied by user"))
+    check("mcp.openLink refuses anything but an absolute http(s) URL",
+          links.get("refused"), ["TypeError"] * 4)
+    check("a click on an https link goes to the host; relative, hypermedia, download, and "
+          "already-handled links are left alone", links.get("clicks"),
+          [True, False, False, False, False])
+    check("... and each opened link is sent once, normalized, and emitted as mcp:link",
+          (links.get("sent"), [e["outcome"] for e in links.get("events") or []]),
+          (["https://example.com/a%20b", "https://example.com/denied", "https://example.com/c"],
+           ["ok", "error: Link opening denied by user", "ok"]))
+    modes = seen.get("displayModes") or {}
+    check("the bridge declares inline alone unless the page says otherwise",
+          (modes.get("defaultDeclared"), modes.get("undeclared"), modes.get("unknown")),
+          (["inline"], "TypeError", "TypeError"))
+    check("the page's display modes are declared in the handshake, unknown names dropped",
+          modes.get("declared"), ["inline", "fullscreen", "pip"])
+    check("mcp.requestDisplayMode resolves to the mode in effect and records it",
+          (modes.get("before"), modes.get("granted"), modes.get("after")),
+          ("inline", "fullscreen", ["fullscreen", "fullscreen"]))
+    check("a mode the host does not offer is not requested",
+          (modes.get("notOffered"), modes.get("requests")), ("fullscreen", ["fullscreen"]))
+    check("a host's own change of mode is merged into mcp.hostContext",
+          modes.get("hostChanged"), ["inline", 2])
+    check("a declined request resolves to the mode still in effect",
+          modes.get("declined"), ["inline", "inline"])
 else:
     print("  skip  BRIDGE_JS syntax and behavior (node not installed)")
+
+# display_modes=: the modes the bridge declares, as a meta element ahead of it.
+doc = Widget("modes", body="<p>x</p>", display_modes=["inline", "fullscreen"]).html
+check("display_modes= is written ahead of the bridge",
+      doc.index('<meta name="mcp-display-modes" content="inline fullscreen">')
+      < doc.index(BRIDGE_JS), True)
+check("inline alone, or nothing, writes no meta",
+      ['name="mcp-display-modes" content' in Widget(f"m{i}", body="<p>x</p>", display_modes=m).html
+       for i, m in enumerate((None, ["inline"]))], [False, False])
+check("display_modes= reaches an html= page with bridge=True, and page()",
+      ('content="fullscreen pip"' in Widget("mh", html="<!doctype html><p>x</p>", bridge=True,
+                                           display_modes=("fullscreen", "pip")).html,
+       'content="inline pip"' in micromcp.apps.page("<p>x</p>",
+                                                    display_modes=["inline", "pip"])),
+      (True, True))
+check("display_modes= with html= needs bridge=True",
+      raises(lambda: Widget("mn", html="<p>x</p>", display_modes=["inline"]), TypeError),
+      "TypeError")
+for label, bad in (("a str", "fullscreen"), ("an unknown mode", ["inline", "huge"]),
+                   ("a repeat", ["inline", "inline"]), ("nothing", []), ("a number", 3)):
+    check(f"display_modes= refuses {label}",
+          raises(lambda: Widget("mb", body="<p>x</p>", display_modes=bad)), "ValueError")
 
 # ── django_routes ──────────────────────────────────────────────────────────
 print("django_routes")

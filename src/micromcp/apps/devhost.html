@@ -5,6 +5,8 @@ body{font:14px system-ui;margin:0;display:grid;grid-template-columns:minmax(320p
 section{padding:12px;overflow:auto}#left{border-right:1px solid #ccc}
 iframe{width:100%;border:1px solid #aaa;border-radius:6px;min-height:120px;background:#fff}
 pre{font:12px ui-monospace,monospace;white-space:pre-wrap;margin:0 0 6px;padding:4px;border-bottom:1px solid #eee}
+iframe.full{position:fixed;inset:0;width:100vw;height:100vh!important;z-index:9;border:0;border-radius:0}
+#exit{display:none;position:fixed;top:8px;right:8px;z-index:10}iframe.full~#exit{display:block}
 .in{color:#063}.out{color:#036}.err{color:#b00}h2{font-size:14px;margin:12px 0 4px}code{font-size:12px}
 </style></head>
 <body>
@@ -13,7 +15,8 @@ pre{font:12px ui-monospace,monospace;white-space:pre-wrap;margin:0 0 6px;padding
   <div id="tools"></div>
   <h2>Widget</h2>
   <iframe id="app" sandbox="allow-scripts"></iframe>
-  <h2>What the model would receive (ui/update-model-context, ui/message)</h2>
+  <button id="exit">exit fullscreen</button>
+  <h2>What the host received (ui/update-model-context, ui/message, ui/open-link)</h2>
   <div id="ctx"></div>
 </section>
 <section><h2>postMessage / MCP log</h2><div id="log"></div></section>
@@ -26,7 +29,7 @@ const P = new URLSearchParams(location.search);
 const ENDPOINT = P.get("mcp") || "/mcp";
 const VER = "2026-07-28";
 const frame = document.getElementById("app");
-let rid = 0, tools = {}, main = null;
+let rid = 0, tools = {}, main = null, appModes = ["inline"], mode = "inline";
 const $log = document.getElementById("log");
 function log(cls, label, obj) {
   const pre = document.createElement("pre"); pre.className = cls;
@@ -71,6 +74,15 @@ function cspTag(csp) {
   return `<meta http-equiv="Content-Security-Policy" content="${policy.join("; ")}">`;
 }
 
+// Fullscreen is the frame over the whole page; pip is not offered. A change made here (the
+// exit button) reaches the widget as a host-context-changed notification, as a host's would.
+function setMode(next, tell) {
+  mode = next;
+  frame.classList.toggle("full", mode === "fullscreen");
+  if (tell) post({jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: {displayMode: mode}});
+}
+document.getElementById("exit").onclick = () => setMode("inline", true);
+
 window.addEventListener("message", async ev => {
   if (ev.source !== frame.contentWindow) return;
   const m = ev.data; if (!m || m.jsonrpc !== "2.0") return;
@@ -78,10 +90,12 @@ window.addEventListener("message", async ev => {
   const reply = (result, error) => post(error ? {jsonrpc: "2.0", id: m.id, error} : {jsonrpc: "2.0", id: m.id, result});
   switch (m.method) {
     case "ui/initialize":
+      appModes = ((m.params || {}).appCapabilities || {}).availableDisplayModes || ["inline"];
       return reply({protocolVersion: "2026-01-26", hostInfo: {name: "micromcp-devhost", version: "0"},
-                    hostCapabilities: {serverTools: {}, serverResources: {}, logging: {}},
+                    hostCapabilities: {serverTools: {}, serverResources: {}, logging: {}, openLinks: {}},
                     hostContext: {theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
-                                  displayMode: "inline", toolInfo: {tool: main}}});
+                                  displayMode: mode, availableDisplayModes: ["inline", "fullscreen"],
+                                  toolInfo: {tool: main}}});
     case "ui/notifications/initialized": {
       const args = JSON.parse(P.get("args") || "{}");
       post({jsonrpc: "2.0", method: "ui/notifications/tool-input", params: {arguments: args}});
@@ -111,6 +125,20 @@ window.addEventListener("message", async ev => {
     case "ui/message":
       addCtx("message", JSON.stringify(m.params));
       return reply({});
+    case "ui/open-link": {                       // shown, not opened: you click it
+      const url = String((m.params || {}).url);
+      if (!/^https?:\/\//i.test(url)) return reply(null, {code: -32000, message: "Invalid URL"});
+      const pre = document.createElement("pre"), a = document.createElement("a");
+      a.href = a.textContent = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      pre.append(new Date().toLocaleTimeString() + " open-link: ", a);
+      document.getElementById("ctx").prepend(pre);
+      return reply({});
+    }
+    case "ui/request-display-mode": {            // the answer is the mode in effect, changed or not
+      const want = (m.params || {}).mode;
+      if (["inline", "fullscreen"].includes(want) && appModes.includes(want)) setMode(want, false);
+      return reply({mode});
+    }
     case "ui/notifications/size-changed":
       frame.style.height = Math.min(Number(m.params.height) || 0, 2000) + "px"; return;
     default:

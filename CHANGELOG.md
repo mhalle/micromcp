@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### MCP Apps
+- `mcp.openLink(url)` asks the host to open an absolute http(s) URL
+  (`ui/open-link`), and a click on an `<a href="https://...">` in a widget
+  now goes the same way. Before, such a click navigated the sandboxed frame
+  itself, replacing the widget. Relative links, links with `hx-*`/`fx-*` or
+  `download` attributes, and clicks a page handler already prevented are
+  left alone.
+- `Widget(display_modes=[...])` declares the modes a widget can be shown in
+  (`inline`, `fullscreen`, `pip`), and `mcp.requestDisplayMode(mode)` asks
+  the host for one (`ui/request-display-mode`), resolving to the mode in
+  effect. `mcp.displayMode` is the current mode, mirrored on the root
+  element as `data-mcp-display-mode`. Without `display_modes=` a widget
+  declares `inline` alone, as before.
+- The bridge merges `ui/notifications/host-context-changed` into
+  `mcp.hostContext` (it applied the update but kept the handshake's copy),
+  and container dimensions without a `maxHeight` now clear an earlier cap.
+- The dev host lists opened links and offers `inline` and `fullscreen`.
+- Checked in the dev host with a browser; not yet in Claude.
+
 ## 0.6.1 — 2026-12-03
 
 Fixes from three rounds of outside review of 0.6.0, each reproduced before

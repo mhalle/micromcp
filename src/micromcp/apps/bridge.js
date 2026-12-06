@@ -20,9 +20,18 @@
   function emit(method, params) {
     for (const fn of handlers[method] || []) { try { fn(params || {}); } catch (e) { console.error(e); } }
   }
+  // The display modes this page declares in the handshake: Widget(display_modes=...) writes
+  // them as <meta name="mcp-display-modes">, and a host never switches a page to one it did
+  // not declare.
+  const MODES = ["inline", "fullscreen", "pip"];
+  const modesMeta = document.querySelector('meta[name="mcp-display-modes"]');
+  const declared = modesMeta ? String(modesMeta.content).split(/\s+/).filter(m => MODES.includes(m)) : [];
+  if (!declared.length) declared.push("inline");
   let resolveReady, rejectReady;
   const mcp = window.mcp = {
     hostCapabilities: null, hostInfo: null, hostContext: null, request, notify, status,
+    displayModes: declared.slice(),
+    get displayMode() { return (mcp.hostContext && mcp.hostContext.displayMode) || "inline"; },
     ready: new Promise((res, rej) => { resolveReady = res; rejectReady = rej; }),
     on(method, fn) { (handlers[method] ||= []).push(fn); },
     callTool(name, args) {
@@ -40,8 +49,12 @@
     if (ctx.theme) root.style.colorScheme = ctx.theme;
     const v = (ctx.styles && ctx.styles.variables) || {};
     for (const [k, val] of Object.entries(v)) if (typeof val === "string") root.style.setProperty(k, val);
-    const dims = ctx.containerDimensions || {};
-    if (dims.maxHeight) root.style.maxHeight = typeof dims.maxHeight === "number" ? dims.maxHeight + "px" : dims.maxHeight;
+    // New dimensions replace the old ones: a cap set for the inline view must not outlive it.
+    const dims = ctx.containerDimensions;
+    if (dims) root.style.maxHeight = !dims.maxHeight ? ""
+      : typeof dims.maxHeight === "number" ? dims.maxHeight + "px" : dims.maxHeight;
+    // For CSS: :root[data-mcp-display-mode="fullscreen"] { ... }
+    if (MODES.includes(ctx.displayMode)) root.setAttribute("data-mcp-display-mode", ctx.displayMode);
   }
   function reportSize() {
     if (!initialized) return;
@@ -62,14 +75,17 @@
       else send({jsonrpc: "2.0", id: m.id, error: {code: -32601, message: "method not found"}});
       emit(m.method, m.params); return;
     }
-    if (m.method === "ui/notifications/host-context-changed") { applyHostContext(m.params); reportSize(); }
+    if (m.method === "ui/notifications/host-context-changed") {     // a partial update: merge it
+      mcp.hostContext = {...mcp.hostContext, ...m.params};
+      applyHostContext(m.params); reportSize();
+    }
     if (m.method) emit(m.method, m.params);
   });
   const domReady = new Promise(r => document.readyState === "loading"
     ? document.addEventListener("DOMContentLoaded", r, {once: true}) : r());
   const info = {name: document.title || "micromcp-app", version: "0"};
   request("ui/initialize", {appInfo: info, clientInfo: info, protocolVersion: APP_PROTOCOL,
-                            appCapabilities: {availableDisplayModes: ["inline"]}}, 10000)
+                            appCapabilities: {availableDisplayModes: declared}}, 10000)
     .then(async res => {
       mcp.hostCapabilities = res.hostCapabilities || {};
       mcp.hostInfo = res.hostInfo || null;
@@ -199,6 +215,50 @@
     e.preventDefault();
     mcp.say(el.getAttribute("data-mcp-say")).then(r => status("message to the model: " + r));
   });
+  // Links. A sandboxed frame cannot open a window, and following a link would navigate the
+  // widget itself away, so the host opens it (ui/open-link); it may ask the user first, hence
+  // the long timeout. Resolves to "ok" or "error: ...", and emits mcp:link.
+  mcp.openLink = async url => {
+    let u = null;
+    try { u = new URL(String(url)); } catch (e) { /* relative, or not a URL */ }
+    if (!u || !/^https?:$/.test(u.protocol))
+      throw new TypeError("mcp.openLink takes an absolute http(s) URL, not " + url);
+    await mcp.ready;
+    let outcome;
+    try { await request("ui/open-link", {url: u.href}, 120000); outcome = "ok"; }
+    catch (e) { outcome = "error: " + e.message; }
+    emit("mcp:link", {outcome, url: u.href});
+    return outcome;
+  };
+  document.addEventListener("click", e => {      // <a href="https://...">: opened by the host
+    if (e.defaultPrevented || e.button) return;   // the page, or its hypermedia library, took it
+    const a = e.target.closest && e.target.closest("a[href]");
+    if (!a || a.hasAttribute("download")) return;
+    if ([...a.attributes].some(at => /^(data-)?(hx|fx)-/.test(at.name))) return;
+    const href = a.getAttribute("href");
+    if (!/^https?:\/\//i.test(href)) return;
+    e.preventDefault();
+    mcp.openLink(href).then(r => { if (r !== "ok") status("link not opened: " + r); },
+                            err => status("link not opened: " + err.message));
+  });
+  // Display modes (ui/request-display-mode). Resolves to the mode now in effect, which is not
+  // always the one asked for: a host that does not offer it, or declines, answers with the
+  // current one. A mode the page did not declare is refused here, since the host would refuse it.
+  mcp.requestDisplayMode = async mode => {
+    if (!MODES.includes(mode)) throw new TypeError("display modes are " + MODES.join(", ") + ", not " + mode);
+    if (!declared.includes(mode))
+      throw new TypeError("this widget did not declare display mode " + mode
+                          + ": pass it in Widget(display_modes=[...])");
+    await mcp.ready;
+    const offered = (mcp.hostContext || {}).availableDisplayModes;
+    if (Array.isArray(offered) && !offered.includes(mode)) return mcp.displayMode;
+    const res = await request("ui/request-display-mode", {mode}, 30000);
+    const got = MODES.includes(res.mode) ? res.mode : mcp.displayMode;
+    mcp.hostContext = {...mcp.hostContext, displayMode: got};
+    applyHostContext({displayMode: got});
+    reportSize();
+    return got;
+  };
   // Channels: a WebSocket-compatible socket over the server's channel_* tools (see
   // micromcp.apps.Channel). mcp.channel(name, params) opens one; mcp.WebSocket is the constructor,
   // for libraries that take one ("mcp:<channel>?query"). Frames are text, as on a WebSocket;

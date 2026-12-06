@@ -254,8 +254,24 @@ def _read(value, what):
     return value
 
 
-def _bridge_parts(route, fetch) -> list:
+_DISPLAY_MODES = ("inline", "fullscreen", "pip")
+
+
+def _bridge_parts(route, fetch, display_modes=None) -> list:
     """The bridge's settings, as the meta elements it reads."""
+    if display_modes is not None:
+        bad = (f"display_modes is a list drawn from {', '.join(_DISPLAY_MODES)}, "
+               f"got {display_modes!r}")
+        if isinstance(display_modes, str):
+            raise ValueError(bad)
+        try:
+            display_modes = list(display_modes)
+        except TypeError:
+            raise ValueError(bad) from None
+        if not display_modes \
+                or not all(isinstance(m, str) and m in _DISPLAY_MODES for m in display_modes) \
+                or len(set(display_modes)) != len(display_modes):
+            raise ValueError(bad)
     if fetch not in ("hooks", "global"):
         raise ValueError("fetch must be 'hooks' (htmx, fixi) or 'global' (replace window.fetch)")
     if route is not None and (not isinstance(route, str) or not _NAME_RE.fullmatch(route)):
@@ -265,6 +281,8 @@ def _bridge_parts(route, fetch) -> list:
         parts.append(f'<meta name="mcp-route" content="{_html.escape(route)}">')
     if fetch == "global":
         parts.append('<meta name="mcp-fetch" content="global">')
+    if display_modes and display_modes != ["inline"]:        # inline alone is the default
+        parts.append(f'<meta name="mcp-display-modes" content="{" ".join(display_modes)}">')
     return parts
 
 
@@ -303,13 +321,13 @@ class _Start(HTMLParser):
             self.doctype = self._at() + len(decl) + 3        # "<!" decl ">"
 
 
-def _with_bridge(doc, route, fetch) -> str:
+def _with_bridge(doc, route, fetch, display_modes=None) -> str:
     """A complete document with the bridge, and its settings, first in its head."""
     if BRIDGE_JS in doc:
         raise ValueError("html already carries micromcp's bridge; leave bridge=True off")
     # The bridge carries its own charset, since 16 KB of it would otherwise push the
     # page's own <meta charset> past the 1024 bytes a browser prescans for one.
-    prelude = ('<meta charset="utf-8">' + "".join(_bridge_parts(route, fetch))
+    prelude = ('<meta charset="utf-8">' + "".join(_bridge_parts(route, fetch, display_modes))
                + _script(BRIDGE_JS))
     start = _Start(doc)
     at = next((p for p in (start.head, start.html, start.doctype) if p is not None), 0)
@@ -728,13 +746,13 @@ def _leftovers(what, checked, passed):
 
 
 def _document(body, *, title, head, scripts, modules, styles, route, fetch, imports=None,
-              escape_scripts=False):
+              escape_scripts=False, display_modes=None):
     """The widget page and the https origins it loads from."""
     body, head = _markup(_read(body, "body"), "body"), _markup(head, "head")
     if not issubclass(type(title), str):
         raise TypeError("title must be a str")
     title = str.__str__(title)           # plain text: a Markup title would be escaped twice
-    settings = _bridge_parts(route, fetch)
+    settings = _bridge_parts(route, fetch, display_modes)
     origins = set()
     parts = ['<meta charset="utf-8">', f"<title>{_html.escape(title)}</title>", *settings]
     for item in _items(styles):
@@ -781,7 +799,8 @@ def _document(body, *, title, head, scripts, modules, styles, route, fetch, impo
 
 def page(body: HTMLLike, *, title: str = "", head: HTMLLike = "",
          scripts=(), modules=(), styles=(), imports: dict | None = None,
-         route: str | None = None, fetch: str = "hooks", escape_scripts: bool = False) -> str:
+         route: str | None = None, fetch: str = "hooks", escape_scripts: bool = False,
+         display_modes=None) -> str:
     """A complete widget document around `body`: `styles`, `head`, the
     `imports` map and `BRIDGE_JS` in the head, then `body`, then `scripts` and
     `modules` in order, so a script can reach the page's elements. Each
@@ -793,11 +812,13 @@ def page(body: HTMLLike, *, title: str = "", head: HTMLLike = "",
     (Datastar) reach tools through `window.fetch`. `body` and `head` are a
     str or an object with `__html__`, as for `fragment`; `body` may also be a
     path. `escape_scripts=True` rewrites `</script` inside inlined scripts as
-    `<\\/script` instead of refusing them. A page that loads a relative URL is
-    refused here as it is in `Widget`. Most code wants `Widget`."""
+    `<\\/script` instead of refusing them. `display_modes` lists the modes
+    the page declares to the host (`inline`, `fullscreen`, `pip`). A page
+    that loads a relative URL is refused here as it is in `Widget`. Most code
+    wants `Widget`."""
     doc = _document(body, title=title, head=head, scripts=scripts, modules=modules,
                     styles=styles, route=route, fetch=fetch, imports=imports,
-                    escape_scripts=escape_scripts)[0]
+                    escape_scripts=escape_scripts, display_modes=display_modes)[0]
     _check_urls(doc, "page()")
     return doc
 
@@ -816,7 +837,12 @@ class Widget:
              import map become `csp.resourceDomains` entries automatically
     html     a complete document used verbatim, such as a bundler's single-file
              build: bring your own bridge, or `bridge=True` to put micromcp's
-             first in its head (`route`/`fetch` then apply to it)
+             first in its head (`route`/`fetch`/`display_modes` then apply to it)
+    display_modes
+             the modes the page declares to the host, from `inline`,
+             `fullscreen`, and `pip`; `inline` alone by default. A host
+             never switches a page to a mode it did not declare, so
+             `mcp.requestDisplayMode("fullscreen")` needs it listed here
     csp      extra `_meta.ui.csp` origins: connectDomains, resourceDomains,
              frameDomains, baseUriDomains
     border   `_meta.ui.prefersBorder`
@@ -838,7 +864,8 @@ class Widget:
                  imports: dict | None = None, route: str | None = None, fetch: str = "hooks",
                  csp: dict | None = None,
                  border: bool | None = None, uri: str | None = None,
-                 bridge: bool = False, escape_scripts: bool = False):
+                 bridge: bool = False, escape_scripts: bool = False,
+                 display_modes=None):
         if not isinstance(name, str) or not _WIDGET_NAME_RE.fullmatch(name):
             raise ValueError(f"widget name {name!r}: letters, digits, '.', '_' and '-' only")
         self.name, self.title, self.route = name, title or name, route
@@ -855,19 +882,20 @@ class Widget:
             if scripts or modules or styles or head or imports or escape_scripts:
                 raise TypeError("Widget(html=...) is used verbatim; scripts/modules/styles/"
                                 "head/imports/escape_scripts apply only to body=")
-            if not bridge and (route or fetch != "hooks"):
-                raise TypeError("route/fetch are settings of micromcp's bridge: with html=, "
-                                "they need bridge=True")
+            if not bridge and (route or fetch != "hooks" or display_modes is not None):
+                raise TypeError("route/fetch/display_modes are settings of micromcp's bridge: "
+                                "with html=, they need bridge=True")
             self.html, origins = _markup(_read(html, "html"), "html"), set()
             if bridge:
-                self.html = _with_bridge(self.html, route, fetch)
+                self.html = _with_bridge(self.html, route, fetch, display_modes)
         else:
             if bridge:
                 raise TypeError("a body= page always carries the bridge; bridge= is for html=")
             self.html, origins = _document(body, title=self.title, head=head, scripts=scripts,
                                            modules=modules, styles=styles, route=route,
                                            fetch=fetch, imports=imports,
-                                           escape_scripts=escape_scripts)
+                                           escape_scripts=escape_scripts,
+                                           display_modes=display_modes)
         what = f"widget {name!r}"
         inline = _check_urls(self.html, what)
         if any(_script_state(s) == 2 for s in inline):

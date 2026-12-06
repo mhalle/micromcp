@@ -20,9 +20,15 @@ export interface ToolResult {
   [key: string]: unknown;
 }
 
-/** The host's context: theme, style variables, container size. */
+/** How the host presents the widget. */
+export type DisplayMode = "inline" | "fullscreen" | "pip";
+
+/** The host's context: theme, style variables, container size, display mode. */
 export interface HostContext {
   theme?: string;
+  displayMode?: DisplayMode;
+  /** The modes this host offers; absent when it does not say. */
+  availableDisplayModes?: string[];
   styles?: { variables?: Record<string, string> };
   containerDimensions?: { maxHeight?: number | string; [key: string]: unknown };
   [key: string]: unknown;
@@ -89,12 +95,25 @@ export interface MCPBridge {
   setContext(text: string, data?: Record<string, unknown>, delay?: number): Promise<Outcome>;
   /** Post a message into the conversation as the user (starts a turn). */
   say(text: string): Promise<Outcome>;
+  /** Ask the host to open an absolute http(s) URL (it may ask the user first). Any other
+   *  URL rejects with a TypeError. Clicks on `<a href="https://...">` go through this. */
+  openLink(url: string | URL): Promise<Outcome>;
+  /** The modes this page declared in the handshake, from `Widget(display_modes=...)`. */
+  readonly displayModes: DisplayMode[];
+  /** The mode in effect, kept current from the host's context. */
+  readonly displayMode: DisplayMode;
+  /** Ask the host for a display mode; resolves to the mode now in effect, which may not be
+   *  the one asked for. A mode the page did not declare rejects with a TypeError. */
+  requestDisplayMode(mode: DisplayMode): Promise<DisplayMode>;
   /** Open a socket on a server Channel. */
   channel(name: string, params?: Record<string, string>): MCPWebSocket;
   /** The socket constructor, for libraries that take a WebSocket implementation. */
   WebSocket: MCPWebSocketConstructor;
   on(method: "mcp:context", fn: (event: { outcome: Outcome; text: string; data?: unknown }) => void): void;
   on(method: "mcp:say", fn: (event: { outcome: Outcome; text: string }) => void): void;
+  on(method: "mcp:link", fn: (event: { outcome: Outcome; url: string }) => void): void;
+  /** Partial updates to the host's context, a change of display mode among them. */
+  on(method: "ui/notifications/host-context-changed", fn: (params: HostContext) => void): void;
   /** Host notifications and requests, by JSON-RPC method (e.g. "ui/notifications/tool-result"). */
   on(method: string, fn: (params: any) => void): void;
   /** A raw JSON-RPC request to the host. */
