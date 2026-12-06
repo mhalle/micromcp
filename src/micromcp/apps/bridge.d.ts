@@ -96,14 +96,17 @@ export interface MCPBridge {
   /** Post a message into the conversation as the user (starts a turn). */
   say(text: string): Promise<Outcome>;
   /** Ask the host to open an absolute http(s) URL (it may ask the user first). Any other
-   *  URL rejects with a TypeError. Clicks on `<a href="https://...">` go through this. */
+   *  URL, or one with credentials, rejects with a TypeError; a failed handshake rejects too.
+   *  Clicks on http(s) links go through this. */
   openLink(url: string | URL): Promise<Outcome>;
-  /** The modes this page declared in the handshake, from `Widget(display_modes=...)`. */
-  readonly displayModes: DisplayMode[];
+  /** The modes this page declared in the handshake, from `Widget(display_modes=...)`;
+   *  `inline` is always among them. */
+  readonly displayModes: readonly DisplayMode[];
   /** The mode in effect, kept current from the host's context. */
   readonly displayMode: DisplayMode;
-  /** Ask the host for a display mode; resolves to the mode now in effect, which may not be
-   *  the one asked for. A mode the page did not declare rejects with a TypeError. */
+  /** Ask the host for a display mode; resolves to the mode now in effect, which is the
+   *  current one when the host does not offer it, declines, fails, or does not answer.
+   *  A mode the page did not declare rejects with a TypeError; a failed handshake rejects too. */
   requestDisplayMode(mode: DisplayMode): Promise<DisplayMode>;
   /** Open a socket on a server Channel. */
   channel(name: string, params?: Record<string, string>): MCPWebSocket;

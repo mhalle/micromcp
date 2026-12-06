@@ -803,33 +803,74 @@ if node:
           {"fx-request": "true"})
     check("mcp.fetch refuses a Request rather than drop its body", fetched.get("request"),
           "TypeError")
-    links = seen.get("links") or {}
-    check("mcp.openLink asks the host and reports its answer",
-          (links.get("ok"), links.get("denied")), ("ok", "error: Link opening denied by user"))
-    check("mcp.openLink refuses anything but an absolute http(s) URL",
-          links.get("refused"), ["TypeError"] * 4)
-    check("a click on an https link goes to the host; relative, hypermedia, download, and "
-          "already-handled links are left alone", links.get("clicks"),
-          [True, False, False, False, False])
-    check("... and each opened link is sent once, normalized, and emitted as mcp:link",
-          (links.get("sent"), [e["outcome"] for e in links.get("events") or []]),
-          (["https://example.com/a%20b", "https://example.com/denied", "https://example.com/c"],
-           ["ok", "error: Link opening denied by user", "ok"]))
-    modes = seen.get("displayModes") or {}
-    check("the bridge declares inline alone unless the page says otherwise",
-          (modes.get("defaultDeclared"), modes.get("undeclared"), modes.get("unknown")),
-          (["inline"], "TypeError", "TypeError"))
-    check("the page's display modes are declared in the handshake, unknown names dropped",
-          modes.get("declared"), ["inline", "fullscreen", "pip"])
-    check("mcp.requestDisplayMode resolves to the mode in effect and records it",
+    links = seen.get("links")
+    links = links if isinstance(links, dict) else {"crashed": links}
+    check("the links scenario ran", links.get("crashed"), None)
+    check("mcp.openLink asks the host and reports its answer, for https and http",
+          (links.get("ok"), links.get("denied")),
+          (["ok", "ok"], "error: Link opening denied by user"))
+    check("mcp.openLink refuses anything but an absolute http(s) URL without credentials",
+          links.get("refused"), ["TypeError"] * 6)
+    clicks = links.get("clicks") or {}
+    check("a click on a link that leaves for an http(s) address is taken, however it is written",
+          {k: clicks.get(k) for k in ("https", "httpUpper", "leadingSpace", "oneSlash",
+                                      "protocolRelative", "hypermediaAttrUnhandled", "download",
+                                      "area", "middle")},
+          dict.fromkeys(("https", "httpUpper", "leadingSpace", "oneSlash", "protocolRelative",
+                         "hypermediaAttrUnhandled", "download", "area", "middle"), True))
+    check("... and left alone: a right click, a click the page prevented, a link being edited, "
+          "a relative link, another scheme, and what is not a link",
+          {k: clicks.get(k) for k in ("right", "pagePrevented", "editable", "relative", "mailto",
+                                      "notALink")},
+          dict.fromkeys(("right", "pagePrevented", "editable", "relative", "mailto", "notALink"),
+                        False))
+    check("a #fragment scrolls instead of reloading the frame",
+          (clicks.get("fragment"), links.get("scrolled")), (True, ["part 1"]))
+    check("a malformed http(s) link is stopped and reported",
+          (clicks.get("malformed"), links.get("malformedStatus")),
+          (True, "link not opened: not a URL: https://:bad/"))
+    check("a link the host refused is reported in the status element",
+          (links.get("deniedClick"), links.get("deniedStatus")),
+          (True, "link not opened: Link opening denied by user"))
+    check("each link is sent once, normalized, and a URL still waiting is not sent again",
+          links.get("sent"),
+          ["https://example.com/a%20b", "http://example.com/plain", "https://example.com/denied",
+           "https://example.com/silent"]
+          + [f"http{'' if i == 2 else 's'}://example.com/c{i}" for i in range(1, 10)]
+          + ["https://example.com/denied2"])
+    check("mcp:link carries each outcome and its URL",
+          (links.get("events") or [])[:3],
+          [["ok", "https://example.com/a%20b"], ["ok", "http://example.com/plain"],
+           ["error: Link opening denied by user", "https://example.com/denied"]])
+    check("with a <base href>, a relative link leaves the widget and a #fragment does not",
+          (links.get("based"), links.get("basedSent")),
+          ([True, True], ["https://cdn.example.com/app/docs/page"]))
+    modes = seen.get("displayModes")
+    modes = modes if isinstance(modes, dict) else {"crashed": modes}
+    check("the display modes scenario ran", modes.get("crashed"), None)
+    check("a page that declares nothing is inline, and says so everywhere",
+          (modes.get("plain"), modes.get("undeclared")),
+          ({"declared": ["inline"], "displayModes": ["inline"], "frozen": True,
+            "mode": "inline", "attr": "inline"}, "TypeError"))
+    check("declared modes reach the handshake in a fixed order, inline always among them",
+          (modes.get("declared"), modes.get("unknown")),
+          (["inline", "fullscreen", "pip"], "TypeError"))
+    check("mcp.requestDisplayMode resolves to the mode in effect; the inline height cap "
+          "stays behind",
           (modes.get("before"), modes.get("granted"), modes.get("after")),
-          ("inline", "fullscreen", ["fullscreen", "fullscreen"]))
+          (["inline", "300px"], "fullscreen", ["fullscreen", "fullscreen", ""]))
     check("a mode the host does not offer is not requested",
           (modes.get("notOffered"), modes.get("requests")), ("fullscreen", ["fullscreen"]))
-    check("a host's own change of mode is merged into mcp.hostContext",
-          modes.get("hostChanged"), ["inline", 2])
-    check("a declined request resolves to the mode still in effect",
-          modes.get("declined"), ["inline", "inline"])
+    check("a host's own change of mode is merged, applied, and passed to mcp.on",
+          modes.get("hostChanged"), ["inline", "inline", "300px", 2, ["inline"]])
+    check("new container dimensions without a maxHeight clear the cap",
+          modes.get("capCleared"), "")
+    check("an unknown mode or a junk update from the host changes nothing",
+          modes.get("unknownFromHost"), ["inline", "inline", False])
+    check("a host that declines, fails, or answers out of turn leaves the mode as it was",
+          modes.get("unmoved"),
+          dict.fromkeys(("declined", "failed", "undeclaredAnswer", "garbage"),
+                        ["inline", "inline"]))
 else:
     print("  skip  BRIDGE_JS syntax and behavior (node not installed)")
 
@@ -841,19 +882,39 @@ check("display_modes= is written ahead of the bridge",
 check("inline alone, or nothing, writes no meta",
       ['name="mcp-display-modes" content' in Widget(f"m{i}", body="<p>x</p>", display_modes=m).html
        for i, m in enumerate((None, ["inline"]))], [False, False])
-check("display_modes= reaches an html= page with bridge=True, and page()",
-      ('content="fullscreen pip"' in Widget("mh", html="<!doctype html><p>x</p>", bridge=True,
-                                           display_modes=("fullscreen", "pip")).html,
-       'content="inline pip"' in micromcp.apps.page("<p>x</p>",
-                                                    display_modes=["inline", "pip"])),
-      (True, True))
-check("display_modes= with html= needs bridge=True",
-      raises(lambda: Widget("mn", html="<p>x</p>", display_modes=["inline"]), TypeError),
-      "TypeError")
+check("display_modes= reaches an html= page with bridge=True, and page(); inline is always "
+      "declared, and the order is fixed whatever was passed",
+      ('content="inline fullscreen pip"' in Widget(
+          "mh", html="<!doctype html><p>x</p>", bridge=True,
+          display_modes=("pip", "fullscreen")).html,
+       'content="inline pip"' in micromcp.apps.page("<p>x</p>", display_modes=iter(["pip"])),
+       Widget("ms", body="<p>x</p>", display_modes={"pip", "fullscreen", "inline"}).display_modes,
+       Widget("mn0", body="<p>x</p>").display_modes),
+      (True, True, ("inline", "fullscreen", "pip"), ("inline",)))
+for label, kw in (("a value", {"display_modes": ["inline"]}), ("an empty list", {"display_modes": []})):
+    check(f"display_modes= with html= needs bridge=True, given {label}",
+          raises(lambda: Widget("mn", html="<p>x</p>", **kw), (TypeError, ValueError)),
+          "ValueError" if not kw["display_modes"] else "TypeError")
+
+
+class _Sly(str):                        # equal to "pip" whatever it holds
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return str.__eq__(other, "pip")
+
+
 for label, bad in (("a str", "fullscreen"), ("an unknown mode", ["inline", "huge"]),
-                   ("a repeat", ["inline", "inline"]), ("nothing", []), ("a number", 3)):
+                   ("a mode this module does not know", ["modal"]),
+                   ("a repeat", ["inline", "inline"]), ("nothing", []), ("a number", 3),
+                   ("a non-str item", ["inline", 3]),
+                   ("a str subclass that only compares equal", [_Sly('"><script>')])):
     check(f"display_modes= refuses {label}",
           raises(lambda: Widget("mb", body="<p>x</p>", display_modes=bad)), "ValueError")
+check("listening for a host notification is not taken for a second client",
+      (lambda h: (Widget("listens", body="<p>x</p>", scripts=[
+          'mcp.on("ui/notifications/host-context-changed", p => 0);']), h())[1])(
+          lambda: [m for m in heard if "'listens'" in m]), [])
 
 # ── django_routes ──────────────────────────────────────────────────────────
 print("django_routes")

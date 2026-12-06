@@ -4,22 +4,33 @@
 
 ### MCP Apps
 - `mcp.openLink(url)` asks the host to open an absolute http(s) URL
-  (`ui/open-link`), and a click on an `<a href="https://...">` in a widget
-  now goes the same way. Before, such a click navigated the sandboxed frame
-  itself, replacing the widget. Relative links, links with `hx-*`/`fx-*` or
-  `download` attributes, and clicks a page handler already prevented are
-  left alone.
+  (`ui/open-link`), and a click on a link that leaves the widget for one now
+  goes the same way: `<a>` and `<area>`, HTML or SVG, inside shadow roots,
+  by primary or middle button. Before, such a click navigated the sandboxed
+  frame itself, replacing the widget, and a middle click opened a window
+  past the host. The bridge decides after the page's own handlers and its
+  hypermedia library, and leaves a click any of them prevented. A
+  `#fragment` link scrolls instead of reloading the frame. A URL still
+  waiting for its answer is not sent twice.
 - `Widget(display_modes=[...])` declares the modes a widget can be shown in
-  (`inline`, `fullscreen`, `pip`), and `mcp.requestDisplayMode(mode)` asks
-  the host for one (`ui/request-display-mode`), resolving to the mode in
-  effect. `mcp.displayMode` is the current mode, mirrored on the root
-  element as `data-mcp-display-mode`. Without `display_modes=` a widget
-  declares `inline` alone, as before.
+  (`fullscreen`, `pip`; `inline` is always declared), and
+  `mcp.requestDisplayMode(mode)` asks the host for one
+  (`ui/request-display-mode`), resolving to the mode in effect.
+  `mcp.displayMode` is the current mode, mirrored on the root element as
+  `data-mcp-display-mode`. Without `display_modes=` a widget declares
+  `inline` alone, as before.
 - The bridge merges `ui/notifications/host-context-changed` into
-  `mcp.hostContext` (it applied the update but kept the handshake's copy),
-  and container dimensions without a `maxHeight` now clear an earlier cap.
-- The dev host lists opened links and offers `inline` and `fullscreen`.
-- Checked in the dev host with a browser; not yet in Claude.
+  `mcp.hostContext` (it applied the update but kept the handshake's copy).
+  The host's `containerDimensions.maxHeight` now caps the inline view only,
+  and new dimensions without one clear an earlier cap.
+- A widget that listens for a host notification
+  (`mcp.on("ui/notifications/...")`) is no longer warned about as carrying a
+  second MCP Apps client; only the handshake's own names are a sign of one.
+- The dev host lists opened links, offers `inline` and `fullscreen`, and
+  announces each change of mode to the widget.
+- Reviewed by three adversarial testers before release; their reproductions
+  pass against this version. Checked in the dev host and against scripted
+  hosts in a browser, with htmx 4 and fixi; not yet in Claude.
 
 ## 0.6.1 — 2026-12-03
 

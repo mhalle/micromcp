@@ -18,10 +18,12 @@ if (typeof CloseEvent === "undefined") {        // Node before 23
 // A bridge in its own window, talking to a host whose answer to each tools/call
 // is `answer(name, args)`: a value, or a promise the scenario resolves later.
 // `modes` is the page's <meta name="mcp-display-modes">; `host(method, params)` answers the
-// ui/ requests a scenario cares about (a value, or {error}), and `hostContext` is the host's.
+// ui/ requests a scenario cares about (a value, {error}, or a promise), `hostContext` and
+// `hostCapabilities` are the host's, and `base` gives the page a <base href>.
 function bridge(answer, {route = "django_http", modes = null, host: hostAnswer = null,
-                         hostContext = undefined} = {}) {
-  const listeners = [], calls = [], sent = [], clicks = [];
+                         hostContext = undefined, hostCapabilities = {}, base = null} = {}) {
+  const listeners = [], calls = [], sent = [], scrolled = [];
+  const dom = {document: [], capture: [], bubble: []};      // click and auxclick listeners
   const host = {
     postMessage(m) {
       if (m.method) sent.push([m.method, m.params]);
@@ -29,7 +31,7 @@ function bridge(answer, {route = "django_http", modes = null, host: hostAnswer =
       const reply = result => Promise.resolve(result).then(r =>
         listeners.forEach(fn => fn({source: host, data: r && r.error
           ? {jsonrpc: "2.0", id: m.id, error: r.error} : {jsonrpc: "2.0", id: m.id, result: r}})));
-      if (m.method === "ui/initialize") return reply({hostCapabilities: {}, hostContext});
+      if (m.method === "ui/initialize") return reply({hostCapabilities, hostContext});
       const own = hostAnswer && hostAnswer(m.method, m.params);
       if (own !== undefined && own !== null) return reply(own);
       if (m.method === "tools/call") {
@@ -42,16 +44,27 @@ function bridge(answer, {route = "django_http", modes = null, host: hostAnswer =
   const el = () => ({style: {setProperty() {}}, getBoundingClientRect: () => ({height: 10}),
                      dispatchEvent() {}, attrs: {},
                      setAttribute(k, v) { this.attrs[k] = v; }});
+  const statusEl = {textContent: ""};
   const window = {
     parent: host, innerWidth: 300,
-    addEventListener: (type, fn) => { if (type === "message") listeners.push(fn); },
+    addEventListener(type, fn, capture) {
+      if (type === "message") listeners.push(fn);
+      else if (type === "click" || type === "auxclick") dom[capture ? "capture" : "bubble"].push([type, fn]);
+    },
+    removeEventListener(type, fn) {
+      dom.bubble = dom.bubble.filter(l => !(l[0] === type && l[1] === fn));
+    },
   };
   const document = {
     readyState: "complete", title: "t", documentElement: el(), body: el(),
-    addEventListener: (type, fn) => { if (type === "click") clicks.push(fn); },
+    baseURI: base || "http://host.invalid/devhost",       // a srcdoc page inherits its host's
+    addEventListener: (type, fn) => { if (type === "click") dom.document.push([type, fn]); },
     querySelectorAll: () => [],
+    getElementById: id => ({scrollIntoView: () => scrolled.push(id)}),
     querySelector: sel => sel.includes("mcp-route") ? {content: route}
-      : sel.includes("mcp-display-modes") && modes ? {content: modes} : null,
+      : sel.includes("mcp-display-modes") && modes ? {content: modes}
+      : sel === "[data-mcp-status]" ? statusEl
+      : sel === "base[href]" && base ? {} : null,
   };
   const context = vm.createContext({
     window, document, console, setTimeout, clearTimeout, Promise, URL, URLSearchParams,
@@ -61,17 +74,25 @@ function bridge(answer, {route = "django_http", modes = null, host: hostAnswer =
   vm.runInContext(source, context);
   const notifyApp = (method, params) =>
     listeners.forEach(fn => fn({source: host, data: {jsonrpc: "2.0", method, params}}));
-  // A click on <a ...attrs>; returns whether the bridge took it (preventDefault).
-  const click = (attrs, {prevented = false} = {}) => {
-    const a = {attributes: Object.keys(attrs).map(name => ({name})),
-               hasAttribute: k => k in attrs, getAttribute: k => attrs[k]};
-    const e = {defaultPrevented: prevented, button: 0,
-               target: {closest: sel => sel === "a[href]" && "href" in attrs ? a : null},
+  // A click on a link with these attributes, dispatched as a browser does: window on the way
+  // down, then `page` (a handler of the page's, wherever it sits), document, and window on the
+  // way up. Returns whether the bridge prevented the default action.
+  const click = (attrs, {type = "click", button = 0, tag = "a", editable = false, page = null} = {}) => {
+    const a = {nodeType: 1, localName: tag, isContentEditable: editable,
+               hasAttribute: k => k in attrs, getAttribute: k => k in attrs ? attrs[k] : null,
+               hasAttributeNS: () => false, getAttributeNS: () => null};
+    let byPage = false;
+    const e = {type, button, defaultPrevented: false, target: {closest: () => null},
+               composedPath: () => [a, document, window],
                preventDefault() { this.defaultPrevented = true; }};
-    clicks.forEach(fn => fn(e));
-    return e.defaultPrevented && !prevented;
+    for (const [t, fn] of dom.capture.slice()) if (t === type) fn(e);
+    if (page) { page(e); byPage = e.defaultPrevented; }
+    for (const [t, fn] of dom.document.slice()) if (t === type) fn(e);
+    for (const [t, fn] of dom.bubble.slice()) if (t === type) fn(e);
+    return e.defaultPrevented && !byPage;
   };
-  return {mcp: window.mcp, calls, sent, notifyApp, click, root: document.documentElement};
+  return {mcp: window.mcp, calls, sent, notifyApp, click, scrolled, statusEl,
+          root: document.documentElement};
 }
 
 const tick = () => new Promise(r => setTimeout(r, 0));
@@ -112,58 +133,105 @@ async function fetchForms() {
 }
 
 async function links() {
-  const b = bridge(() => ({}), {host: (method, p) => method !== "ui/open-link" ? null
-    : p.url.includes("denied") ? {error: {code: -32000, message: "Link opening denied by user"}} : {}});
+  const b = bridge(() => ({}), {hostCapabilities: {openLinks: {}},
+    host: (method, p) => method !== "ui/open-link" ? null
+      : p.url.includes("denied") ? {error: {code: -32000, message: "Link opening denied by user"}}
+      : p.url.includes("silent") ? new Promise(() => {}) : {}});
   await b.mcp.ready;
   const out = {}, events = [];
-  b.mcp.on("mcp:link", e => events.push(e));
-  out.ok = await b.mcp.openLink("https://example.com/a b");
+  b.mcp.on("mcp:link", e => events.push([e.outcome, e.url]));
+  out.ok = [await b.mcp.openLink("https://example.com/a b"), await b.mcp.openLink("http://example.com/plain")];
   out.denied = await b.mcp.openLink("https://example.com/denied");
   out.refused = [];
-  for (const url of ["/relative", "javascript:alert(1)", "mailto:a@example.com", "ftp://example.com/x"]) {
+  for (const url of ["/relative", "//example.com/x", "javascript:alert(1)", "mailto:a@example.com",
+                     "ftp://example.com/x", "https://user:pw@example.com/"]) {
     try { await b.mcp.openLink(url); out.refused.push("accepted"); } catch (e) { out.refused.push(e.name); }
   }
-  out.clicks = [b.click({href: "https://example.com/c"}),                 // taken
-                b.click({href: "/app/x"}),                                // a relative link: left
-                b.click({href: "https://example.com/d", "hx-get": "/x"}), // the library's
-                b.click({href: "https://example.com/e", download: ""}),
-                b.click({href: "https://example.com/f"}, {prevented: true})];
+  for (let i = 0; i < 3; i++) b.mcp.openLink("https://example.com/silent");   // one request, not three
+  const prevent = e => e.preventDefault();
+  out.clicks = {
+    https: b.click({href: "https://example.com/c1"}),
+    httpUpper: b.click({href: "HTTP://Example.com/c2"}),
+    leadingSpace: b.click({href: " https://example.com/c3"}),
+    oneSlash: b.click({href: "https:/example.com/c4"}),
+    protocolRelative: b.click({href: "//example.com/c5"}),
+    hypermediaAttrUnhandled: b.click({href: "https://example.com/c6", "hx-x": ""}),
+    download: b.click({href: "https://example.com/c7", download: ""}),
+    area: b.click({href: "https://example.com/c8"}, {tag: "area"}),
+    middle: b.click({href: "https://example.com/c9"}, {type: "auxclick", button: 1}),
+    right: b.click({href: "https://example.com/no1"}, {type: "auxclick", button: 2}),
+    pagePrevented: b.click({href: "https://example.com/no2"}, {page: prevent}),
+    editable: b.click({href: "https://example.com/no3"}, {editable: true}),
+    relative: b.click({href: "/app/x"}),
+    mailto: b.click({href: "mailto:a@example.com"}),
+    notALink: b.click({href: "https://example.com/no4"}, {tag: "span"}),
+    fragment: b.click({href: "#part%201"}),
+    malformed: b.click({href: "https://:bad/"}),
+  };
+  out.malformedStatus = b.statusEl.textContent;
+  out.deniedClick = b.click({href: "https://example.com/denied2"});
   for (let i = 0; i < 5; i++) await tick();
+  out.deniedStatus = b.statusEl.textContent;
+  out.scrolled = b.scrolled;
   out.events = events;
   out.sent = b.sent.filter(m => m[0] === "ui/open-link").map(m => m[1].url);
+  // A relative link is the widget's own unless the page has a <base href> that takes it out.
+  const based = bridge(() => ({}), {base: "https://cdn.example.com/app/"});
+  await based.mcp.ready;
+  out.based = [based.click({href: "docs/page"}), based.click({href: "#top"})];
+  for (let i = 0; i < 5; i++) await tick();
+  out.basedSent = based.sent.filter(m => m[0] === "ui/open-link").map(m => m[1].url);
   return out;
 }
 
 async function displayModes() {
   const out = {};
-  // A page that declared nothing: inline only, and asking for more is refused before the host.
+  const grant = (method, p) => method === "ui/request-display-mode" ? {mode: p.mode} : null;
+  // A page that declared nothing, in a host that says nothing: inline, and it stays there.
   let b = bridge(() => ({}));
   await b.mcp.ready;
-  out.defaultDeclared = b.sent[0][1].appCapabilities.availableDisplayModes;
+  out.plain = {declared: b.sent[0][1].appCapabilities.availableDisplayModes,
+               displayModes: b.mcp.displayModes, frozen: Object.isFrozen(b.mcp.displayModes),
+               mode: b.mcp.displayMode, attr: b.root.attrs["data-mcp-display-mode"]};
   try { await b.mcp.requestDisplayMode("fullscreen"); out.undeclared = "accepted"; }
   catch (e) { out.undeclared = e.name; }
+  // Declared, and granted by the host. inline is declared whatever the page listed.
+  b = bridge(() => ({}), {modes: "pip fullscreen bogus fullscreen", host: grant,
+                          hostContext: {displayMode: "inline", containerDimensions: {maxHeight: 300},
+                                        availableDisplayModes: ["inline", "fullscreen"]}});
+  await b.mcp.ready;
+  const seen = [];
+  b.mcp.on("ui/notifications/host-context-changed", p => seen.push(p.displayMode));
+  out.declared = b.sent[0][1].appCapabilities.availableDisplayModes;
   try { await b.mcp.requestDisplayMode("huge"); out.unknown = "accepted"; }
   catch (e) { out.unknown = e.name; }
-  // Declared, and granted by the host.
-  b = bridge(() => ({}), {modes: "inline fullscreen pip bogus",
-                          hostContext: {displayMode: "inline", availableDisplayModes: ["inline", "fullscreen"]},
-                          host: (method, p) => method === "ui/request-display-mode" ? {mode: p.mode} : null});
-  await b.mcp.ready;
-  out.declared = b.sent[0][1].appCapabilities.availableDisplayModes;
-  out.before = b.mcp.displayMode;
+  out.before = [b.mcp.displayMode, b.root.style.maxHeight];
   out.granted = await b.mcp.requestDisplayMode("fullscreen");
-  out.after = [b.mcp.displayMode, b.root.attrs["data-mcp-display-mode"]];
+  // The inline view's height cap does not follow the widget into fullscreen.
+  out.after = [b.mcp.displayMode, b.root.attrs["data-mcp-display-mode"], b.root.style.maxHeight];
   // pip is declared but the host does not offer it: the current mode, and nothing sent.
   out.notOffered = await b.mcp.requestDisplayMode("pip");
   out.requests = b.sent.filter(m => m[0] === "ui/request-display-mode").map(m => m[1].mode);
-  // The user leaves fullscreen with the host's own control.
+  // The user leaves fullscreen with the host's own control: merged, applied, and passed on.
   b.notifyApp("ui/notifications/host-context-changed", {displayMode: "inline"});
-  out.hostChanged = [b.mcp.displayMode, b.mcp.hostContext.availableDisplayModes.length];
-  // A host that declines answers with the mode still in effect.
-  b = bridge(() => ({}), {modes: "inline fullscreen", hostContext: {displayMode: "inline"},
-                          host: method => method === "ui/request-display-mode" ? {mode: "inline"} : null});
-  await b.mcp.ready;
-  out.declined = [await b.mcp.requestDisplayMode("fullscreen"), b.mcp.displayMode];
+  out.hostChanged = [b.mcp.displayMode, b.root.attrs["data-mcp-display-mode"], b.root.style.maxHeight,
+                     b.mcp.hostContext.availableDisplayModes.length, seen.slice()];
+  b.notifyApp("ui/notifications/host-context-changed", {containerDimensions: {width: 400}});
+  out.capCleared = b.root.style.maxHeight;
+  b.notifyApp("ui/notifications/host-context-changed", {displayMode: "theatre"});
+  b.notifyApp("ui/notifications/host-context-changed", "junk");
+  out.unknownFromHost = [b.mcp.displayMode, b.root.attrs["data-mcp-display-mode"],
+                         Object.keys(b.mcp.hostContext).includes("0")];
+  // Hosts that decline, fail, or answer with a mode the page never declared: nothing changes.
+  out.unmoved = {};
+  for (const [name, reply] of Object.entries({
+    declined: {mode: "inline"}, failed: {error: {code: -32601, message: "Method not found"}},
+    undeclaredAnswer: {mode: "pip"}, garbage: {mode: 7}})) {
+    b = bridge(() => ({}), {modes: "inline fullscreen",
+                            host: method => method === "ui/request-display-mode" ? reply : null});
+    await b.mcp.ready;
+    out.unmoved[name] = [await b.mcp.requestDisplayMode("fullscreen"), b.mcp.displayMode];
+  }
   return out;
 }
 

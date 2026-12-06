@@ -22,16 +22,20 @@
   }
   // The display modes this page declares in the handshake: Widget(display_modes=...) writes
   // them as <meta name="mcp-display-modes">, and a host never switches a page to one it did
-  // not declare.
+  // not declare. inline is always among them: it is where every widget starts and returns.
   const MODES = ["inline", "fullscreen", "pip"];
   const modesMeta = document.querySelector('meta[name="mcp-display-modes"]');
-  const declared = modesMeta ? String(modesMeta.content).split(/\s+/).filter(m => MODES.includes(m)) : [];
-  if (!declared.length) declared.push("inline");
+  const named = modesMeta ? String(modesMeta.content).split(/\s+/) : [];
+  const declared = MODES.filter(m => m === "inline" || named.includes(m));
+  const record = x => (x && typeof x === "object" && !Array.isArray(x)) ? x : null;
   let resolveReady, rejectReady;
   const mcp = window.mcp = {
     hostCapabilities: null, hostInfo: null, hostContext: null, request, notify, status,
-    displayModes: declared.slice(),
-    get displayMode() { return (mcp.hostContext && mcp.hostContext.displayMode) || "inline"; },
+    displayModes: Object.freeze(declared.slice()),
+    get displayMode() {                        // a mode this bridge knows, whatever the host said
+      const mode = mcp.hostContext && mcp.hostContext.displayMode;
+      return MODES.includes(mode) ? mode : "inline";
+    },
     ready: new Promise((res, rej) => { resolveReady = res; rejectReady = rej; }),
     on(method, fn) { (handlers[method] ||= []).push(fn); },
     callTool(name, args) {
@@ -43,18 +47,22 @@
     const pushed = ((res && res._meta) || {})["micromcp/context"];
     if (pushed && typeof pushed === "object") mcp.setContext(pushed.text, pushed.data);
   }
+  // `ctx` is the whole context or a partial update of it; what depends on the whole (the
+  // display mode, and the height cap, which belongs to the inline view alone) is read from
+  // mcp.hostContext, which the caller has already brought up to date.
+  let capped = false;
   function applyHostContext(ctx) {
-    if (!ctx) return;
     const root = document.documentElement;
+    ctx = record(ctx) || {};
     if (ctx.theme) root.style.colorScheme = ctx.theme;
     const v = (ctx.styles && ctx.styles.variables) || {};
     for (const [k, val] of Object.entries(v)) if (typeof val === "string") root.style.setProperty(k, val);
-    // New dimensions replace the old ones: a cap set for the inline view must not outlive it.
-    const dims = ctx.containerDimensions;
-    if (dims) root.style.maxHeight = !dims.maxHeight ? ""
-      : typeof dims.maxHeight === "number" ? dims.maxHeight + "px" : dims.maxHeight;
+    const dims = (mcp.hostContext || {}).containerDimensions;
+    const cap = mcp.displayMode === "inline" && dims && dims.maxHeight;
+    if (cap) { root.style.maxHeight = typeof cap === "number" ? cap + "px" : cap; capped = true; }
+    else if (capped) { root.style.maxHeight = ""; capped = false; }
     // For CSS: :root[data-mcp-display-mode="fullscreen"] { ... }
-    if (MODES.includes(ctx.displayMode)) root.setAttribute("data-mcp-display-mode", ctx.displayMode);
+    root.setAttribute("data-mcp-display-mode", mcp.displayMode);
   }
   function reportSize() {
     if (!initialized) return;
@@ -76,7 +84,7 @@
       emit(m.method, m.params); return;
     }
     if (m.method === "ui/notifications/host-context-changed") {     // a partial update: merge it
-      mcp.hostContext = {...mcp.hostContext, ...m.params};
+      mcp.hostContext = {...mcp.hostContext, ...record(m.params)};
       applyHostContext(m.params); reportSize();
     }
     if (m.method) emit(m.method, m.params);
@@ -89,7 +97,7 @@
     .then(async res => {
       mcp.hostCapabilities = res.hostCapabilities || {};
       mcp.hostInfo = res.hostInfo || null;
-      mcp.hostContext = res.hostContext || null;
+      mcp.hostContext = record(res.hostContext);
       applyHostContext(res.hostContext);
       notify("ui/notifications/initialized", {});
       initialized = true;
@@ -217,33 +225,83 @@
   });
   // Links. A sandboxed frame cannot open a window, and following a link would navigate the
   // widget itself away, so the host opens it (ui/open-link); it may ask the user first, hence
-  // the long timeout. Resolves to "ok" or "error: ...", and emits mcp:link.
+  // the long timeout, cut short for a host that never said it opens links. Resolves to "ok"
+  // or "error: ...", and emits mcp:link. A URL already waiting for its answer is not sent again.
+  const opening = new Map();
   mcp.openLink = async url => {
     let u = null;
     try { u = new URL(String(url)); } catch (e) { /* relative, or not a URL */ }
     if (!u || !/^https?:$/.test(u.protocol))
       throw new TypeError("mcp.openLink takes an absolute http(s) URL, not " + url);
+    if (u.username || u.password)
+      throw new TypeError("mcp.openLink takes a URL without credentials (user@host)");
     await mcp.ready;
-    let outcome;
-    try { await request("ui/open-link", {url: u.href}, 120000); outcome = "ok"; }
-    catch (e) { outcome = "error: " + e.message; }
-    emit("mcp:link", {outcome, url: u.href});
-    return outcome;
+    const href = u.href;
+    if (opening.has(href)) return opening.get(href);
+    const wait = (mcp.hostCapabilities || {}).openLinks ? 120000 : 10000;
+    const sent = request("ui/open-link", {url: href}, wait)
+      .then(() => "ok", e => "error: " + e.message)
+      .then(outcome => { opening.delete(href); emit("mcp:link", {outcome, url: href}); return outcome; });
+    opening.set(href, sent);
+    return sent;
   };
-  document.addEventListener("click", e => {      // <a href="https://...">: opened by the host
-    if (e.defaultPrevented || e.button) return;   // the page, or its hypermedia library, took it
-    const a = e.target.closest && e.target.closest("a[href]");
-    if (!a || a.hasAttribute("download")) return;
-    if ([...a.attributes].some(at => /^(data-)?(hx|fx)-/.test(at.name))) return;
-    const href = a.getAttribute("href");
-    if (!/^https?:\/\//i.test(href)) return;
+  // Clicks on links. The link is found on the way down (through shadow roots; <a> and <area>,
+  // HTML or SVG), and judged on the way back up by a listener put last on window each time, so
+  // that every handler of the page and of its hypermedia library has had its say: a click one
+  // of them prevented is theirs. What is left and leads to an http(s) address goes to the host;
+  // a #fragment scrolls. A middle click is an auxclick, and would open a window past the host.
+  const XLINK = "http://www.w3.org/1999/xlink";
+  const linkOf = e => (e.composedPath ? e.composedPath() : []).find(n => n && n.nodeType === 1
+    && (n.localName === "a" || n.localName === "area")
+    && (n.hasAttribute("href") || n.hasAttributeNS(XLINK, "href"))) || null;
+  function destination(raw) {                    // the http(s) URL a link leaves the widget for
+    let u = null;
+    try { u = new URL(raw); }                    // absolute as a browser reads it: " https://x", "https:/x"
+    catch (e) {
+      try {
+        if (/^[\x00-\x20]*[\/\\]{2}/.test(raw)) u = new URL(raw, "https://widget.invalid/");
+        else if (document.querySelector("base[href]")) u = new URL(raw, document.baseURI);
+      } catch (e2) { /* not a URL */ }
+    }
+    return u && /^https?:$/.test(u.protocol) ? u : null;
+  }
+  function judge(e) {
+    if (e.defaultPrevented) return;              // the page, or its hypermedia library, took it
+    if (e.type === "click" ? e.button : e.button !== 1) return;
+    const a = linkOf(e);
+    if (!a || a.isContentEditable) return;       // a link being edited is text
+    const raw = a.hasAttribute("href") ? a.getAttribute("href") : a.getAttributeNS(XLINK, "href");
+    if (/^[\x00-\x20]*#/.test(raw)) {            // in the page: the frame must not reload for it
+      e.preventDefault();
+      let id = raw.trim().slice(1);
+      try { id = decodeURIComponent(id); } catch (e2) { /* as written */ }
+      const el = id ? document.getElementById(id) : document.documentElement;
+      if (el && el.scrollIntoView) el.scrollIntoView();
+      return;
+    }
+    const u = destination(raw);
+    if (!u) {                                    // https://:bad/ leads only to an error page
+      if (/^[\x00-\x20]*https?:/i.test(raw)) { e.preventDefault(); status("link not opened: not a URL: " + raw.trim()); }
+      return;
+    }
+    const target = a.getAttribute("target");     // a frame of the page's own takes its link
+    if (target && !/^_(blank|self|parent|top)$/i.test(target)
+        && [...document.querySelectorAll("iframe[name]")].some(f => f.getAttribute("name") === target)) return;
     e.preventDefault();
-    mcp.openLink(href).then(r => { if (r !== "ok") status("link not opened: " + r); },
-                            err => status("link not opened: " + err.message));
-  });
+    const failed = why => status("link not opened: " + why);
+    mcp.openLink(u.href).then(r => { if (r !== "ok") failed(r.replace(/^error: /, "")); },
+                              err => failed(err.message));
+  }
+  for (const type of ["click", "auxclick"])
+    window.addEventListener(type, e => {         // on the way down: go last on the way up
+      if (!linkOf(e)) return;
+      window.removeEventListener(type, judge);
+      window.addEventListener(type, judge);
+    }, true);
   // Display modes (ui/request-display-mode). Resolves to the mode now in effect, which is not
-  // always the one asked for: a host that does not offer it, or declines, answers with the
-  // current one. A mode the page did not declare is refused here, since the host would refuse it.
+  // always the one asked for: a host that does not offer it, declines, fails, or does not
+  // answer leaves the current one. A mode the page did not declare is refused here, since
+  // the host would refuse it.
   mcp.requestDisplayMode = async mode => {
     if (!MODES.includes(mode)) throw new TypeError("display modes are " + MODES.join(", ") + ", not " + mode);
     if (!declared.includes(mode))
@@ -252,12 +310,15 @@
     await mcp.ready;
     const offered = (mcp.hostContext || {}).availableDisplayModes;
     if (Array.isArray(offered) && !offered.includes(mode)) return mcp.displayMode;
-    const res = await request("ui/request-display-mode", {mode}, 30000);
-    const got = MODES.includes(res.mode) ? res.mode : mcp.displayMode;
-    mcp.hostContext = {...mcp.hostContext, displayMode: got};
-    applyHostContext({displayMode: got});
-    reportSize();
-    return got;
+    let res;
+    try { res = await request("ui/request-display-mode", {mode}, 30000); }
+    catch (e) { return mcp.displayMode; }
+    if (declared.includes(res.mode) && res.mode !== mcp.displayMode) {
+      mcp.hostContext = {...mcp.hostContext, displayMode: res.mode};
+      applyHostContext({});
+      reportSize();
+    }
+    return mcp.displayMode;
   };
   // Channels: a WebSocket-compatible socket over the server's channel_* tools (see
   // micromcp.apps.Channel). mcp.channel(name, params) opens one; mcp.WebSocket is the constructor,

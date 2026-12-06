@@ -34,6 +34,7 @@ import pathlib
 import re
 import weakref
 from html.parser import HTMLParser
+from collections.abc import Iterable
 from typing import Any, Protocol
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -257,21 +258,29 @@ def _read(value, what):
 _DISPLAY_MODES = ("inline", "fullscreen", "pip")
 
 
+def _display_modes(given) -> tuple:
+    """The modes a page declares, from `display_modes=`: this module's own
+    constants, in a fixed order whatever order (or set) they came in, with
+    `inline` always among them, since every widget starts there and must be
+    able to return."""
+    if given is None:
+        return ("inline",)
+    bad = f"display_modes is a list drawn from {', '.join(_DISPLAY_MODES)}, got {given!r}"
+    try:
+        items = list(given)
+    except TypeError:
+        raise ValueError(bad) from None
+    if not items or not all(isinstance(m, str) for m in items):
+        raise ValueError(bad)
+    names = [str.__str__(m) for m in items]      # the text itself, however a subclass compares
+    if len(set(names)) != len(names) or not set(names) <= set(_DISPLAY_MODES):
+        raise ValueError(bad)
+    return tuple(m for m in _DISPLAY_MODES if m == "inline" or m in names)
+
+
 def _bridge_parts(route, fetch, display_modes=None) -> list:
     """The bridge's settings, as the meta elements it reads."""
-    if display_modes is not None:
-        bad = (f"display_modes is a list drawn from {', '.join(_DISPLAY_MODES)}, "
-               f"got {display_modes!r}")
-        if isinstance(display_modes, str):
-            raise ValueError(bad)
-        try:
-            display_modes = list(display_modes)
-        except TypeError:
-            raise ValueError(bad) from None
-        if not display_modes \
-                or not all(isinstance(m, str) and m in _DISPLAY_MODES for m in display_modes) \
-                or len(set(display_modes)) != len(display_modes):
-            raise ValueError(bad)
+    display_modes = _display_modes(display_modes)
     if fetch not in ("hooks", "global"):
         raise ValueError("fetch must be 'hooks' (htmx, fixi) or 'global' (replace window.fetch)")
     if route is not None and (not isinstance(route, str) or not _NAME_RE.fullmatch(route)):
@@ -281,7 +290,7 @@ def _bridge_parts(route, fetch, display_modes=None) -> list:
         parts.append(f'<meta name="mcp-route" content="{_html.escape(route)}">')
     if fetch == "global":
         parts.append('<meta name="mcp-fetch" content="global">')
-    if display_modes and display_modes != ["inline"]:        # inline alone is the default
+    if display_modes != ("inline",):                         # inline alone is the default
         parts.append(f'<meta name="mcp-display-modes" content="{" ".join(display_modes)}">')
     return parts
 
@@ -357,8 +366,9 @@ _RAW_TEXT = {"script", "style", "textarea", "title", "xmp", "noscript", "noembed
              "noframes", "iframe"}
 _FOREIGN = {"svg", "math"}                  # a <base> in there is not the page's base
 # How another MCP Apps client shows up in a page: the handshake it speaks, the
-# package it came from, or the global it installs.
-_OTHER_CLIENT_RE = re.compile(r"ui/notifications/|ui/initialize|modelcontextprotocol"
+# package it came from, or the global it installs. Other ui/notifications/ names are
+# what a page listens for through this bridge (mcp.on), so they are no sign of one.
+_OTHER_CLIENT_RE = re.compile(r"ui/notifications/initialized|ui/initialize|modelcontextprotocol"
                               r"|mcp-?apps|window\.mcp\s*=|globalThis\.mcp\s*=", re.I)
 _SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*:", re.I)
 _SPECIAL_RE = re.compile(r"https?:(?!//)", re.I)   # `http:x` is x, resolved against the page
@@ -800,7 +810,7 @@ def _document(body, *, title, head, scripts, modules, styles, route, fetch, impo
 def page(body: HTMLLike, *, title: str = "", head: HTMLLike = "",
          scripts=(), modules=(), styles=(), imports: dict | None = None,
          route: str | None = None, fetch: str = "hooks", escape_scripts: bool = False,
-         display_modes=None) -> str:
+         display_modes: Iterable[str] | None = None) -> str:
     """A complete widget document around `body`: `styles`, `head`, the
     `imports` map and `BRIDGE_JS` in the head, then `body`, then `scripts` and
     `modules` in order, so a script can reach the page's elements. Each
@@ -842,7 +852,8 @@ class Widget:
              the modes the page declares to the host, from `inline`,
              `fullscreen`, and `pip`; `inline` alone by default. A host
              never switches a page to a mode it did not declare, so
-             `mcp.requestDisplayMode("fullscreen")` needs it listed here
+             `mcp.requestDisplayMode("fullscreen")` needs it listed here;
+             `inline` is always declared. Kept as the `display_modes` tuple
     csp      extra `_meta.ui.csp` origins: connectDomains, resourceDomains,
              frameDomains, baseUriDomains
     border   `_meta.ui.prefersBorder`
@@ -865,10 +876,11 @@ class Widget:
                  csp: dict | None = None,
                  border: bool | None = None, uri: str | None = None,
                  bridge: bool = False, escape_scripts: bool = False,
-                 display_modes=None):
+                 display_modes: Iterable[str] | None = None):
         if not isinstance(name, str) or not _WIDGET_NAME_RE.fullmatch(name):
             raise ValueError(f"widget name {name!r}: letters, digits, '.', '_' and '-' only")
         self.name, self.title, self.route = name, title or name, route
+        self.display_modes = _display_modes(display_modes)
         self.uri = f"ui://{name}" if uri is None else uri
         if not isinstance(self.uri, str) or not self.uri.startswith("ui://") \
                 or "{" in self.uri or len(self.uri) <= len("ui://") \

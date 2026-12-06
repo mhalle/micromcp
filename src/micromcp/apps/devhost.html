@@ -5,8 +5,9 @@ body{font:14px system-ui;margin:0;display:grid;grid-template-columns:minmax(320p
 section{padding:12px;overflow:auto}#left{border-right:1px solid #ccc}
 iframe{width:100%;border:1px solid #aaa;border-radius:6px;min-height:120px;background:#fff}
 pre{font:12px ui-monospace,monospace;white-space:pre-wrap;margin:0 0 6px;padding:4px;border-bottom:1px solid #eee}
-iframe.full{position:fixed;inset:0;width:100vw;height:100vh!important;z-index:9;border:0;border-radius:0}
-#exit{display:none;position:fixed;top:8px;right:8px;z-index:10}iframe.full~#exit{display:block}
+iframe.full{position:fixed;inset:32px 0 0;width:100vw;height:calc(100vh - 32px)!important;z-index:9;border:0;border-radius:0}
+#exit{display:none;position:fixed;inset:0 0 auto;height:32px;z-index:10;border:0;background:#333;color:#fff}
+iframe.full~#exit{display:block}
 .in{color:#063}.out{color:#036}.err{color:#b00}h2{font-size:14px;margin:12px 0 4px}code{font-size:12px}
 </style></head>
 <body>
@@ -15,7 +16,7 @@ iframe.full{position:fixed;inset:0;width:100vw;height:100vh!important;z-index:9;
   <div id="tools"></div>
   <h2>Widget</h2>
   <iframe id="app" sandbox="allow-scripts"></iframe>
-  <button id="exit">exit fullscreen</button>
+  <button id="exit">fullscreen — click here or press Esc to return to inline</button>
   <h2>What the host received (ui/update-model-context, ui/message, ui/open-link)</h2>
   <div id="ctx"></div>
 </section>
@@ -74,14 +75,16 @@ function cspTag(csp) {
   return `<meta http-equiv="Content-Security-Policy" content="${policy.join("; ")}">`;
 }
 
-// Fullscreen is the frame over the whole page; pip is not offered. A change made here (the
-// exit button) reaches the widget as a host-context-changed notification, as a host's would.
-function setMode(next, tell) {
+// Fullscreen is the frame over the page, under a bar that leaves it; pip is not offered. Every
+// change of mode, asked for by the widget or made here, is announced to it (host-context-changed).
+function setMode(next, tell = true) {
+  if (next === mode) return;
   mode = next;
   frame.classList.toggle("full", mode === "fullscreen");
   if (tell) post({jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: {displayMode: mode}});
 }
-document.getElementById("exit").onclick = () => setMode("inline", true);
+document.getElementById("exit").onclick = () => setMode("inline");
+addEventListener("keydown", e => { if (e.key === "Escape") setMode("inline"); });
 
 window.addEventListener("message", async ev => {
   if (ev.source !== frame.contentWindow) return;
@@ -90,7 +93,9 @@ window.addEventListener("message", async ev => {
   const reply = (result, error) => post(error ? {jsonrpc: "2.0", id: m.id, error} : {jsonrpc: "2.0", id: m.id, result});
   switch (m.method) {
     case "ui/initialize":
-      appModes = ((m.params || {}).appCapabilities || {}).availableDisplayModes || ["inline"];
+      appModes = ((m.params || {}).appCapabilities || {}).availableDisplayModes;
+      if (!Array.isArray(appModes)) appModes = ["inline"];
+      if (!appModes.includes(mode)) setMode("inline", false);     // a page that came back declaring less
       return reply({protocolVersion: "2026-01-26", hostInfo: {name: "micromcp-devhost", version: "0"},
                     hostCapabilities: {serverTools: {}, serverResources: {}, logging: {}, openLinks: {}},
                     hostContext: {theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
@@ -136,8 +141,10 @@ window.addEventListener("message", async ev => {
     }
     case "ui/request-display-mode": {            // the answer is the mode in effect, changed or not
       const want = (m.params || {}).mode;
-      if (["inline", "fullscreen"].includes(want) && appModes.includes(want)) setMode(want, false);
-      return reply({mode});
+      const grant = ["inline", "fullscreen"].includes(want) && (want === "inline" || appModes.includes(want));
+      reply({mode: grant ? want : mode});
+      if (grant) setMode(want);
+      return;
     }
     case "ui/notifications/size-changed":
       frame.style.height = Math.min(Number(m.params.height) || 0, 2000) + "px"; return;

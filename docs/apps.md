@@ -94,12 +94,12 @@ page you built yourself, so anything that page loads from a CDN must be
 declared here or the host blocks it. Claude enforces the
 declaration: on 2026-09-14 htmx loaded from jsdelivr in a `Widget`, and the
 same page without the declaration was blocked (`script-src-elem`), exactly
-as in the dev host. `display_modes=` lists the modes the page declares to the host (see "Links
-and display modes" below). `imports=` writes an import map, so modules can
+as in the dev host. `imports=` writes an import map, so modules can
 `import ... from "three"` (its origins are declared the same way; see
 `examples/mcp_app_3d.py`, a three.js scene the model builds with tools and the
 user selects in). `csp=` adds origins, `border=` sets `prefersBorder`,
-`route=` and `fetch=` are covered below. A tool with no `visibility=` is
+`display_modes=` lists the modes the page declares to the host, and `route=`
+and `fetch=` name its transport; all three are covered below. A tool with no `visibility=` is
 callable by both the model and the widget, which is the spec's default;
 `visibility="app"` only hides it from the model, and only because the host
 does so. Any other MCP client still lists and calls it, so guard what it
@@ -521,14 +521,34 @@ navigate the widget itself away. So the bridge hands links to the host
 const outcome = await mcp.openLink("https://example.com/report/42");   // "ok" or "error: ..."
 ```
 
-A click on any `<a href>` whose address is an absolute `http:` or `https:`
-URL goes this way, including links in HTML swapped in later. Left alone are
-relative links (they belong to the hypermedia library and `route=`), links
-carrying `hx-*`, `fx-*`, or `download` attributes, and any click a handler
-of yours already called `preventDefault()` on. `mcp.openLink` resolves to an
-outcome as `mcp.say` does, emits `mcp:link` for `mcp.on`, and rejects with a
-`TypeError` for anything but an absolute http(s) URL (`mailto:` and
-`javascript:` included). A link that was refused is reported in the page's
+A click on a link that leaves the widget for an `http:` or `https:` address
+goes this way: `<a>` and `<area>`, in HTML or SVG, inside shadow roots, in
+HTML swapped in later, by the primary button, the middle button, or the
+keyboard. The address is judged as a browser reads it, so
+`" https://example.com"`, `//example.com/x`, and a relative link under a
+`<base href="https://...">` all count. A click on a `#fragment` link scrolls
+to it, rather than reloading the frame.
+
+The bridge decides last, after every handler of the page and of its
+hypermedia library, and takes a click only if none of them called
+`preventDefault()`: an `hx-get` or `fx-action` link the library handled is
+the library's, and a click your own handler prevented is yours. It also
+leaves alone a link inside `contenteditable` content, and one whose `target`
+names an `<iframe>` of the page. Three cases still navigate the frame, as
+they always have: a relative link nothing handles (give it `hx-get` or
+`fx-action`; an `href` alone has no server to go to), a `data:` link, and a
+link under an ancestor whose handler calls `stopPropagation()` without
+`preventDefault()`, which hides the click from the bridge.
+
+`mcp.openLink` resolves to an outcome as `mcp.say` does and emits `mcp:link`
+for `mcp.on`. It rejects with a `TypeError` for anything but an absolute
+http(s) URL (`mailto:` and `javascript:` included) and for a URL carrying
+credentials (`https://user@host/`), and like `mcp.say` it rejects if the
+handshake with the host failed. A URL still waiting for its answer is not
+sent again, so three impatient clicks are one request. The host may be
+asking the user, so the bridge waits up to two minutes for a host that
+declared `openLinks` in its capabilities, and ten seconds for one that did
+not. When a clicked link is not opened, the reason goes to the page's
 `[data-mcp-status]` element, if it has one.
 
 A widget is shown `inline`, in the conversation, unless it asks for
@@ -537,35 +557,42 @@ scrolls). It must declare the modes it can be shown in, because a host never
 switches a page to one it did not declare:
 
 ```python
-chart = Widget("chart", display_modes=["inline", "fullscreen"], body="""
+chart = Widget("chart", display_modes=["fullscreen"], body="""
     <button id="grow">Fullscreen</button> ...""")
 ```
 
 ```js
 grow.onclick = async () => {
   const mode = await mcp.requestDisplayMode("fullscreen");   // the mode now in effect
-  if (mode !== "fullscreen") grow.hidden = true;             // the host declined
+  if (mode !== "fullscreen") grow.hidden = true;             // not offered, or declined
 };
-mcp.on("ui/notifications/host-context-changed", p => {       // the user left it from the host
+mcp.on("ui/notifications/host-context-changed", p => {       // any change, the user's included
   if (p.displayMode) layout(mcp.displayMode);
 });
 ```
 
-`mcp.requestDisplayMode(mode)` resolves to the mode in effect afterwards,
-which is not always the one asked for: a host that does not offer it (its
-`hostContext.availableDisplayModes`) is not asked at all, and one that
-declines answers with the current mode. A mode missing from `display_modes=`
-rejects with a `TypeError` before anything is sent. `mcp.displayMode` is the
-current mode and `mcp.displayModes` the declared ones; the bridge also keeps
-`data-mcp-display-mode` on the root element, so a stylesheet can follow it
-with `:root[data-mcp-display-mode="fullscreen"] { ... }`. With an `html=`
-page, `display_modes=` needs `bridge=True`, as `route=` does.
+`inline` is always declared, whatever the list says, since every widget
+starts there and must be able to return; `chart.display_modes` is the
+result, `("inline", "fullscreen")`. `mcp.requestDisplayMode(mode)` resolves
+to the mode in effect afterwards, which is not always the one asked for: a
+host that does not offer it (its `hostContext.availableDisplayModes`) is not
+asked at all, and one that declines, answers with an error, or does not
+answer within 30 seconds leaves the current mode. It rejects with a
+`TypeError` for a mode missing from `display_modes=`, before anything is
+sent, and if the handshake failed. `mcp.displayMode` is the current mode
+(`inline` when the host does not say, or names one the bridge does not know)
+and `mcp.displayModes` the declared ones. The bridge keeps
+`data-mcp-display-mode` on the root element in step with it, so a stylesheet
+can follow with `:root[data-mcp-display-mode="fullscreen"] { ... }`, and it
+applies the host's `containerDimensions.maxHeight` only to the inline view.
+With an `html=` page, `display_modes=` needs `bridge=True`, as `route=` does.
 
 Both follow the MCP Apps specification (2026-01-26) and are checked in the
-dev host, which lists an opened link for you to click and shows fullscreen
-as the frame over its whole page, with a button to leave it. Neither has
-been checked in Claude yet, so what it offers and how it asks is not
-recorded here.
+dev host and against scripted hosts in a browser, with htmx 4 and fixi
+loaded. The dev host lists an opened link for you to click, and shows
+fullscreen as the frame under a bar that returns to inline (so does Esc,
+when the host page has the focus). Neither has been checked in Claude yet,
+so what it offers and how it asks is not recorded here.
 
 ## Channels: pushing to open widgets
 
