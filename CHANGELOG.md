@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+From an outside review of a server built on micromcp. Kept to what is
+micromcp's own concern; the rest is documented as the handler's.
+
+- **A request body that repeats a key in any object is a parse error.** RFC
+  8259 leaves which of two equal keys wins to each parser: Python keeps the
+  last, so a gateway or logger in front that reads the first could see a
+  different call from the one this server ran. Costs up to about twice the
+  parse on bodies made almost entirely of objects.
+- README: the 64-level depth limit applies where the schema describes a
+  value; an untyped `list`, `dict` or `Any` parameter receives it as parsed.
+  Tool results are serialized on the event loop, so handlers should bound
+  what they return.
+
 ## 0.6.1 — 2026-12-03
 
 Fixes from three rounds of outside review of 0.6.0, each reproduced before

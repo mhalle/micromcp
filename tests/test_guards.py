@@ -385,5 +385,44 @@ check("with nothing else to serve it, a guard that raises Unauthorized still ans
 check("and a URI nothing serves is still not found",
       err(rpc(rapp, "resources/read", {"uri": "nothing://x"}))[:2], (400, -32602))
 
+# ── duplicate keys ──────────────────────────────────────────────────────────
+print("a body that repeats a key in any object is a parse error")
+
+
+def raw_call(app, body, name):
+    data = body.encode()
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/", "CONTENT_LENGTH": str(len(data)),
+           "wsgi.input": io.BytesIO(data), "HTTP_ACCEPT": "application/json",
+           "HTTP_MCP_PROTOCOL_VERSION": PROTOCOL, "HTTP_MCP_METHOD": "tools/call",
+           "HTTP_MCP_NAME": name}
+    box = {}
+    out = b"".join(app(env, lambda s, h: box.update(s=int(s.split()[0]))))
+    return box["s"], json.loads(out)
+
+
+dmcp = MCP("dupes", "0.1.0")
+
+
+@dmcp.tool
+def echo(v: list) -> dict:
+    """Echoes its list."""
+    return {"v": v}
+
+
+dapp = Server(dmcp)
+meta = '"_meta":{"' + META_VER + '":"' + PROTOCOL + '","' + META_CAPS + '":{}}'
+for label, args in (("in the arguments", '{"v":[1],"v":[2]}'),
+                    ("deep in a value", '{"v":[{"a":1,"a":2}]}')):
+    body = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo",'
+            '"arguments":' + args + "," + meta + "}}")
+    check(label, err(raw_call(dapp, body, "echo"))[:2], (400, -32700))
+body = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","name":"echo",'
+        '"arguments":{"v":[1]},' + meta + "}}")
+check("in params", err(raw_call(dapp, body, "echo"))[:2], (400, -32700))
+body = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo",'
+        '"arguments":{"v":[{"a":1,"b":2}]},' + meta + "}}")
+check("distinct keys are answered", raw_call(dapp, body, "echo")[1]["result"]["structuredContent"],
+      {"v": [{"a": 1, "b": 2}]})
+
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

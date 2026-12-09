@@ -514,11 +514,20 @@ def _finite(text):
     return value
 
 
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate object key")
+    return obj
+
+
 def _loads(raw):
     """json.loads that refuses what RFC 8259 does not define: the NaN/Infinity
-    literals Python's parser accepts, and numbers that overflow to infinity.
-    Handlers only ever see finite numbers."""
-    return json.loads(raw, parse_constant=_not_json, parse_float=_finite)
+    literals Python's parser accepts, numbers that overflow to infinity, and
+    an object that repeats a key (RFC 8259 leaves which one wins to each
+    parser). Handlers only ever see finite numbers and one value per key."""
+    return json.loads(raw, parse_constant=_not_json, parse_float=_finite,
+                      object_pairs_hook=_unique_keys)
 
 
 _LEGACY_RESOURCE_NOT_FOUND = -32002      # the 2025-11-25 code

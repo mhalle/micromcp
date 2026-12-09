@@ -128,7 +128,9 @@ until the 100,000 are kept; past that they multiply again. It is no promise
 of linear time: the work is bounded by a budget,
 1,000,000 visits plus the arguments' size times the schema's, and a value
 over it is refused as too complex to check, as is one nested more than 64
-levels deep. A check on the event loop (a body under `offload_bytes`) gets
+levels deep where the schema describes it. Where it does not (a `list`,
+`dict` or `Any` parameter), the value is passed on as parsed, bounded only
+by `max_body`: a handler that accepts anything checks what it needs. A check on the event loop (a body under `offload_bytes`) gets
 50,000 visits; over that it is abandoned and run again from the start on
 the worker pool, with the full budget and the pool's `503` when it is full.
 Converting the arguments runs on the pool whenever the check did, and also
@@ -749,6 +751,11 @@ app = ASGIServer(mcp, authenticate=authenticate,
                  keepalive=15, cancel_grace=2,          # SSE tunables, seconds
                  queue_size=64, offload_bytes=65536)    # frames buffered; parse-off-loop size
 ```
+
+A tool's result is serialized on the event loop, so a handler should bound
+what it returns: a result of many megabytes holds every other request on
+that loop while it is encoded. A request body that repeats a key in any
+object is a parse error.
 
 `authenticate` may be `async def`; a sync one runs on a separate small pool,
 so it may block on a token store without competing with handlers. Guards run
