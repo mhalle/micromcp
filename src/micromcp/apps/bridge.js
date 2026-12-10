@@ -279,14 +279,28 @@
       if (el && el.scrollIntoView) el.scrollIntoView();
       return;
     }
+    let target = a.getAttribute("target");       // the link's own, else the page's <base target>
+    if (target === null) { const b = document.querySelector("base[target]"); target = b ? b.getAttribute("target") : ""; }
+    target = String(target).trim();
+    if (target && !/^_(blank|self|parent|top)$/i.test(target)   // a frame of the page's own takes its link
+        && [...document.querySelectorAll("iframe[name]")].some(f => f.getAttribute("name") === target)) return;
     const u = destination(raw);
-    if (!u) {                                    // https://:bad/ leads only to an error page
-      if (/^[\x00-\x20]*https?:/i.test(raw)) { e.preventDefault(); status("link not opened: not a URL: " + raw.trim()); }
+    if (!u) {
+      const refuse = why => { e.preventDefault(); status("link not followed: " + why); console.warn("micromcp bridge: " + why); };
+      if (/^[\x00-\x20]*https?:/i.test(raw))     // https://:bad/ leads only to an error page
+        return refuse("not a URL: " + raw.trim());
+      // A link this frame would follow itself replaces the widget: a relative one has no server
+      // to go to (the page has no origin), and data:, blob:, and about: are pages of their own.
+      // A download is left alone, since a host that allows downloads saves it in place, and so
+      // are a middle click and another window, which never replace this frame. Other schemes
+      // (mailto:, tel:, javascript:) do not replace it either.
+      if (e.type !== "click" || a.hasAttribute("download") || (target && !/^_self$/i.test(target))) return;
+      const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw.replace(/[\t\n\r]/g, "").trim());
+      if (!scheme || /^(data|blob|about|file|filesystem)$/i.test(scheme[1]))
+        return refuse("a link to " + (raw.trim() || '""') + " would replace the widget"
+                      + (scheme ? "" : "; give it hx-get or fx-action, or an https address"));
       return;
     }
-    const target = a.getAttribute("target");     // a frame of the page's own takes its link
-    if (target && !/^_(blank|self|parent|top)$/i.test(target)
-        && [...document.querySelectorAll("iframe[name]")].some(f => f.getAttribute("name") === target)) return;
     e.preventDefault();
     const failed = why => status("link not opened: " + why);
     mcp.openLink(u.href).then(r => { if (r !== "ok") failed(r.replace(/^error: /, "")); },

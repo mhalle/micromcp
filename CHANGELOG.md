@@ -12,6 +12,10 @@
   hypermedia library, and leaves a click any of them prevented. A
   `#fragment` link scrolls instead of reloading the frame. A URL still
   waiting for its answer is not sent twice.
+- A link the frame would follow itself to anything but an http(s) address
+  (a relative link nothing handled, an empty `href`, `data:`, `blob:`,
+  `about:`) is stopped and reported instead of replacing the widget.
+  Downloads, other windows, and middle clicks are left alone.
 - `Widget(display_modes=[...])` declares the modes a widget can be shown in
   (`fullscreen`, `pip`; `inline` is always declared), and
   `mcp.requestDisplayMode(mode)` asks the host for one
@@ -29,7 +33,8 @@
 - The dev host lists opened links, offers `inline` and `fullscreen`, and
   announces each change of mode to the widget.
 - Reviewed by three adversarial testers before release; their reproductions
-  pass against this version. Checked in the dev host and against scripted
+  pass against this version, and the apps suite catches all 66 mutants of
+  the new code in a mutation pass. Checked in the dev host and against scripted
   hosts in a browser, with htmx 4 and fixi; not yet in Claude.
 
 ## 0.6.1 — 2026-12-03

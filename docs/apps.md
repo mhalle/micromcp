@@ -534,11 +534,20 @@ hypermedia library, and takes a click only if none of them called
 `preventDefault()`: an `hx-get` or `fx-action` link the library handled is
 the library's, and a click your own handler prevented is yours. It also
 leaves alone a link inside `contenteditable` content, and one whose `target`
-names an `<iframe>` of the page. Three cases still navigate the frame, as
-they always have: a relative link nothing handles (give it `hx-get` or
-`fx-action`; an `href` alone has no server to go to), a `data:` link, and a
-link under an ancestor whose handler calls `stopPropagation()` without
-`preventDefault()`, which hides the click from the bridge.
+names an `<iframe>` of the page.
+
+A link the frame would follow itself to anything but an http(s) address
+would replace the widget, so the bridge stops it and reports why in
+`[data-mcp-status]` and the console. That covers a relative link nothing
+handled (an `href` alone has no server to go to, since the widget has no
+origin: give it `hx-get` or `fx-action`), an empty `href`, and `data:`,
+`blob:`, and `about:` links. It leaves alone a link with a `download`
+attribute (a host that allows downloads saves it without leaving the page),
+one aimed at another window, a middle click, and the schemes a browser hands
+elsewhere (`mailto:`, `tel:`). One case still replaces the widget: a link
+under an ancestor whose handler calls `stopPropagation()` without
+`preventDefault()`, which hides the click from the bridge. Taking every click
+early instead would make every click look handled to the page's own code.
 
 `mcp.openLink` resolves to an outcome as `mcp.say` does and emits `mcp:link`
 for `mcp.on`. It rejects with a `TypeError` for anything but an absolute

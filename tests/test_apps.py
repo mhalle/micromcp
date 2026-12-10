@@ -819,23 +819,42 @@ if node:
           dict.fromkeys(("https", "httpUpper", "leadingSpace", "oneSlash", "protocolRelative",
                          "hypermediaAttrUnhandled", "download", "area", "middle"), True))
     check("... and left alone: a right click, a click the page prevented, a link being edited, "
-          "a relative link, another scheme, and what is not a link",
-          {k: clicks.get(k) for k in ("right", "pagePrevented", "editable", "relative", "mailto",
-                                      "notALink")},
-          dict.fromkeys(("right", "pagePrevented", "editable", "relative", "mailto", "notALink"),
-                        False))
+          "another scheme, and what is not a link",
+          {k: clicks.get(k) for k in ("right", "pagePrevented", "editable", "mailto", "notALink")},
+          dict.fromkeys(("right", "pagePrevented", "editable", "mailto", "notALink"), False))
+    check("a link that would replace the widget in its frame is stopped: relative, empty, "
+          "data:, blob:, about:, with or without target=_self",
+          (clicks.get("relative"), links.get("replacing")),
+          (True, dict.fromkeys(("relative", "empty", "dataPage", "blobPage", "aboutBlank",
+                                "targetSelf"), True)))
+    check("... and the reason is reported, with what to do instead",
+          links.get("replacingStatus"),
+          "link not followed: a link to /app/z would replace the widget; give it hx-get or "
+          "fx-action, or an https address")
+    check("... while downloads, other windows, middle clicks, and other schemes are left alone",
+          links.get("notReplacing"),
+          dict.fromkeys(("relativeDownload", "dataDownload", "relativeBlank", "relativeMiddle",
+                         "javascript", "tel"), False))
+    check("a link aimed at a frame of the page goes there; <base target> counts as the link's",
+          links.get("framed"),
+          {"httpsIntoFrame": False, "relativeIntoFrame": False, "httpsUnknownName": True,
+           "relativeUnderBaseBlank": False})
+    check("an answered URL can be opened again", links.get("again"), "ok")
+    check("a link waits two minutes where the host declared openLinks, ten seconds where not",
+          links.get("waits"), {"declared": True, "undeclared": [10000]})
     check("a #fragment scrolls instead of reloading the frame",
           (clicks.get("fragment"), links.get("scrolled")), (True, ["part 1"]))
     check("a malformed http(s) link is stopped and reported",
           (clicks.get("malformed"), links.get("malformedStatus")),
-          (True, "link not opened: not a URL: https://:bad/"))
+          (True, "link not followed: not a URL: https://:bad/"))
     check("a link the host refused is reported in the status element",
           (links.get("deniedClick"), links.get("deniedStatus")),
           (True, "link not opened: Link opening denied by user"))
-    check("each link is sent once, normalized, and a URL still waiting is not sent again",
+    check("each link is sent once, normalized; a URL still waiting is not sent again, and an "
+          "answered one is",
           links.get("sent"),
           ["https://example.com/a%20b", "http://example.com/plain", "https://example.com/denied",
-           "https://example.com/silent"]
+           "https://example.com/silent", "https://example.com/a%20b"]
           + [f"http{'' if i == 2 else 's'}://example.com/c{i}" for i in range(1, 10)]
           + ["https://example.com/denied2"])
     check("mcp:link carries each outcome and its URL",
@@ -854,7 +873,7 @@ if node:
             "mode": "inline", "attr": "inline"}, "TypeError"))
     check("declared modes reach the handshake in a fixed order, inline always among them",
           (modes.get("declared"), modes.get("unknown")),
-          (["inline", "fullscreen", "pip"], "TypeError"))
+          (["inline", "fullscreen", "pip"], "TypeError (unknown)"))
     check("mcp.requestDisplayMode resolves to the mode in effect; the inline height cap "
           "stays behind",
           (modes.get("before"), modes.get("granted"), modes.get("after")),
@@ -897,8 +916,9 @@ for label, kw in (("a value", {"display_modes": ["inline"]}), ("an empty list", 
           "ValueError" if not kw["display_modes"] else "TypeError")
 
 
-class _Sly(str):                        # equal to "pip" whatever it holds
-    __hash__ = str.__hash__
+class _Sly(str):                        # equal to "pip", and hashed as it, whatever it holds
+    def __hash__(self):
+        return hash("pip")
 
     def __eq__(self, other):
         return str.__eq__(other, "pip")

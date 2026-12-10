@@ -21,8 +21,9 @@ if (typeof CloseEvent === "undefined") {        // Node before 23
 // ui/ requests a scenario cares about (a value, {error}, or a promise), `hostContext` and
 // `hostCapabilities` are the host's, and `base` gives the page a <base href>.
 function bridge(answer, {route = "django_http", modes = null, host: hostAnswer = null,
-                         hostContext = undefined, hostCapabilities = {}, base = null} = {}) {
-  const listeners = [], calls = [], sent = [], scrolled = [];
+                         hostContext = undefined, hostCapabilities = {}, base = null,
+                         baseTarget = null, frames = []} = {}) {
+  const listeners = [], calls = [], sent = [], scrolled = [], waits = [];
   const dom = {document: [], capture: [], bubble: []};      // click and auxclick listeners
   const host = {
     postMessage(m) {
@@ -59,15 +60,20 @@ function bridge(answer, {route = "django_http", modes = null, host: hostAnswer =
     readyState: "complete", title: "t", documentElement: el(), body: el(),
     baseURI: base || "http://host.invalid/devhost",       // a srcdoc page inherits its host's
     addEventListener: (type, fn) => { if (type === "click") dom.document.push([type, fn]); },
-    querySelectorAll: () => [],
+    querySelectorAll: sel => sel === "iframe[name]"
+      ? frames.map(name => ({getAttribute: () => name})) : [],
     getElementById: id => ({scrollIntoView: () => scrolled.push(id)}),
     querySelector: sel => sel.includes("mcp-route") ? {content: route}
       : sel.includes("mcp-display-modes") && modes ? {content: modes}
       : sel === "[data-mcp-status]" ? statusEl
-      : sel === "base[href]" && base ? {} : null,
+      : sel === "base[href]" && base ? {}
+      : sel === "base[target]" && baseTarget ? {getAttribute: () => baseTarget} : null,
   };
+  // Timers of a second or more are the bridge's request timeouts: recorded, so a scenario can
+  // see how long the bridge would wait.
+  const timer = (fn, ms) => { if (ms >= 1000) waits.push(ms); return setTimeout(fn, ms); };
   const context = vm.createContext({
-    window, document, console, setTimeout, clearTimeout, Promise, URL, URLSearchParams,
+    window, document, console, setTimeout: timer, clearTimeout, Promise, URL, URLSearchParams,
     FormData, Headers, Request, Response, Event, EventTarget, MessageEvent, CloseEvent,
     CustomEvent, DOMException, ResizeObserver: class { observe() {} },
   });
@@ -91,7 +97,7 @@ function bridge(answer, {route = "django_http", modes = null, host: hostAnswer =
     for (const [t, fn] of dom.bubble.slice()) if (t === type) fn(e);
     return e.defaultPrevented && !byPage;
   };
-  return {mcp: window.mcp, calls, sent, notifyApp, click, scrolled, statusEl,
+  return {mcp: window.mcp, calls, sent, notifyApp, click, scrolled, statusEl, waits,
           root: document.documentElement};
 }
 
@@ -148,6 +154,7 @@ async function links() {
     try { await b.mcp.openLink(url); out.refused.push("accepted"); } catch (e) { out.refused.push(e.name); }
   }
   for (let i = 0; i < 3; i++) b.mcp.openLink("https://example.com/silent");   // one request, not three
+  out.again = await b.mcp.openLink("https://example.com/a b");   // answered: a new request
   const prevent = e => e.preventDefault();
   out.clicks = {
     https: b.click({href: "https://example.com/c1"}),
@@ -169,12 +176,47 @@ async function links() {
     malformed: b.click({href: "https://:bad/"}),
   };
   out.malformedStatus = b.statusEl.textContent;
+  // A link the frame would follow itself, to a page that is not the widget: stopped.
+  out.replacing = {
+    relative: b.click({href: "/app/y"}),
+    empty: b.click({href: ""}),
+    dataPage: b.click({href: "data:text/html,<p>x</p>"}),
+    blobPage: b.click({href: "blob:null/1234"}),
+    aboutBlank: b.click({href: "about:blank"}),
+    targetSelf: b.click({href: "/app/z", target: "_self"}),
+  };
+  out.replacingStatus = b.statusEl.textContent;
+  // ... and left alone where the frame stays: downloads, other windows, middle clicks,
+  // and schemes the browser hands elsewhere.
+  out.notReplacing = {
+    relativeDownload: b.click({href: "/export.csv", download: ""}),
+    dataDownload: b.click({href: "data:text/csv,a,b", download: "x.csv"}),
+    relativeBlank: b.click({href: "/app/y", target: "_blank"}),
+    relativeMiddle: b.click({href: "/app/y"}, {type: "auxclick", button: 1}),
+    javascript: b.click({href: "javascript:void 0"}),
+    tel: b.click({href: "tel:+15551234"}),
+  };
   out.deniedClick = b.click({href: "https://example.com/denied2"});
   for (let i = 0; i < 5; i++) await tick();
   out.deniedStatus = b.statusEl.textContent;
   out.scrolled = b.scrolled;
   out.events = events;
   out.sent = b.sent.filter(m => m[0] === "ui/open-link").map(m => m[1].url);
+  // A link aimed at a frame of the page's own goes there, https or not; one aimed at a name
+  // nothing in the page carries is a new window. <base target> counts as the link's own.
+  const framed = bridge(() => ({}), {frames: ["inner"], baseTarget: "_blank"});
+  await framed.mcp.ready;
+  out.framed = {httpsIntoFrame: framed.click({href: "https://example.com/f1", target: "inner"}),
+                relativeIntoFrame: framed.click({href: "/f2", target: "inner"}),
+                httpsUnknownName: framed.click({href: "https://example.com/f3", target: "other"}),
+                relativeUnderBaseBlank: framed.click({href: "/f4"})};
+  // How long a link waits: two minutes where the host declared openLinks, ten seconds where not.
+  const bare = bridge(() => ({}), {host: m => m === "ui/open-link" ? new Promise(() => {}) : null});
+  await bare.mcp.ready;
+  bare.mcp.openLink("https://example.com/w");
+  await tick();
+  out.waits = {declared: b.waits.filter(ms => ms === 120000).length > 0,
+               undeclared: bare.waits.filter(ms => ms >= 1000).slice(1)};
   // A relative link is the widget's own unless the page has a <base href> that takes it out.
   const based = bridge(() => ({}), {base: "https://cdn.example.com/app/"});
   await based.mcp.ready;
@@ -204,7 +246,7 @@ async function displayModes() {
   b.mcp.on("ui/notifications/host-context-changed", p => seen.push(p.displayMode));
   out.declared = b.sent[0][1].appCapabilities.availableDisplayModes;
   try { await b.mcp.requestDisplayMode("huge"); out.unknown = "accepted"; }
-  catch (e) { out.unknown = e.name; }
+  catch (e) { out.unknown = e.name + (/^display modes are/.test(e.message) ? " (unknown)" : ""); }
   out.before = [b.mcp.displayMode, b.root.style.maxHeight];
   out.granted = await b.mcp.requestDisplayMode("fullscreen");
   // The inline view's height cap does not follow the widget into fullscreen.
