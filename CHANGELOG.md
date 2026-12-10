@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-10
+
+MCP Apps widgets can now have the host open links and ask for fullscreen or
+picture-in-picture. **Incompatible:** a request body that repeats a JSON key
+is now refused with a parse error (-32700), where before the last value won.
 
 ### Core
 From an outside review of a server built on micromcp. Kept to what is
