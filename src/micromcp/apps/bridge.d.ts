@@ -20,9 +20,15 @@ export interface ToolResult {
   [key: string]: unknown;
 }
 
-/** The host's context: theme, style variables, container size. */
+/** How the host shows the widget; a page declares the modes it supports with
+ *  `Widget(display_modes=...)`, and `inline` always. */
+export type DisplayMode = "inline" | "fullscreen" | "pip";
+
+/** The host's context: theme, style variables, container size, display mode. Kept
+ *  current: each host-context-changed update is merged into it. */
 export interface HostContext {
   theme?: string;
+  displayMode?: DisplayMode;
   styles?: { variables?: Record<string, string> };
   containerDimensions?: { maxHeight?: number | string; [key: string]: unknown };
   [key: string]: unknown;
@@ -89,12 +95,19 @@ export interface MCPBridge {
   setContext(text: string, data?: Record<string, unknown>, delay?: number): Promise<Outcome>;
   /** Post a message into the conversation as the user (starts a turn). */
   say(text: string): Promise<Outcome>;
+  /** Ask the host to open a URL (`ui/open-link`); it may ask the user first. A click on an
+   *  `<a href>` written as an http(s) address that the page did not handle goes this way too. */
+  openLink(url: string | URL): Promise<Outcome>;
+  /** Ask the host for a display mode the page declared; resolves to the mode the host
+   *  says is in effect, the current one if it declines. Rejects if the request fails. */
+  requestDisplayMode(mode: DisplayMode): Promise<DisplayMode>;
   /** Open a socket on a server Channel. */
   channel(name: string, params?: Record<string, string>): MCPWebSocket;
   /** The socket constructor, for libraries that take a WebSocket implementation. */
   WebSocket: MCPWebSocketConstructor;
   on(method: "mcp:context", fn: (event: { outcome: Outcome; text: string; data?: unknown }) => void): void;
   on(method: "mcp:say", fn: (event: { outcome: Outcome; text: string }) => void): void;
+  on(method: "mcp:link", fn: (event: { outcome: Outcome; url: string }) => void): void;
   /** Host notifications and requests, by JSON-RPC method (e.g. "ui/notifications/tool-result"). */
   on(method: string, fn: (params: any) => void): void;
   /** A raw JSON-RPC request to the host. */

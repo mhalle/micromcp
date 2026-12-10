@@ -803,6 +803,44 @@ if node:
           {"fx-request": "true"})
     check("mcp.fetch refuses a Request rather than drop its body", fetched.get("request"),
           "TypeError")
+    # Links: mcp.openLink, and the one rule for clicks (an unhandled primary click on
+    # an <a href> to an http(s) address goes to the host instead of the frame).
+    links = seen.get("links")
+    links = links if isinstance(links, dict) else {"crashed": links}
+    check("mcp.openLink asks the host and reports its answer",
+          (links.get("direct"), links.get("denied")), ("ok", "error: denied by user"))
+    check("an unhandled click on an http(s) link goes to the host; anything else is left alone",
+          links.get("clicks"), {"https": True, "http": True, "prevented": True,
+                                "rightButton": False, "otherScheme": False,
+                                "fragment": False, "bareHash": False, "relative": False,
+                                "notALink": False})
+    check("each link is sent once, as written, and emitted as mcp:link",
+          (links.get("sent"), [e[1] for e in links.get("events") or []]),
+          (["https://example.com/a%20b", "https://example.com/denied",
+            "https://example.com/c", "HTTP://example.com/d"],) * 2)
+    check("after a failed handshake a link resolves to its error, and nothing is unhandled",
+          (links.get("afterFailedHandshake"), links.get("stray")),
+          ([True, "error: no"], []))
+    modes = seen.get("displayModes")
+    modes = modes if isinstance(modes, dict) else {"crashed": modes}
+    check("a page declares inline, and the modes its meta names",
+          (modes.get("plainDeclared"), modes.get("declared")),
+          (["inline"], ["inline", "fullscreen", "pip"]))
+    check("mcp.requestDisplayMode takes the host's answer; the height cap is inline only",
+          (modes.get("before"), modes.get("granted"), modes.get("after")),
+          (["inline", "300px"], "fullscreen", ["fullscreen", "", "dark"]))
+    check("a host that declines answers with the mode in effect; a failed request "
+          "rejects and leaves the mode",
+          (modes.get("declined"), modes.get("refused"), modes.get("afterRefusal")),
+          ("fullscreen", "rejected", "fullscreen"))
+    updates = seen.get("hostContextUpdates")
+    updates = updates if isinstance(updates, dict) else {"crashed": updates}
+    check("host-context-changed is merged into mcp.hostContext and passed to mcp.on",
+          (updates.get("merged"), updates.get("heard")),
+          ({"theme": "dark", "displayMode": "inline", "containerDimensions": {"maxHeight": 300}},
+           [["theme"], ["displayMode"], ["displayMode"]]))
+    check("the height cap lifts in fullscreen and returns inline",
+          (updates.get("full"), updates.get("back")), (["fullscreen", ""], "300px"))
 else:
     print("  skip  BRIDGE_JS syntax and behavior (node not installed)")
 
@@ -1043,6 +1081,39 @@ check("one widget can serve several servers",
 if django:
     check("django_routes returns its tool name, for Widget(route=)",
           django_routes(MCP("named"), prefixes=["/app/"]), "django_http")
+# display_modes=: inline always, then the declared modes in a fixed order, as a meta
+# element ahead of the bridge; nothing is written for inline alone.
+doc = Widget("modes", body="<p>x</p>", display_modes=["pip", "fullscreen"]).html
+check("display_modes= is written ahead of the bridge, in a fixed order, inline implied",
+      doc.index('<meta name="mcp-display-modes" content="fullscreen pip">')
+      < doc.index(BRIDGE_JS), True)
+check("inline alone, or nothing, is the default and writes no meta",
+      [('name="mcp-display-modes" content' in Widget(f"m{i}", body="<p>x</p>", display_modes=m).html,
+        Widget(f"n{i}", body="<p>x</p>", display_modes=m).display_modes)
+       for i, m in enumerate((None, [], ["inline"]))], [(False, ("inline",))] * 3)
+check("display_modes= reaches an html= page with bridge=True, and page()",
+      ('content="fullscreen"' in Widget("mh", html="<!doctype html><p>x</p>",
+                                        bridge=True, display_modes={"fullscreen"}).html,
+       'content="pip"' in micromcp.apps.page("<p>x</p>", display_modes=iter(["pip"]))),
+      (True, True))
+check("a generator is read once: Widget keeps it and the page declares it",
+      [('content="pip"' in w.html, w.display_modes) for w in (
+          Widget("mg", body="<p>x</p>", display_modes=(m for m in ["pip"])),
+          Widget("mgh", html="<!doctype html><p>x</p>", bridge=True,
+                 display_modes=iter(["pip"])))],
+      [(True, ("inline", "pip"))] * 2)
+check("display_modes= with html= needs bridge=True",
+      raises(lambda: Widget("mn", html="<p>x</p>", display_modes=["fullscreen"]), TypeError),
+      "TypeError")
+for label, bad in (("a str", "fullscreen"), ("an unknown mode", ["inline", "huge"]),
+                   ("a number", 3), ("an unhashable item", [["pip"]])):
+    check(f"display_modes= refuses {label}",
+          raises(lambda b=bad: Widget("mb", body="<p>x</p>", display_modes=b)), "ValueError")
+heard.clear()
+Widget("listens", body="<p>x</p>",
+       scripts=['mcp.on("ui/notifications/host-context-changed", p => 0);'])
+check("listening for a host notification is not taken for a second client",
+      [m for m in heard if "'listens'" in m], [])
 
 # ── channels ───────────────────────────────────────────────────────────────
 print("channels")

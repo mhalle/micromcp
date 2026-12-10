@@ -433,15 +433,16 @@ the MCP Apps specification makes the server's declaration optional, and the
 widget verification in Claude above ran without it. Pass it as above if you
 want it advertised.
 
-## UI apps (MCP Apps / MCP-UI)
+## UI apps (MCP Apps)
 
 A widget is a static HTML page the host renders in a sandboxed iframe next to
 the conversation. The core provides the protocol pieces below;
 `micromcp.apps`, an experimental subpackage ([docs/apps.md](docs/apps.md)),
 builds on them with `Widget`, HTML fragments, hypermedia over tool calls (htmx,
-fixi, Django views), model context, WebSocket-style channels to open widgets,
-and a development host. `import micromcp` does not load it, and it is not part
-of the single-file bundle.
+fixi, Django views), model context, links the host opens, display modes,
+WebSocket-style channels to open widgets, and a development host.
+`import micromcp` does not load it, and it is not part of the single-file
+bundle.
 
 A widget is a resource and a pointer to it:
 
@@ -472,7 +473,7 @@ server's identity stamp. A result sets `content`, `structuredContent`,
 `cacheScope`) are the server's. A malformed one becomes an in-band `isError`. A plain dict is
 always data and is wrapped as JSON text, so client-derived data can never be
 mistaken for a result. `embedded_resource(uri, text=|blob=)` builds the block
-that MCP-UI-style hosts render from the result itself; MCP Apps hosts instead
+that legacy MCP-UI hosts render from the result itself; MCP Apps hosts instead
 load the widget from the `ui://` resource the tool's `_meta` names. A declared
 `outputSchema` still requires `structured`.
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+### Core
 From an outside review of a server built on micromcp. Kept to what is
 micromcp's own concern; the rest is documented as the handler's.
 
@@ -14,6 +15,20 @@ micromcp's own concern; the rest is documented as the handler's.
   value; an untyped `list`, `dict` or `Any` parameter receives it as parsed.
   Tool results are serialized on the event loop, so handlers should bound
   what they return.
+
+### MCP Apps
+- `mcp.openLink(url)` asks the host to open a link (`ui/open-link`). A click
+  on an `<a href>` written as an http(s) address that nothing on the page
+  handled goes the same way: before, it navigated the sandboxed frame and
+  replaced the widget. Links in shadow roots are left to `mcp.openLink`.
+- `Widget(display_modes=[...])` declares `fullscreen` and `pip` besides
+  `inline`, and `mcp.requestDisplayMode(mode)` asks the host for one
+  (`ui/request-display-mode`). The dev host offers `inline` and
+  `fullscreen`, and lists the links a widget asks to open.
+- `mcp.hostContext` now takes in each `host-context-changed` update (it kept
+  the handshake's copy), and the host's height cap applies only inline.
+- A widget that listens for a host notification with `mcp.on(...)` is no
+  longer warned about as carrying a second MCP Apps client.
 
 ## 0.6.1 — 2026-12-03
 

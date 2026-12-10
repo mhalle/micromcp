@@ -11,6 +11,7 @@ pages and the server side they talk to:
 - `fragment()`: HTML for the widget to swap in, from an app-only tool
 - hypermedia over tool calls: htmx 4, fixi, Datastar, and existing Django views
 - model context: telling the model what the user sees, from the server or the page
+- links the host opens, and fullscreen and picture-in-picture display modes
 - `Channel`: WebSocket-style messaging between open widgets and server code
 - a development MCP Apps host (`DEVHOST_HTML`)
 
@@ -97,8 +98,9 @@ as in the dev host. `imports=` writes an import map, so modules can
 `import ... from "three"` (its origins are declared the same way; see
 `examples/mcp_app_3d.py`, a three.js scene the model builds with tools and the
 user selects in). `csp=` adds origins, `border=` sets `prefersBorder`,
-`route=` and `fetch=` are covered below. A tool with no `visibility=` is
-callable by both the model and the widget, which is the spec's default;
+`display_modes=` lists the modes the page declares to the host, and `route=`
+and `fetch=` name its transport; all three are covered below. A tool with no
+`visibility=` is callable by both the model and the widget, which is the spec's default;
 `visibility="app"` only hides it from the model, and only because the host
 does so. Any other MCP client still lists and calls it, so guard what it
 does, exactly as you would an ordinary tool. A widget's resource is
@@ -279,9 +281,10 @@ structuredContent, isError}` — a tool that ran and failed resolves with
 `isError: true`, while a call that could not be made at all (no such tool,
 arguments the schema refuses, a timeout) **rejects**, so catch it or a stray
 argument becomes an unhandled rejection, `mcp.setContext(text, data?)` tells the model
-what the user sees, `mcp.say(text)` posts as the user, `mcp.channel(name)`
-opens a channel, and `mcp.fetch(url, init?)` routes a request through the
-host (a URL and an init object: a `Request` is refused with a `TypeError`,
+what the user sees, `mcp.say(text)` posts as the user, `mcp.openLink(url)`
+has the host open a link, `mcp.requestDisplayMode(mode)` asks for
+fullscreen or picture-in-picture, `mcp.channel(name)` opens a channel, and
+`mcp.fetch(url, init?)` routes a request through the host (a URL and an init object: a `Request` is refused with a `TypeError`,
 rather than sent without its headers and body). A widget built from `body=` always has the bridge; a complete `html=`
 page gets it with `bridge=True`.
 
@@ -504,6 +507,53 @@ htmx and fixi issue tool calls from `hx-*`/`data-hx-*`/`fx-*` attributes. So
 never swap in user-authored HTML, even sanitized: common sanitizers keep
 `data-*` attributes by default. Escape user text into your templates instead.
 
+## Links and display modes
+
+A sandboxed frame cannot open a window, and a link followed inside it
+navigates the widget itself away. So the host opens links
+(`ui/open-link`), and may ask the user first:
+
+```js
+const outcome = await mcp.openLink("https://example.com/report/42");   // "ok" or "error: ..."
+```
+
+One rule covers clicks: a click on an `<a href>` written as an `http:` or
+`https:` address, which nothing on the page handled first, goes to
+`mcp.openLink`. The bridge hears it on `window`, the last stop of a click,
+so a link an `hx-get` or `fx-action` handler took, or one your own code
+called `preventDefault()` on (on the link or the document), stays yours. A
+failed open is reported in `[data-mcp-status]`, and every outcome is
+emitted as `mcp:link`. Links inside shadow roots are not intercepted: call
+`mcp.openLink` for them. A `#fragment` link stays in the page. A relative
+link, or `//host/x`, still navigates the frame and replaces the widget,
+which has no origin of its own: use an absolute URL, or
+`hx-get`/`fx-action`.
+
+A widget is shown `inline` unless it asks for `fullscreen` or `pip`
+(picture-in-picture), and it must declare those modes, since a host never
+switches a page to one it did not declare:
+
+```python
+chart = Widget("chart", display_modes=["fullscreen"], body="...")
+```
+
+```js
+const mode = await mcp.requestDisplayMode("fullscreen");   // the mode the host says is in effect
+```
+
+`inline` is always declared; `chart.display_modes` is
+`("inline", "fullscreen")`. `mcp.requestDisplayMode` resolves to the mode
+the host says is in effect, which stays the current one if it declines, and
+rejects only if the request fails. The current mode is `mcp.hostContext.displayMode`, kept
+up to date as the host sends changes; listen with
+`mcp.on("ui/notifications/host-context-changed", ...)`. The host's height
+cap (`containerDimensions.maxHeight`) applies only in the inline view; the
+bridge owns `max-height` on `<html>`, so set your own on an inner element. With
+an `html=` page, `display_modes=` needs `bridge=True`, as `route=` does.
+
+The dev host lists the links a widget asks to open and offers `inline` and
+`fullscreen`. Neither feature has been checked in Claude yet.
+
 ## Channels: pushing to open widgets
 
 A widget cannot open a socket, and the host delivers a tool result only to the
@@ -601,7 +651,8 @@ instead.
 `ui://` widget, renders it in a sandboxed iframe under the policy a host
 derives from the widget's `_meta.ui.csp` (the spec's default plus the declared
 origins), completes the handshake, proxies the widget's `tools/call` for tools
-whose visibility includes `app`, and shows what the model would receive. It is
+whose visibility includes `app`, shows what the model would receive, lists
+the links the widget asks to open, and offers `inline` and `fullscreen`. It is
 a page of bytes, so serve it beside your MCP endpoint yourself:
 
 ```python

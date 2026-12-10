@@ -121,7 +121,7 @@ MCP_APP_MIME = "text/html;profile=mcp-app"
 def embedded_resource(uri: str, *, mime_type: str = MCP_APP_MIME, text: str | None = None,
                       blob: bytes | None = None, meta: dict | None = None,
                       annotations: dict | None = None) -> dict:
-    """An embedded-resource content block, the shape MCP-UI hosts render: pass
+    """An embedded-resource content block, the shape legacy MCP-UI hosts render: pass
     it to `result(content=[...])` from a tool handler. Exactly one of `text`
     (a str) or `blob` (bytes, sent base64) is required. `meta` goes on the
     embedded resource; `annotations` on the block.

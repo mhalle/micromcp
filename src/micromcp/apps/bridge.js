@@ -34,14 +34,17 @@
     const pushed = ((res && res._meta) || {})["micromcp/context"];
     if (pushed && typeof pushed === "object") mcp.setContext(pushed.text, pushed.data);
   }
+  // `ctx` is the whole context or an update to it, already merged into mcp.hostContext. The
+  // height cap is read from the merged context, and holds only in the inline view.
   function applyHostContext(ctx) {
     if (!ctx) return;
     const root = document.documentElement;
     if (ctx.theme) root.style.colorScheme = ctx.theme;
     const v = (ctx.styles && ctx.styles.variables) || {};
     for (const [k, val] of Object.entries(v)) if (typeof val === "string") root.style.setProperty(k, val);
-    const dims = ctx.containerDimensions || {};
-    if (dims.maxHeight) root.style.maxHeight = typeof dims.maxHeight === "number" ? dims.maxHeight + "px" : dims.maxHeight;
+    const hc = mcp.hostContext || {}, cap = (hc.containerDimensions || {}).maxHeight;
+    root.style.maxHeight = cap && (hc.displayMode || "inline") === "inline"
+      ? (typeof cap === "number" ? cap + "px" : cap) : "";
   }
   function reportSize() {
     if (!initialized) return;
@@ -62,14 +65,20 @@
       else send({jsonrpc: "2.0", id: m.id, error: {code: -32601, message: "method not found"}});
       emit(m.method, m.params); return;
     }
-    if (m.method === "ui/notifications/host-context-changed") { applyHostContext(m.params); reportSize(); }
+    if (m.method === "ui/notifications/host-context-changed") {    // an update: merged
+      mcp.hostContext = {...mcp.hostContext, ...m.params};
+      applyHostContext(m.params); reportSize();
+    }
     if (m.method) emit(m.method, m.params);
   });
   const domReady = new Promise(r => document.readyState === "loading"
     ? document.addEventListener("DOMContentLoaded", r, {once: true}) : r());
   const info = {name: document.title || "micromcp-app", version: "0"};
+  // The display modes the page declares: inline, and those Widget(display_modes=...) wrote.
+  const modesMeta = document.querySelector('meta[name="mcp-display-modes"]');
+  const modes = ["inline", ...(modesMeta ? String(modesMeta.content).split(" ") : [])];
   request("ui/initialize", {appInfo: info, clientInfo: info, protocolVersion: APP_PROTOCOL,
-                            appCapabilities: {availableDisplayModes: ["inline"]}}, 10000)
+                            appCapabilities: {availableDisplayModes: modes}}, 10000)
     .then(async res => {
       mcp.hostCapabilities = res.hostCapabilities || {};
       mcp.hostInfo = res.hostInfo || null;
@@ -199,6 +208,34 @@
     e.preventDefault();
     mcp.say(el.getAttribute("data-mcp-say")).then(r => status("message to the model: " + r));
   });
+  // Links (ui/open-link). The host opens the URL, and may ask the user first, hence the long
+  // wait. Resolves to "ok" or "error: ...", and emits mcp:link.
+  mcp.openLink = async url => {
+    url = String(url);
+    const outcome = await mcp.ready.then(() => request("ui/open-link", {url}, 120000))
+      .then(() => "ok", e => "error: " + e.message);
+    emit("mcp:link", {outcome, url});
+    return outcome;
+  };
+  // A click on a link written as an http(s) address would navigate the sandboxed frame away
+  // from the widget, so the host opens it instead. The href as written: resolved, "#top" or a
+  // relative link would name the host's page. Heard on window, the last stop of a click, so a
+  // click the page or its hypermedia library handled (preventDefault) is left to them.
+  window.addEventListener("click", e => {
+    const a = !e.defaultPrevented && e.button === 0 && e.target.closest && e.target.closest("a[href]");
+    const href = a ? a.getAttribute("href") : "";
+    if (!/^https?:/i.test(href)) return;
+    e.preventDefault();
+    mcp.openLink(href).then(r => { if (r !== "ok") status("link not opened: " + r); });
+  });
+  // Display modes (ui/request-display-mode). Resolves to the mode the host answers is in effect.
+  mcp.requestDisplayMode = async mode => {
+    await mcp.ready;
+    const res = await request("ui/request-display-mode", {mode});
+    mcp.hostContext = {...mcp.hostContext, displayMode: res.mode};
+    applyHostContext({}); reportSize();
+    return res.mode;
+  };
   // Channels: a WebSocket-compatible socket over the server's channel_* tools (see
   // micromcp.apps.Channel). mcp.channel(name, params) opens one; mcp.WebSocket is the constructor,
   // for libraries that take one ("mcp:<channel>?query"). Frames are text, as on a WebSocket;
