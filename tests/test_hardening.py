@@ -1572,6 +1572,20 @@ def conformance():
         check(f"{label}: 400/-32600", (st, j["error"]["code"]), (400, -32600))
     st, j, _ = send(app, b"")
     check("an empty body: 400/-32700", (st, j["error"]["code"]), (400, -32700))
+    # Found by an outside review of a server built on micromcp (after 0.6.1):
+    # RFC 8259 leaves which of two equal keys wins to each parser, so a
+    # gateway in front could read another call than the one this server ran.
+    # A body that repeats a key in any object is a parse error.
+    raw, h = modern("tools/call", {"name": "add", "arguments": {"a": 1, "b": 2}}, "add")
+    check("distinct keys are answered", send(app, raw, h)[1]["result"]["content"],
+          [{"type": "text", "text": "3"}])
+    for label, part, dup in (("in the arguments", b'"b": 2', b'"b": 2, "b": 5'),
+                             ("in params", b'"name": "add"', b'"name": "add", "name": "add"'),
+                             ("deep in a value", b'"b": 2', b'"b": 2, "c": [{"x": 1, "x": 2}]')):
+        assert raw.count(part) == 1
+        st, j, _ = send(app, raw.replace(part, dup), h)
+        check(f"a key repeated {label}: 400/-32700",
+              (st, ((j or {}).get("error") or {}).get("code")), (400, -32700))
     check("a real notification is still 202",
           send(app, b'{"jsonrpc": "2.0", "method": "notifications/cancelled"}')[0], 202)
     check("a posted response is still 202", send(app, b'{"jsonrpc": "2.0", "id": 1, "result": {}}')[0], 202)

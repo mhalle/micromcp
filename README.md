@@ -130,8 +130,8 @@ of linear time: the work is bounded by a budget,
 over it is refused as too complex to check, as is one nested more than 64
 levels deep where the schema describes it. Where it does not (a `list`,
 `dict` or `Any` parameter), the value is passed on as parsed, bounded only
-by `max_body`: a handler that accepts anything checks what it needs. A check on the event loop (a body under `offload_bytes`) gets
-50,000 visits; over that it is abandoned and run again from the start on
+by `max_body`: a handler that accepts anything checks what it needs. A check
+on the event loop (a body under `offload_bytes`) gets 50,000 visits; over that it is abandoned and run again from the start on
 the worker pool, with the full budget and the pool's `503` when it is full.
 Converting the arguments runs on the pool whenever the check did, and also
 when it may check a `Union` member's schema to choose it, so it never runs
