@@ -186,10 +186,9 @@
   // the array first, fall back to the object, and remember whichever form this host accepted.
   let sayForm = null;
   mcp.say = async text => {
-    await mcp.ready;
     const msg = {type: "text", text: String(text)}, errors = [];
-    let outcome = "";
-    for (const form of sayForm ? [sayForm] : ["array", "object"]) {
+    let outcome = await mcp.ready.then(() => "", e => "error: " + e.message);   // "" to go on
+    for (const form of outcome ? [] : sayForm ? [sayForm] : ["array", "object"]) {
       try {
         await request("ui/message", {role: "user", content: form === "array" ? [msg] : msg}, 10000);
         sayForm = form; outcome = "ok"; break;

@@ -142,7 +142,8 @@ async function links() {
   const onStray = r => stray.push(String(r));
   process.on("unhandledRejection", onStray);
   const clicked = failed.click("https://example.com/x");
-  out.afterFailedHandshake = [clicked, await failed.mcp.openLink("https://example.com/y")];
+  out.afterFailedHandshake = [clicked, await failed.mcp.openLink("https://example.com/y"),
+                              await failed.mcp.say("hello")];
   for (let i = 0; i < 5; i++) await tick();
   process.off("unhandledRejection", onStray);
   out.stray = stray;

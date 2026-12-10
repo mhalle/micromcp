@@ -818,9 +818,10 @@ if node:
           (links.get("sent"), [e[1] for e in links.get("events") or []]),
           (["https://example.com/a%20b", "https://example.com/denied",
             "https://example.com/c", "HTTP://example.com/d"],) * 2)
-    check("after a failed handshake a link resolves to its error, and nothing is unhandled",
+    check("after a failed handshake a link and mcp.say resolve to their error, and nothing "
+          "is unhandled",
           (links.get("afterFailedHandshake"), links.get("stray")),
-          ([True, "error: no"], []))
+          ([True, "error: no", "error: no"], []))
     modes = seen.get("displayModes")
     modes = modes if isinstance(modes, dict) else {"crashed": modes}
     check("a page declares inline, and the modes its meta names",

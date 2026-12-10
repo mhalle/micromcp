@@ -29,6 +29,9 @@ micromcp's own concern; the rest is documented as the handler's.
   the handshake's copy), and the host's height cap applies only inline.
 - A widget that listens for a host notification with `mcp.on(...)` is no
   longer warned about as carrying a second MCP Apps client.
+- After a failed handshake, `mcp.say` resolves to `"error: ..."` as its
+  type says, instead of rejecting (and leaving `data-mcp-say` buttons with
+  an unhandled rejection).
 
 ## 0.6.1 — 2026-12-03
 
