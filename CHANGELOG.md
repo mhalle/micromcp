@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Registration refuses three more things that used to be published or run as
+if they were fine. **Incompatible:** a generator tool, and a default its own
+annotation refuses (often `s: str = None` written for `s: str | None = None`),
+now raise `TypeError` when the tool is registered.
+
+### Core
+- **A parameter default its schema refuses is a `TypeError` at registration.**
+  `n: int = "five"` published `{"type": "integer", "default": "five"}`, telling
+  clients something false. The default is checked as published (JSON), so a
+  tuple default for a `list` parameter, or `1` for a `float`, still passes.
+- **A generator tool is refused at registration** (sync or async, also a
+  callable whose `__call__` yields): return a list. Before, its output was
+  collected into a list, which nothing documented. A generator returned
+  through a wrapper is an in-band error, not its repr.
+- **`_meta` is checked as the copy that is published.** A dict subclass whose
+  `items()` differ from its keys could put a reserved key such as
+  `io.modelcontextprotocol/serverInfo` on the wire. Non-string keys are
+  refused before copying, which would turn `5` into `"5"`.
+- **`_meta` keys follow the 2026 MetaObject rules exactly:** a name may be
+  empty (`com.example/`, `""`), and a prefix label must start with a letter
+  (`1a/x` is refused). Extension identifiers still need a name.
+
 ## 0.7.0 — 2026-12-10
 
 MCP Apps widgets can now have the host open links and ask for fullscreen or

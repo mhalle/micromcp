@@ -774,7 +774,7 @@ where the bounded queue alone cannot apply backpressure.
 `thread_scope=` is for per-thread resources a framework manages per request,
 such as database connections or a scoped session: a callable taking no
 arguments that returns a context manager. Every callable the server runs on
-its pools (sync handlers, the consuming of a sync generator, a sync
+its pools (sync handlers, a sync
 `authenticate`, task runner calls, blocking task-store calls) runs inside a
 fresh one, entered and exited on that worker thread, also when the callable
 raises. An exception from entering or exiting it is the callable's failure
