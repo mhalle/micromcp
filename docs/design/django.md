@@ -354,7 +354,7 @@ identified the caller in their framework's own way.
 A server option: `None` (the default), or a callable taking no arguments and
 returning a context manager. The server enters it on the worker thread
 around every callable it runs on its pools (the request pool, the auxiliary
-pool, the task pool): sync handlers, the consuming of a sync generator, a
+pool, the task pool): sync handlers, a
 sync `authenticate`, runner and blocking-store calls. Entered and exited on
 that same thread, once per callable, also when the callable raises.
 

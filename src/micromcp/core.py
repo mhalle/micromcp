@@ -334,6 +334,10 @@ def _as_content(value) -> dict:
         # so the handler has to say what the bytes are.
         raise ValueError("tool returned raw bytes; return result([image_content(data, "
                          "mime_type)]) (or audio_content / embedded_resource(blob=...))")
+    if inspect.isgenerator(value) or inspect.isasyncgen(value):
+        # A generator tool is refused at registration; one returned through a
+        # wrapper would otherwise go out as its repr.
+        raise ValueError("tool returned a generator; return a list")
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         value = dataclasses.asdict(value)
     elif callable(getattr(value, "model_dump", None)):      # pydantic, no import
@@ -1847,7 +1851,7 @@ class _Core:
             pool, functools.partial(ctx.run, fn, *args))
 
     async def _invoke(self, entry, kwargs=None, pool=None):
-        """Call a handler. Sync handlers (and generators) run on the request
+        """Call a handler. Sync handlers run on the request
         pool, which refuses when full; or on `pool`, the task pool, which
         queues."""
         fn, kwargs = entry["_fn"], kwargs or {}
@@ -1869,10 +1873,6 @@ class _Core:
                 raise
         if inspect.isawaitable(out):
             out = await out
-        if inspect.isgenerator(out):
-            out = await off(list, out)
-        elif inspect.isasyncgen(out):
-            out = [x async for x in out]
         return out
 
     async def _tool_result(self, entry, kwargs, pool=None) -> dict:

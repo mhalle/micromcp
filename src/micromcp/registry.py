@@ -431,6 +431,10 @@ class MCP:
 
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
+            if any(inspect.isgeneratorfunction(x) or inspect.isasyncgenfunction(x)
+                   for x in (f, getattr(f, "__call__", None))):  # noqa: B004
+                raise TypeError(f"tool {n!r}: a generator (a handler with `yield`) cannot be a "
+                                f"tool; return a list")
             schema, inject = _input_schema(f, input_schema)
             if runner is not None and inject["context"]:
                 # A Context talks to this request or to an in-process task;

@@ -992,15 +992,24 @@ def round2():
     @m.tool
     def boxes() -> list:
         return [Box(1), Box(2)]
-    @m.tool
     def gen() -> dict:
         yield {"a": 1}
-    @m.tool
     async def agen() -> dict:
         yield 1; yield 2
+    class GenCall:
+        def __call__(self) -> dict:
+            yield 1
+    def hidden(): return gen()            # a wrapper: only a call shows the generator
+    for label, fn in (("generator", gen), ("async generator", agen), ("generator __call__", GenCall())):
+        try:
+            m.tool(name="g_" + label.replace(" ", "_"))(fn); got = "registered"
+        except TypeError:
+            got = "TypeError"
+        check(f"{label} handler refused at registration", got, "TypeError")
+    m.tool(name="hidden_gen")(hidden)
+    r = call(s2, "hidden_gen", {})
+    check("a generator returned by a plain function is an in-band error", (r[0], r[1]["result"].get("isError")), (200, True))
     check("list[dataclass] serializes", json.loads(call(s2, "boxes", {})[1]["result"]["content"][0]["text"]), [{"n": 1}, {"n": 2}])
-    check("generator handler is collected", json.loads(call(s2, "gen", {})[1]["result"]["content"][0]["text"]), [{"a": 1}])
-    check("async generator handler is collected", json.loads(call(s2, "agen", {})[1]["result"]["content"][0]["text"]), [1, 2])
 
     print("— F8 wraps-less decorator —")
     def nowrap(f):
