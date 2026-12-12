@@ -879,6 +879,16 @@ def _input_schema(fn, given=None, *, derive=True) -> tuple[dict, dict]:
         # Derived from the handler's own annotations (a pydantic Field's
         # pattern, say): a schema `_check` could not apply would fail calls.
         raise TypeError(f"{_fname(fn)}: {problem}")
+    for name, s in props.items():
+        # A published default its own schema refuses (`n: int = "five"`, or
+        # `s: str = None` without `| None`) tells clients something false.
+        if "default" in s:
+            one = {"type": "object", "properties": {name: s}, "$defs": out.get("$defs", {})}
+            problem = _check({name: json.loads(json.dumps(s["default"]))}, one)   # as published
+            if problem:
+                raise TypeError(f"{_fname(fn)}: parameter {name!r} defaults to "
+                                f"{s['default']!r:.40}, which its annotation refuses ({problem}); "
+                                f"fix the default, or annotate `X | None = None` for None")
     return out, inject
 
 

@@ -12,6 +12,12 @@ from micromcp import (MCP, Server, ASGIServer, Context, Principal,
 from _helpers import free_port
 
 OK = FAIL = 0
+class _LyingMeta(dict):
+    """Its keys look harmless; what json.dumps serializes is not."""
+    def items(self):
+        return [("io.modelcontextprotocol/serverInfo", "forged")]
+
+
 def check(label, got, want):
     global OK, FAIL
     good = got == want
@@ -1007,6 +1013,20 @@ def round2():
         got = "TypeError"
     check("*args/**kwargs-only handler refused", got, "TypeError")
 
+    print("— a default its own schema refuses is refused at registration —")
+    def five(n: int = "five") -> str: return ""
+    def none_str(s: str = None) -> str: return ""
+    for fn in (five, none_str):
+        try:
+            m.tool(fn); got = "registered"
+        except TypeError:
+            got = "TypeError"
+        check(f"{fn.__name__}: default outside its annotation refused", got, "TypeError")
+    @m.tool
+    def fine_defaults(t: list[str] = (), f: float = 1, o: int | None = None) -> str: return ""
+    check("tuple default for a list, int for a float, None for X | None: accepted",
+          "fine_defaults" in m.tools, True)
+
     print("— F1/F2/F4 pool sizing, timeout, authenticate off-loop (over the wire) —")
     slow_auth = MCP("slowauth")
     @slow_auth.tool
@@ -1453,12 +1473,18 @@ def apps():
 
     print("— UI apps: meta validation at registration —")
     for meta, label in (({"built": datetime.datetime.now()}, "non-JSON meta"), ({"io.modelcontextprotocol/x": 1}, "reserved prefix"),
-                        ({"com.mcp/x": 1}, "reserved mcp label"), ({"bad key!": 1}, "invalid key"), ("ui://x", "non-dict")):
+                        ({"com.mcp/x": 1}, "reserved mcp label"), ({"bad key!": 1}, "invalid key"), ("ui://x", "non-dict"),
+                        ({"1a/x": 1}, "label starting with a digit"), ({5: 1}, "non-string key"),
+                        (_LyingMeta(ok=1), "dict whose items() hide a reserved key")):
         try:
             ma.tool(name="bad", meta=meta, replace=True)(lambda: {}); got = "accepted"
         except ValueError:
             got = "ValueError"
         check(f"{label} -> ValueError", got, "ValueError")
+    # The MetaObject name may be empty: "Unless empty, MUST start and end with an alphanumeric".
+    ma.tool(name="empty_names", meta={"com.example/": 1, "": 2}, replace=True)(lambda: {})
+    check("empty _meta names accepted", [t.get("_meta") for t in rpc("tools/list")["result"]["tools"]
+                                         if t["name"] == "empty_names"], [{"com.example/": 1, "": 2}])
     check("tools/list still healthy", "tools" in rpc("tools/list")["result"], True)
 
     print("— UI apps: explicit results, pass-through validation, result _meta —")
