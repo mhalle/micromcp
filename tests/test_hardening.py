@@ -1006,6 +1006,13 @@ def round2():
         except TypeError:
             got = "TypeError"
         check(f"{label} handler refused at registration", got, "TypeError")
+        for kind, register in (("resource", m.resource("gen://x")), ("template", m.resource("gen://{a}")),
+                               ("prompt", m.prompt(name="g_prompt"))):
+            try:
+                register(fn); got = "registered"
+            except TypeError as exc:
+                got = "generator" in str(exc)
+            check(f"{label} {kind} refused at registration", got, True)
     m.tool(name="hidden_gen")(hidden)
     r = call(s2, "hidden_gen", {})
     check("a generator returned by a plain function is an in-band error", (r[0], r[1]["result"].get("isError")), (200, True))
@@ -1484,6 +1491,8 @@ def apps():
     for meta, label in (({"built": datetime.datetime.now()}, "non-JSON meta"), ({"io.modelcontextprotocol/x": 1}, "reserved prefix"),
                         ({"com.mcp/x": 1}, "reserved mcp label"), ({"bad key!": 1}, "invalid key"), ("ui://x", "non-dict"),
                         ({"1a/x": 1}, "label starting with a digit"), ({5: 1}, "non-string key"),
+                        ({"a\n": 1}, "name ending in a newline"), ({"\n": 1}, "newline for a name"),
+                        ({"com.example/\n": 1}, "prefix, then a newline"),
                         (_LyingMeta(ok=1), "dict whose items() hide a reserved key")):
         try:
             ma.tool(name="bad", meta=meta, replace=True)(lambda: {}); got = "accepted"
@@ -1660,6 +1669,20 @@ def conformance():
         res = (j or {}).get("result") or {}
         check(f"a lone surrogate in a tool's {shape} result: an isError naming it",
               (st, res.get("isError"), "lone surrogate" in res["content"][0]["text"]), (200, True, True))
+    # A generator handler is refused at registration; one returned by a plain
+    # function is only seen when it runs, and its repr must not go out.
+    def gen(): yield "x"
+    async def agen(): yield "x"
+    async def hands_back_agen(): return agen()
+    m.resource("gen://sync")(lambda: gen())
+    m.resource("gen://async")(hands_back_agen)
+    m.prompt(name="gen_prompt")(lambda: gen())
+    for method, params, name in (("resources/read", {"uri": "gen://sync"}, "gen://sync"),
+                                 ("resources/read", {"uri": "gen://async"}, "gen://async"),
+                                 ("prompts/get", {"name": "gen_prompt"}, "gen_prompt")):
+        st, j, _ = send(app, *modern(method, params, name))
+        check(f"{name}: a returned generator is an error, not its repr",
+              (st, ((j or {}).get("error") or {}).get("code")), (500, -32603))
     check("a real notification is still 202",
           send(app, b'{"jsonrpc": "2.0", "method": "notifications/cancelled"}')[0], 202)
     check("a posted response is still 202", send(app, b'{"jsonrpc": "2.0", "id": 1, "result": {}}')[0], 202)

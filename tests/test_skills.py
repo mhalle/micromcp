@@ -114,6 +114,8 @@ check("and in a legacy initialize", init["result"]["capabilities"]["extensions"]
       {"io.modelcontextprotocol/ui": {}, "com.example/feature": {"v": 2}})
 check("a dict is required", raises(lambda: MCP("x", extensions=["a/b"]), TypeError), "TypeError")
 check("an identifier needs a prefix", raises(lambda: MCP("x", extensions={"ui": {}})), "ValueError")
+check("an identifier needs a name", raises(lambda: MCP("x", extensions={"a.b/": {}})), "ValueError")
+check("a newline is not a name", raises(lambda: MCP("x", extensions={"a.b/\n": {}})), "ValueError")
 check("settings must be a dict", raises(lambda: MCP("x", extensions={"a.b/c": True})), "ValueError")
 check("settings must be JSON", raises(lambda: MCP("x", extensions={"a.b/c": {"f": {1, 2}}})),
       "ValueError")

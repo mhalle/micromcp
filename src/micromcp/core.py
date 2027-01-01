@@ -347,6 +347,13 @@ def _check_result(r: dict) -> str | None:
     return None
 
 
+def _not_generator(value):
+    """A generator handler is refused at registration; one that arrives
+    through a wrapper would otherwise go out as its repr."""
+    if inspect.isgenerator(value) or inspect.isasyncgen(value):
+        raise ValueError("the handler returned a generator; return the whole value instead")
+
+
 def _as_content(value) -> dict:
     if isinstance(value, Result):
         value = copy.deepcopy(dict(value))     # checked as a copy: annotations are normalized
@@ -359,10 +366,7 @@ def _as_content(value) -> dict:
         # so the handler has to say what the bytes are.
         raise ValueError("tool returned raw bytes; return result([image_content(data, "
                          "mime_type)]) (or audio_content / embedded_resource(blob=...))")
-    if inspect.isgenerator(value) or inspect.isasyncgen(value):
-        # A generator tool is refused at registration; one returned through a
-        # wrapper would otherwise go out as its repr.
-        raise ValueError("tool returned a generator; return a list")
+    _not_generator(value)      # here too for `tool_result`, which runs no handler
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         value = dataclasses.asdict(value)
     elif callable(getattr(value, "model_dump", None)):      # pydantic, no import
@@ -1884,9 +1888,8 @@ class _Core:
             pool, functools.partial(ctx.run, fn, *args))
 
     async def _invoke(self, entry, kwargs=None, pool=None):
-        """Call a handler. Sync handlers run on the request
-        pool, which refuses when full; or on `pool`, the task pool, which
-        queues."""
+        """Call a handler. Sync handlers run on the request pool, which
+        refuses when full; or on `pool`, the task pool, which queues."""
         fn, kwargs = entry["_fn"], kwargs or {}
         off = self.offload if pool is None else functools.partial(self._queue_on, pool)
         if _is_async(fn):
@@ -1906,6 +1909,7 @@ class _Core:
                 raise
         if inspect.isawaitable(out):
             out = await out
+        _not_generator(out)
         return out
 
     async def _tool_result(self, entry, kwargs, pool=None) -> dict:

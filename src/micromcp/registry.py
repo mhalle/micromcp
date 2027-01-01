@@ -39,7 +39,7 @@ def _meta_ok(meta, what: str) -> dict:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{what} meta is not JSON-serializable: {exc}") from None
     for k in copy:
-        m = _META_KEY_RE.match(k)
+        m = _META_KEY_RE.fullmatch(k)       # not match: `$` allows a final newline
         if not m:
             raise ValueError(f"{what} meta key {k!r} is not a valid _meta key")
         labels = (m.group(1) or "").split(".")
@@ -55,7 +55,7 @@ def _extensions_ok(extensions) -> dict:
     if not isinstance(extensions, dict):
         raise TypeError("extensions must be a dict of {identifier: settings dict}")
     for ident, settings in extensions.items():
-        m = _META_KEY_RE.match(ident) if isinstance(ident, str) else None
+        m = _META_KEY_RE.fullmatch(ident) if isinstance(ident, str) else None
         if not m or not m.group(1) or ident.endswith("/"):
             raise ValueError(f"extension identifier {ident!r} must be 'vendor-prefix/name', "
                              f"e.g. 'com.example/feature'")
@@ -304,6 +304,15 @@ async def _allowed(entry, principal, strict=False) -> bool:
     return True
 
 
+def _no_yield(f, what: str):
+    """Refuse a generator handler (sync or async, or a callable whose
+    `__call__` yields): a handler answers once, with what it returns."""
+    if any(inspect.isgeneratorfunction(x) or inspect.isasyncgenfunction(x)
+           for x in (f, getattr(f, "__call__", None))):  # noqa: B004
+        raise TypeError(f"{what}: the handler is a generator (it uses `yield`); "
+                        f"return the whole value instead")
+
+
 def _wire_name(kind, explicit, f, registry, replace) -> str:
     n = explicit if explicit is not None else _fname(f)
     if not _NAME_RE.match(n):
@@ -431,10 +440,7 @@ class MCP:
 
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
-            if any(inspect.isgeneratorfunction(x) or inspect.isasyncgenfunction(x)
-                   for x in (f, getattr(f, "__call__", None))):  # noqa: B004
-                raise TypeError(f"tool {n!r}: a generator (a handler with `yield`) cannot be a "
-                                f"tool; return a list")
+            _no_yield(f, f"tool {n!r}")
             schema, inject = _input_schema(f, input_schema)
             if runner is not None and inject["context"]:
                 # A Context talks to this request or to an in-process task;
@@ -510,6 +516,7 @@ class MCP:
         guarded tool's result instead. Both are warned about at registration.
         """
         def wrap(f):
+            _no_yield(f, f"resource {uri!r}")
             rx, params = _compile_template(uri)
             _schema_unused, inject = _input_schema(f, derive=False)
             clash = [p for p in params if p in inject["reserved"]]
@@ -560,6 +567,7 @@ class MCP:
         tools."""
         def wrap(f):
             n = _wire_name("prompt", name, f, self.prompts, replace)
+            _no_yield(f, f"prompt {n!r}")
             desc, docs = _parse_doc(inspect.getdoc(f))
             _schema_unused, inject = _input_schema(f, derive=False)
             # A keyword bound with functools.partial is no argument either.
