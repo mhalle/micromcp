@@ -17,29 +17,35 @@ from .errors import Error, Unauthorized
 from .schema import _fname, _hints, _input_schema, _output_schema, _unwrap
 from .skills import build_skill
 
-_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+# The 2026 MetaObject key: an optional prefix of dot-separated labels (each
+# starting with a letter) and a slash, then a name, which may be empty.
+_LABEL = r"[a-zA-Z](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
 _META_KEY_RE = re.compile(rf"^(?:({_LABEL}(?:\.{_LABEL})*)/)?"
-                          r"[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$")
+                          r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)?$")
 _APP_MIME = "text/html;profile=mcp-app"
 
 
 def _meta_ok(meta, what: str) -> dict:
     """Validate a `_meta` object the way the 2026 MetaObject schema does and
     return a detached JSON-clean copy. Reserved prefixes (`io.modelcontextprotocol/`,
-    any `*.mcp/`) are refused: they belong to the protocol, not to handlers."""
-    if not isinstance(meta, dict):
-        raise ValueError(f"{what} meta must be a dict")
-    for k in meta:
-        m = _META_KEY_RE.match(k) if isinstance(k, str) else None
+    any `*.mcp/`) are refused: they belong to the protocol, not to handlers.
+    The copy is what is checked, so a dict subclass whose items() differ from
+    its keys cannot slip a reserved key past the check onto the wire."""
+    if not isinstance(meta, dict) or not all(isinstance(k, str) for k in meta):
+        # Before copying: json.dumps would quietly turn a key 5 into "5".
+        raise ValueError(f"{what} meta must be a dict with string keys")
+    try:
+        copy = json.loads(json.dumps(meta, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} meta is not JSON-serializable: {exc}") from None
+    for k in copy:
+        m = _META_KEY_RE.fullmatch(k)       # not match: `$` allows a final newline
         if not m:
             raise ValueError(f"{what} meta key {k!r} is not a valid _meta key")
         labels = (m.group(1) or "").split(".")
         if len(labels) >= 2 and labels[1] in ("modelcontextprotocol", "mcp"):
             raise ValueError(f"{what} meta key {k!r} uses a reserved prefix")
-    try:
-        return json.loads(json.dumps(meta, allow_nan=False))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{what} meta is not JSON-serializable: {exc}") from None
+    return copy
 
 
 def _extensions_ok(extensions) -> dict:
@@ -49,8 +55,8 @@ def _extensions_ok(extensions) -> dict:
     if not isinstance(extensions, dict):
         raise TypeError("extensions must be a dict of {identifier: settings dict}")
     for ident, settings in extensions.items():
-        m = _META_KEY_RE.match(ident) if isinstance(ident, str) else None
-        if not m or not m.group(1):
+        m = _META_KEY_RE.fullmatch(ident) if isinstance(ident, str) else None
+        if not m or not m.group(1) or ident.endswith("/"):
             raise ValueError(f"extension identifier {ident!r} must be 'vendor-prefix/name', "
                              f"e.g. 'com.example/feature'")
         if ident == SKILLS_EXT:
@@ -298,6 +304,15 @@ async def _allowed(entry, principal, strict=False) -> bool:
     return True
 
 
+def _no_yield(f, what: str):
+    """Refuse a generator handler (sync or async, or a callable whose
+    `__call__` yields): a handler answers once, with what it returns."""
+    if any(inspect.isgeneratorfunction(x) or inspect.isasyncgenfunction(x)
+           for x in (f, getattr(f, "__call__", None))):  # noqa: B004
+        raise TypeError(f"{what}: the handler is a generator (it uses `yield`); "
+                        f"return the whole value instead")
+
+
 def _wire_name(kind, explicit, f, registry, replace) -> str:
     n = explicit if explicit is not None else _fname(f)
     if not _NAME_RE.match(n):
@@ -425,6 +440,7 @@ class MCP:
 
         def wrap(f):
             n = _wire_name("tool", name, f, self.tools, replace)
+            _no_yield(f, f"tool {n!r}")
             schema, inject = _input_schema(f, input_schema)
             if runner is not None and inject["context"]:
                 # A Context talks to this request or to an in-process task;
@@ -500,6 +516,7 @@ class MCP:
         guarded tool's result instead. Both are warned about at registration.
         """
         def wrap(f):
+            _no_yield(f, f"resource {uri!r}")
             rx, params = _compile_template(uri)
             _schema_unused, inject = _input_schema(f, derive=False)
             clash = [p for p in params if p in inject["reserved"]]
@@ -550,6 +567,7 @@ class MCP:
         tools."""
         def wrap(f):
             n = _wire_name("prompt", name, f, self.prompts, replace)
+            _no_yield(f, f"prompt {n!r}")
             desc, docs = _parse_doc(inspect.getdoc(f))
             _schema_unused, inject = _input_schema(f, derive=False)
             # A keyword bound with functools.partial is no argument either.

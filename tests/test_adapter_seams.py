@@ -507,14 +507,6 @@ def scope_mcp():
         return {"x": x}
 
     @mcp.tool()
-    def counted() -> str:
-        """A sync generator tool."""
-        body("gen")
-        yield "a"
-        body("gen")
-        yield "b"
-
-    @mcp.tool()
     def raiser() -> str:
         """A sync tool that raises."""
         body("raiser")
@@ -590,11 +582,6 @@ def section_10_2(kind, make):
           scoped("authenticate")[0], True)
     check(T + "  one scope per call of it",
           scoped("authenticate")[1], len([b for b in BODIES if b[0] == "authenticate"]))
-    r = call(c, "counted")
-    check(T + "a sync generator tool answers with everything it yielded",
-          (r.get("isError"), "a" in json.dumps(r.get("content")),
-           "b" in json.dumps(r.get("content"))), (None, True, True))
-    check(T + "  its consumption ran inside one scope", scoped("gen"), (True, 1))
     r = result(rpc(c, "resources/read", {"uri": "scope://r"}))
     check(T + "a sync resource answers", (r or {}).get("contents", [{}])[0].get("text"), "r")
     check(T + "  inside one scope on its thread", scoped("resource"), (True, 1))
