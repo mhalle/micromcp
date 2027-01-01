@@ -1579,17 +1579,6 @@ def inline_suite(kind):
     check(T + "the issued state is within the cap",
           len(result(r)["requestState"]) <= app.max_body // 2, True)
 
-    print(f"{kind}: text JSON allows but UTF-8 cannot carry")
-    st_, _, data = cs.send(*request("tools/call", {"name": "named",
-                                                   "arguments": {"who": "\ud800"}}))
-    check(T + "a lone surrogate in the arguments: hashed, asked",
-          (st_, json.loads(data)["result"]["resultType"]), (200, "input_required"))
-    r1 = call(cs, "big_answers")
-    k1 = list(result(r1)["inputRequests"])[0]
-    r = call(cs, "big_answers", responses={k1: accept({"t": "\ud800"})})
-    check(T + "a lone surrogate in an answer to carry: -32602, not a 500", error(r),
-          (400, -32602, "The input responses cannot be carried"))
-
     print(f"{kind}: legacy (2025-era) calls")
     cl, _ = server(kind, secret=SECRET, legacy="stateless")
     r = call(cl, "probe", legacy=True)

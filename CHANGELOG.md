@@ -2,27 +2,42 @@
 
 ## Unreleased
 
-Registration refuses three more things that used to be published or run as
-if they were fine. **Incompatible:** a generator tool, and a default its own
-annotation refuses (often `s: str = None` written for `s: str | None = None`),
-now raise `TypeError` when the tool is registered.
+Text goes out as UTF-8 characters, and registration refuses more things that
+used to be published or run as if they were fine. **Incompatible:** a
+generator handler, and a default its own annotation refuses (often
+`s: str = None` written for `s: str | None = None`), now raise `TypeError` at
+registration; a lone surrogate is refused in requests and results.
 
 ### Core
 - **A parameter default its schema refuses is a `TypeError` at registration.**
   `n: int = "five"` published `{"type": "integer", "default": "five"}`, telling
   clients something false. The default is checked as published (JSON), so a
-  tuple default for a `list` parameter, or `1` for a `float`, still passes.
-- **A generator tool is refused at registration** (sync or async, also a
-  callable whose `__call__` yields): return a list. Before, its output was
-  collected into a list, which nothing documented. A generator returned
-  through a wrapper is an in-band error, not its repr.
+  tuple default for a `list` parameter, or `1` for a `float`, still passes. A
+  schema given as `input_schema=` is published as written, defaults unchecked.
+- **A generator handler is refused at registration**, for tools, resources and
+  prompts (sync or async, also a callable whose `__call__` yields): return the
+  whole value. Before, its output was collected into a list, which nothing
+  documented. A generator returned through a wrapper is an error (in band for
+  a tool), not its repr.
 - **`_meta` is checked as the copy that is published.** A dict subclass whose
   `items()` differ from its keys could put a reserved key such as
   `io.modelcontextprotocol/serverInfo` on the wire. Non-string keys are
   refused before copying, which would turn `5` into `"5"`.
 - **`_meta` keys follow the 2026 MetaObject rules exactly:** a name may be
   empty (`com.example/`, `""`), and a prefix label must start with a letter
-  (`1a/x` is refused). Extension identifiers still need a name.
+  (`1a/x` is refused). Extension identifiers still need a name. A key
+  ending in a newline, accepted before, is refused.
+- **Responses carry text as UTF-8 characters, not `\uXXXX` escapes.** `é`
+  and emoji in tool results, descriptions and errors go out as they are:
+  fewer bytes and tokens, and readable in a log. Any JSON parser reads both
+  forms the same. The size a task result counts against `max_body` is now
+  its UTF-8 bytes.
+- **Incompatible:** a lone surrogate (half of a character, such as a
+  `\uD83C` escape without its other half) is refused, since UTF-8 cannot
+  carry it. In a request body it is a parse error (-32700), where before
+  the handler received it; a complete escaped pair is still its character.
+  In a tool result it is an `isError` result that says so, where before it
+  was sent on as an escape.
 
 ## 0.7.0 — 2026-12-10
 

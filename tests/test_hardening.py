@@ -1545,6 +1545,15 @@ def conformance():
     def add(a: int, b: int = 1) -> int:
         return a + b
 
+    @m.tool
+    def say(text: str) -> dict:
+        return {"text": text}
+
+    @m.tool
+    def half(shape: str):
+        return {"dict": {"text": "\ud83c"}, "str": "x\ud83c",
+                "result": micromcp.result([{"type": "text", "text": "\udff4"}])}[shape]
+
     @m.prompt
     def good() -> list:
         return [{"role": "user", "content": {"type": "text", "text": "hi"}}]
@@ -1621,6 +1630,36 @@ def conformance():
         st, j, _ = send(app, raw.replace(part, dup), h)
         check(f"a key repeated {label}: 400/-32700",
               (st, ((j or {}).get("error") or {}).get("code")), (400, -32700))
+    # Text goes out as its characters (UTF-8), not as \uXXXX escapes: fewer
+    # bytes, and readable. Found with a Claude.ai connector, 2026-12-10.
+    word = "caf\u00e9 \U0001f3f4"
+    raw, h = modern("tools/call", {"name": "say", "arguments": {"text": word}}, "say")
+    env = {"REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw),
+           "CONTENT_TYPE": "application/json", "HTTP_HOST": "ok.example",
+           "HTTP_MCP_PROTOCOL_VERSION": PROTOCOL, "HTTP_MCP_METHOD": "tools/call", "HTTP_MCP_NAME": "say"}
+    out = b"".join(app(env, lambda st, hd: None))
+    check("non-ASCII text is sent as UTF-8, unescaped", (word.encode() in out, b"\\u" in out), (True, False))
+    check("and reads back the same", json.loads(out)["result"]["structuredContent"], {"text": word})
+    # A lone surrogate is half of a character: UTF-8 cannot carry it, so it
+    # is refused in a request body (as a parse error, like a repeated key)
+    # and in a tool's result (in band, where the model can read why).
+    assert raw.count(b"caf") == 1 and b"\\ud83c\\udff4" in raw     # json.dumps escaped the pair
+    st, j, _ = send(app, raw, h)
+    check("an escaped surrogate pair in a request is its character",
+          (st, j["result"]["structuredContent"]), (200, {"text": word}))
+    for label, bad in (("high", b"\\ud83c"), ("low", b"\\udff4"), ("reversed pair", b"\\udff4\\ud83c")):
+        st, j, _ = send(app, raw.replace(b"\\ud83c\\udff4", bad), h)
+        check(f"a lone surrogate ({label}) in a request: 400/-32700",
+              (st, ((j or {}).get("error") or {}).get("code")), (400, -32700))
+    st, j, _ = send(app, raw.replace(b"\\ud83c\\udff4", b"\\\\ud83c"), h)
+    check("an escaped backslash before 'ud83c' is just text",
+          (st, j["result"]["structuredContent"]), (200, {"text": "caf\u00e9 \\ud83c"}))
+    for shape in ("dict", "str", "result"):
+        raw2, h2 = modern("tools/call", {"name": "half", "arguments": {"shape": shape}}, "half")
+        st, j, _ = send(app, raw2, h2)
+        res = (j or {}).get("result") or {}
+        check(f"a lone surrogate in a tool's {shape} result: an isError naming it",
+              (st, res.get("isError"), "lone surrogate" in res["content"][0]["text"]), (200, True, True))
     check("a real notification is still 202",
           send(app, b'{"jsonrpc": "2.0", "method": "notifications/cancelled"}')[0], 202)
     check("a posted response is still 202", send(app, b'{"jsonrpc": "2.0", "id": 1, "result": {}}')[0], 202)
