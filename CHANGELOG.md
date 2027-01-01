@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Core
+- **Responses carry text as UTF-8 characters, not `\uXXXX` escapes.** `é`
+  and emoji in tool results, descriptions and errors go out as they are:
+  fewer bytes and tokens, and readable in a log. Any JSON parser reads both
+  forms the same. The size a task result counts against `max_body` is now
+  its UTF-8 bytes.
+- **Incompatible:** a lone surrogate (half of a character, such as a
+  `\uD83C` escape without its other half) is refused, since UTF-8 cannot
+  carry it. In a request body it is a parse error (-32700), where before
+  the handler received it; a complete escaped pair is still its character.
+  In a tool result it is an `isError` result that says so, where before it
+  was sent on as an escape.
+
 ## 0.7.0 — 2026-12-10
 
 MCP Apps widgets can now have the host open links and ask for fullscreen or

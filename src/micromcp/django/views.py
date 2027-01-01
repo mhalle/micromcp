@@ -136,7 +136,7 @@ def _body(status, payload) -> tuple[int, bytes]:
     if payload is None:
         return status, b""
     try:
-        return status, json.dumps(payload, allow_nan=False).encode()
+        return status, json.dumps(payload, allow_nan=False, ensure_ascii=False).encode()
     except (TypeError, ValueError):
         log.exception("response payload is not JSON-serializable")
         rid = payload.get("id") if isinstance(payload, dict) else None

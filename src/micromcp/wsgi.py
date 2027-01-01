@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import json
 import threading
 
 from ._constants import INTERNAL_ERROR, INVALID_REQUEST, log
-from .core import _STATUS, _Core, _Fork, _encode
+from .core import _STATUS, _Core, _Fork, _encode, _wire
 from .errors import _Reply, _err
 from .registry import _is_async
 
@@ -82,9 +81,8 @@ class Server(_Core):
         frames = []
 
         async def emit(method, params):
-            frames.append(b"data: " + json.dumps(
-                {"jsonrpc": "2.0", "method": method, "params": params},
-                allow_nan=False).encode() + b"\n\n")
+            frames.append(b"data: " + _wire(
+                {"jsonrpc": "2.0", "method": method, "params": params}) + b"\n\n")
 
         reply = await self.respond(req, emit, headers=headers)
         if reply[0] != 200:

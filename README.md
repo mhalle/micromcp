@@ -758,6 +758,11 @@ what it returns: a result of many megabytes holds every other request on
 that loop while it is encoded. A request body that repeats a key in any
 object is a parse error.
 
+Responses are UTF-8 with characters sent as they are (`é`, not `\u00e9`). A
+lone surrogate, half of a character that UTF-8 cannot carry, is refused both
+ways: a request body with one (a `\uD83C` escape without its other half) is
+a parse error, and a tool result with one is an `isError` result saying so.
+
 `authenticate` may be `async def`; a sync one runs on a separate small pool,
 so it may block on a token store without competing with handlers. Guards run
 inline and must be cheap; a guard may be `async def` (or return any awaitable),

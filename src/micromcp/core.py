@@ -290,6 +290,29 @@ def _block_problem(b, where: str) -> str | None:
     return None
 
 
+_LONE = "a lone surrogate (half of a character), which UTF-8 cannot carry"
+
+
+def _dumps(value, **kw) -> str:
+    """The JSON text of anything this server sends: characters as they are,
+    not `\\uXXXX` escapes (fewer bytes, and readable), no NaN/Infinity."""
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, **kw)
+
+
+def _wire(value) -> bytes:
+    """`_dumps` as UTF-8 bytes. A string holding a lone surrogate is refused
+    here (UnicodeEncodeError, a ValueError): it is not a character."""
+    return _dumps(value).encode()
+
+
+def _utf8(text: str) -> str:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise ValueError(f"the result has {_LONE}") from None
+    return text
+
+
 def _check_result(r: dict) -> str | None:
     """Validate an explicit Result against the CallToolResult shape hosts
     accept, normalizing it in place. Returns a problem string or None. A
@@ -315,7 +338,9 @@ def _check_result(r: dict) -> str | None:
         except ValueError as exc:
             return str(exc)
     try:
-        json.dumps(r, allow_nan=False)
+        _wire(r)
+    except UnicodeEncodeError:
+        return _LONE
     except (TypeError, ValueError) as exc:
         # As for a plain dict: an in-band isError, not a -32603 later.
         return f"not JSON ({exc})"
@@ -339,12 +364,12 @@ def _as_content(value) -> dict:
     elif callable(getattr(value, "model_dump", None)):      # pydantic, no import
         value = value.model_dump(mode="json")
     if isinstance(value, (dict, list)):
-        text = json.dumps(value, allow_nan=False, default=_jsonable)
+        text = _utf8(_dumps(value, default=_jsonable))
         out = {"content": [{"type": "text", "text": text}]}
         if isinstance(value, dict):
             out["structuredContent"] = json.loads(text)   # the JSON-clean form
         return out
-    return {"content": [{"type": "text", "text": str(value)}]}
+    return {"content": [{"type": "text", "text": _utf8(str(value))}]}
 
 
 def _encode(status, payload) -> tuple[int, bytes]:
@@ -353,7 +378,7 @@ def _encode(status, payload) -> tuple[int, bytes]:
     if payload is None:
         return status, b""
     try:
-        return status, json.dumps(payload, allow_nan=False).encode()
+        return status, _wire(payload)
     except (TypeError, ValueError):
         log.exception("response payload is not JSON-serializable")
         rid = payload.get("id") if isinstance(payload, dict) else None
@@ -521,13 +546,23 @@ def _unique_keys(pairs):
     return obj
 
 
-def _loads(raw):
+_SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F]")
+
+
+def _loads(raw: bytes):
     """json.loads that refuses what RFC 8259 does not define: the NaN/Infinity
-    literals Python's parser accepts, numbers that overflow to infinity, and
-    an object that repeats a key (RFC 8259 leaves which one wins to each
-    parser). Handlers only ever see finite numbers and one value per key."""
-    return json.loads(raw, parse_constant=_not_json, parse_float=_finite,
+    literals Python's parser accepts, numbers that overflow to infinity, an
+    object that repeats a key (RFC 8259 leaves which one wins to each
+    parser), and a string with a lone surrogate (a `\\uD83C` escape without
+    its other half, which no UTF-8 reply could repeat). Handlers only ever
+    see finite numbers, one value per key, and text that is all characters."""
+    body = json.loads(raw, parse_constant=_not_json, parse_float=_finite,
                       object_pairs_hook=_unique_keys)
+    if _SURROGATE_ESCAPE.search(raw):
+        # Only an escape can bring one in (raw surrogate bytes are not
+        # UTF-8), and a body with none skips this second pass. Pairs pass.
+        _wire(body)
+    return body
 
 
 _LEGACY_RESOURCE_NOT_FOUND = -32002      # the 2025-11-25 code
@@ -592,8 +627,6 @@ def _ask_digest(method, params) -> str:
     """A digest of the request's arguments, so a requestState cannot be
     replayed on the same tool with other arguments."""
     args = {} if method == "resources/read" else (params.get("arguments") or {})
-    # ASCII-escaped: a lone surrogate the JSON parser let through must hash,
-    # not fail to encode.
     text = json.dumps(args, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
@@ -2588,7 +2621,7 @@ class _Core:
             # returned". Its size counts against max_body.
             result = self._complete(result)
             try:
-                size = len(json.dumps(result, allow_nan=False))
+                size = len(_wire(result))
             except (TypeError, ValueError):
                 log.exception("task result of tool %r is not JSON", name)
                 size = None
@@ -2906,8 +2939,8 @@ class _Core:
         try:
             state = self._ask_tokens.issue(payload, time.time())
         except ValueError:
-            # Text UTF-8 cannot carry (a lone surrogate the JSON parser let
-            # through) in an answer: the client's answers, the client's error.
+            # Answers that cannot be carried. `_loads` refuses a lone surrogate,
+            # so a request over HTTP no longer gets here with one.
             raise Error(INVALID_PARAMS, "The input responses cannot be carried") from None
         if len(state) > self._ask_tokens._limit:
             # The client's own answers are what is too large: its error.
@@ -3127,8 +3160,7 @@ class _Core:
             # raises into the handler instead of killing an open stream. The
             # byte budget is the backstop for servers whose send() never
             # blocks (daphne buffers without limit).
-            frame = json.dumps({"jsonrpc": "2.0", "method": method, "params": params},
-                               allow_nan=False).encode()
+            frame = _wire({"jsonrpc": "2.0", "method": method, "params": params})
             sent[0] += len(frame)
             if sent[0] > self.stream_budget:
                 raise RuntimeError(f"stream budget of {self.stream_budget} bytes exceeded")
