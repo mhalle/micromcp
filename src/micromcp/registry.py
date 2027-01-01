@@ -315,7 +315,7 @@ def _no_yield(f, what: str):
 
 def _wire_name(kind, explicit, f, registry, replace) -> str:
     n = explicit if explicit is not None else _fname(f)
-    if not _NAME_RE.match(n):
+    if not _NAME_RE.fullmatch(n):
         raise ValueError(f"{kind} name {n!r} must match {_NAME_RE.pattern} "
                          f"(pass name=... to override)")
     if n in registry and not replace:

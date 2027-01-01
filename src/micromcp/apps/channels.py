@@ -173,7 +173,7 @@ class Channel:
     def __init__(self, mcp, name: str, *, guards=(), wait: float = CHANNEL_WAIT,
                  idle: float = CHANNEL_IDLE, max_queue: int = CHANNEL_QUEUE,
                  max_bytes: int = CHANNEL_BYTES, max_connections: int = CHANNEL_CONNECTIONS):
-        if not isinstance(name, str) or not _NAME_RE.match(name):
+        if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
             raise ValueError(f"channel name {name!r} must match {_NAME_RE.pattern}")
         if not (math.isfinite(wait) and wait >= 0 and math.isfinite(idle) and idle > 0
                 and max_queue >= 1 and max_bytes >= 1 and max_connections >= 1):

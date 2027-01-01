@@ -27,6 +27,8 @@ registration; a lone surrogate is refused in requests and results.
   empty (`com.example/`, `""`), and a prefix label must start with a letter
   (`1a/x` is refused). Extension identifiers still need a name. A key
   ending in a newline, accepted before, is refused.
+- **A name ending in a newline is refused** for tools, prompts, MCP Apps
+  channels and the Server Card, as the name rules always said.
 - **Responses carry text as UTF-8 characters, not `\uXXXX` escapes.** `é`
   and emoji in tool results, descriptions and errors go out as they are:
   fewer bytes and tokens, and readable in a log. Any JSON parser reads both

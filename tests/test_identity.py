@@ -274,6 +274,7 @@ for label, spec, kw in [
     ("an unknown key is refused", {**CARD, "title": "override"}, {}),
     ("name must be namespace/name", {**CARD, "name": "newton"}, {}),
     ("name must have one slash", {**CARD, "name": "a/b/c"}, {}),
+    ("name must not end in a newline", {**CARD, "name": "a/b\n"}, {}),
     ("url is required", {"name": "com.example/newton"}, {}),
     ("url must be absolute http(s)", {**CARD, "url": "/mcp"}, {}),
     ("url may not carry a query", {**CARD, "url": URL + "?x=1"}, {}),

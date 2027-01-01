@@ -615,12 +615,17 @@ def medium():
     check("duplicate tool name -> ValueError", got, "ValueError")
     m2.tool(replace=True)(search)
     check("replace=True allowed", "search" in m2.tools, True)
-    for badname in ("has space", "a/b", "x" * 65, ""):
+    for badname in ("has space", "a/b", "x" * 65, "", "ok\n"):
         try:
             m2.tool(name=badname)(lambda: {}); got = "accepted"
         except ValueError:
             got = "ValueError"
         check(f"tool name {badname[:12]!r} -> ValueError", got, "ValueError")
+    try:
+        m2.prompt(name="ok\n")(lambda: "hi"); got = "accepted"
+    except ValueError:
+        got = "ValueError"
+    check("prompt name ending in a newline -> ValueError", got, "ValueError")
     try:
         m2.tool(lambda: {}); got = "accepted"
     except ValueError:

@@ -1474,7 +1474,7 @@ class _Core:
                              f"repository; the rest comes from MCP(...))")
         name = spec.get("name")
         if not isinstance(name, str) or not 3 <= len(name) <= 200 \
-                or not _CARD_NAME_RE.match(name):
+                or not _CARD_NAME_RE.fullmatch(name):
             raise ValueError("server_card['name'] must be reverse-DNS 'namespace/name', "
                              "e.g. 'com.example/weather'")
         # The endpoint's public URL comes from the operator, never from Host

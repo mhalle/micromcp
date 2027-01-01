@@ -1175,6 +1175,7 @@ check("four channel tools, registered once, all app-only",
       [("channel_close", "app"), ("channel_open", "app"), ("channel_recv", "app"),
        ("channel_send", "app")])
 check("a channel name is registered once", raises(lambda: Channel(cm, "room")), "ValueError")
+check("a channel name must not end in a newline", raises(lambda: Channel(cm, "ok\n")), "ValueError")
 check("a channel name must be a tool-style name", raises(lambda: Channel(cm, "no spaces")),
       "ValueError")
 o = ctool("channel_open", {"channel": "room", "params": "who=ann&partial=1"})
