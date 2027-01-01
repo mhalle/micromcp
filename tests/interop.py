@@ -1,4 +1,4 @@
-"""End-to-end interop: drive micromcp with the official mcp SDK client.
+"""End-to-end interop: drive halmcp with the official mcp SDK client.
 
 Complements conform.py — that one validates shapes in-process, this one proves
 a real client completes version negotiation and round-trips over HTTP.
@@ -6,7 +6,7 @@ a real client completes version negotiation and round-trips over HTTP.
 import asyncio, json, threading
 from wsgiref.simple_server import make_server, WSGIRequestHandler, WSGIServer
 from socketserver import ThreadingMixIn
-from micromcp import MCP, Server
+from halmcp import MCP, Server
 from _helpers import free_port
 
 mcp = MCP("newton-crashes", "0.1.0")

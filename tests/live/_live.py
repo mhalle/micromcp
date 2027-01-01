@@ -13,7 +13,7 @@ import tempfile
 import time
 import traceback
 
-from micromcp import META_CAPS, META_VER, PROTOCOL, TASKS_EXT
+from halmcp import META_CAPS, META_VER, PROTOCOL, TASKS_EXT
 
 OK = FAIL = 0
 
@@ -46,12 +46,12 @@ def missing(*modules):
 
 def skip_if(reasons):
     """Without its prerequisites a suite skips and passes, unless
-    MICROMCP_REQUIRE=1 says this environment is meant to have them (CI)."""
+    HALMCP_REQUIRE=1 says this environment is meant to have them (CI)."""
     if not reasons:
         return
-    required = os.environ.get("MICROMCP_REQUIRE") == "1"
+    required = os.environ.get("HALMCP_REQUIRE") == "1"
     for r in reasons:
-        print(f"  {'FAIL' if required else 'SKIP'}  {r}" + ("  (MICROMCP_REQUIRE=1)" if required else ""))
+        print(f"  {'FAIL' if required else 'SKIP'}  {r}" + ("  (HALMCP_REQUIRE=1)" if required else ""))
     sys.exit(1 if required else 0)
 
 
@@ -71,7 +71,7 @@ class Live:
 
     def __init__(self, name):
         self.keep = "--keep" in sys.argv[1:]
-        self.dir = tempfile.mkdtemp(prefix=f"micromcp-live-{name}-")
+        self.dir = tempfile.mkdtemp(prefix=f"halmcp-live-{name}-")
         self.procs = []
         # Stop cleanly on SIGTERM too, and on Ctrl-C even if started with
         # SIGINT ignored (as a shell does for a command run in the background).

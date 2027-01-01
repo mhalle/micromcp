@@ -1,4 +1,4 @@
-"""The micromcp servers the client suites drive, one per process.
+"""The halmcp servers the client suites drive, one per process.
 
     python fixture_server.py --app interop|tasks --kind asgi|wsgi
                              [--legacy] [--max-tasks N] [--task-timeout S]
@@ -25,7 +25,7 @@ import sys
 import time
 from typing import TypedDict
 
-from micromcp import (MCP, ASGIServer, Context, Error, MemoryTaskStore, Server, image_content,
+from halmcp import (MCP, ASGIServer, Context, Error, MemoryTaskStore, Server, image_content,
                       new_secret, result, text_content)
 
 INSTRUCTIONS = "Test server for client interop."
@@ -63,7 +63,7 @@ def boom(msg: str = "kaboom") -> str:
 
 @interop.tool
 def rpc_boom() -> str:
-    """Raises micromcp.Error."""
+    """Raises halmcp.Error."""
     raise Error(-32099, "custom rpc failure", data={"why": "testing"})
 
 
@@ -115,7 +115,7 @@ async def task_boom(delay: float = 0.1) -> str:
 
 @interop.tool(task=True)
 async def task_rpc_error(delay: float = 0.1) -> str:
-    """Task that raises micromcp.Error."""
+    """Task that raises halmcp.Error."""
     await asyncio.sleep(delay)
     raise Error(-32050, "task rpc failure", data={"detail": 42})
 
@@ -184,7 +184,7 @@ async def long_job(ctx: Context) -> dict:
 
 @interop.resource("info://about", mime_type="text/plain")
 def about() -> str:
-    return "micromcp interop server"
+    return "halmcp interop server"
 
 
 @interop.resource("data://blob", mime_type="application/octet-stream")

@@ -4,7 +4,7 @@ as printed, against a real django-oauth-toolkit in this process.
 The code is read out of the page, not copied: the `reports/auth.py` block
 (step 5) is written to a temporary app as is, the `urls.py` block (step 3)
 becomes the URLconf, and the settings blocks (`INSTALLED_APPS`, `MIDDLEWARE`
-and `AUTHENTICATION_BACKENDS`, `OAUTH2_PROVIDER`, `MICROMCP`) are executed
+and `AUTHENTICATION_BACKENDS`, `OAUTH2_PROVIDER`, `HALMCP`) are executed
 and used. What the test adds is what a deployment adds: a secret key, a
 database (SQLite in a temporary directory), the host, templates, and an
 `mcp.py` with one tool that answers with the caller's username. Requests
@@ -24,8 +24,8 @@ to the session for a malformed header, answered 500 for a malformed query
 string, and its settings let Django's login form turn any token into a
 session. Each check names the defect it guards.
 
-Skips (exit 0, with the reason): Django missing or older than 5.2; micromcp
-being the one-file bundle (no `micromcp.django`); django-oauth-toolkit
+Skips (exit 0, with the reason): Django missing or older than 5.2; halmcp
+being the one-file bundle (no `halmcp.django`); django-oauth-toolkit
 missing or older than 3.4 (`pip install -e . --group test` installs it).
 """
 import asyncio
@@ -53,14 +53,14 @@ except ImportError:
     print("  SKIP  django is not installed")
     sys.exit(0)
 if django.VERSION < (5, 2):
-    print(f"  SKIP  micromcp.django needs Django 5.2+; found {django.get_version()}")
+    print(f"  SKIP  halmcp.django needs Django 5.2+; found {django.get_version()}")
     sys.exit(0)
 
-import micromcp
+import halmcp
 
-if not hasattr(micromcp, "__path__"):
-    # The single-file bundle carries only the core: micromcp.django is not in it.
-    print("  SKIP  micromcp.django is not part of the single-file bundle")
+if not hasattr(halmcp, "__path__"):
+    # The single-file bundle carries only the core: halmcp.django is not in it.
+    print("  SKIP  halmcp.django is not part of the single-file bundle")
     sys.exit(0)
 if importlib.util.find_spec("oauth2_provider") is None:
     print("  SKIP  django-oauth-toolkit is not installed: the OAuth recipe in "
@@ -71,7 +71,7 @@ if tuple(int(p) for p in re.findall(r"\d+", DOT_VERSION)[:2]) < (3, 4):
     print(f"  SKIP  the recipe needs django-oauth-toolkit 3.4+; found {DOT_VERSION}")
     sys.exit(0)
 
-from micromcp import META_CAPS, META_VER, PROTOCOL
+from halmcp import META_CAPS, META_VER, PROTOCOL
 
 HERE = pathlib.Path(__file__).resolve()
 DOC = HERE.parent.parent / "docs" / "django.md"
@@ -115,13 +115,13 @@ DOC_APPS = settings_from("INSTALLED_APPS = [")["INSTALLED_APPS"]
 _mw = settings_from("MIDDLEWARE = [", "AUTHENTICATION_BACKENDS = [")
 DOC_MIDDLEWARE, DOC_BACKENDS = _mw["MIDDLEWARE"], _mw["AUTHENTICATION_BACKENDS"]
 DOC_OAUTH2_PROVIDER = settings_from("OAUTH2_PROVIDER = {")["OAUTH2_PROVIDER"]
-_mm = settings_from("MICROMCP = {", "BASE_URL =")
-BASE_URL, DOC_MICROMCP = _mm["BASE_URL"], _mm["MICROMCP"]
+_mm = settings_from("HALMCP = {", "BASE_URL =")
+BASE_URL, DOC_HALMCP = _mm["BASE_URL"], _mm["HALMCP"]
 HOST = urlsplit(BASE_URL).hostname
-RESOURCE = DOC_MICROMCP["SERVER"]["resource_metadata"]["resource"]
+RESOURCE = DOC_HALMCP["SERVER"]["resource_metadata"]["resource"]
 
 # ── a project made of those blocks ───────────────────────────────────────────
-TMP = tempfile.mkdtemp(prefix="micromcp-django-oauth-")
+TMP = tempfile.mkdtemp(prefix="halmcp-django-oauth-")
 sys.path.insert(0, TMP)
 
 
@@ -135,8 +135,8 @@ def write(rel, text):
 write("reports/__init__.py", "")
 write("reports/auth.py", AUTH_PY)
 write("reports/mcp.py", '''
-from micromcp import Principal
-from micromcp.django import login_required, mcp
+from halmcp import Principal
+from halmcp.django import login_required, mcp
 
 
 @mcp.tool(guards=[login_required])
@@ -176,7 +176,7 @@ settings.configure(
                            "NAME": os.path.join(TMP, "db.sqlite3")}},
     DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
     OAUTH2_PROVIDER=oauth2_provider_settings,
-    MICROMCP=DOC_MICROMCP,
+    HALMCP=DOC_HALMCP,
     LOGIN_URL="/accounts/login/",
 )
 django.setup()

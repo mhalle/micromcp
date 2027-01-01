@@ -1,10 +1,10 @@
-# The Django app: `micromcp.django`
+# The Django app: `halmcp.django`
 
 Status: design, 2026-11-30. Experimental when it ships.
 
-`micromcp.contrib.django` is a set of adapters: a view around a server, and
+`halmcp.contrib.django` is a set of adapters: a view around a server, and
 Django Tasks as a task runner. It leaves identity, threads, and the queue as
-micromcp does them. This document specifies the layer above it, a Django app
+halmcp does them. This document specifies the layer above it, a Django app
 that does those things the way Django does.
 
 ## 1. Goals
@@ -32,19 +32,19 @@ for a second one).
 
 ```python
 # settings.py
-INSTALLED_APPS = [..., "micromcp.django"]
-MICROMCP = {
+INSTALLED_APPS = [..., "halmcp.django"]
+HALMCP = {
     "MCP": {"name": "reports", "version": "1.2.0"},
     "LOGIN_REQUIRED": True,
 }
 
 # urls.py
-urlpatterns = [..., path("", include("micromcp.django.urls"))]   # serves /mcp
+urlpatterns = [..., path("", include("halmcp.django.urls"))]   # serves /mcp
 
 # reports/mcp.py            (imported at startup, as admin.py is)
 from django.tasks import task
-from micromcp import Principal
-from micromcp.django import mcp, jobs, get_user, permission_required
+from halmcp import Principal
+from halmcp.django import mcp, jobs, get_user, permission_required
 
 @mcp.tool(guards=[permission_required("reports.view_report")])
 def list_reports(who: Principal) -> list[dict]:
@@ -59,23 +59,23 @@ def build_report(account: int, who: Principal) -> dict:
 
 ## 3. Package layout
 
-`src/micromcp/django/`, a subpackage shipped in the wheel and left out of the
-one-file bundle, as `micromcp.apps` is. It uses micromcp's public API and the
-seams of section 10, and one private function: `micromcp.tasks._tokens_secret`,
-so that `micromcp.E003` asks the same rule that signs the task IDs.
+`src/halmcp/django/`, a subpackage shipped in the wheel and left out of the
+one-file bundle, as `halmcp.apps` is. It uses halmcp's public API and the
+seams of section 10, and one private function: `halmcp.tasks._tokens_secret`,
+so that `halmcp.E003` asks the same rule that signs the task IDs.
 
 | module | holds |
 |---|---|
 | `__init__.py` | the public names (below); `mcp` and `jobs` are built on first access (module `__getattr__`), so importing the package needs configured settings only when one of them is used |
-| `apps.py` | `MicromcpConfig`: `name = "micromcp.django"`, `label = "micromcp"`; `ready()` autodiscovers `mcp` modules and registers the checks |
-| `conf.py` | reading and validating `settings.MICROMCP` |
+| `apps.py` | `HalmcpConfig`: `name = "halmcp.django"`, `label = "halmcp"`; `ready()` autodiscovers `mcp` modules and registers the checks |
+| `conf.py` | reading and validating `settings.HALMCP` |
 | `views.py` | `make_view`, and `view`, the default endpoint |
-| `urls.py` | `app_name = "micromcp"`; the endpoint (name `endpoint`) and the documents the server answers |
+| `urls.py` | `app_name = "halmcp"`; the endpoint (name `endpoint`) and the documents the server answers |
 | `auth.py` | the principal, `get_user`, `aget_user`, the guards |
 | `checks.py` | the system checks |
-| `widgets.py` | `widget_routes`: `micromcp.apps.django.django_routes` on the app's `mcp`, guarded and GET-only by default |
+| `widgets.py` | `widget_routes`: `halmcp.apps.django.django_routes` on the app's `mcp`, guarded and GET-only by default |
 
-Public names of `micromcp.django`: `mcp`, `jobs`, `view`, `make_view`,
+Public names of `halmcp.django`: `mcp`, `jobs`, `view`, `make_view`,
 `get_server`, `get_user`, `aget_user`, `login_required`, `staff_required`,
 `superuser_required`, `permission_required`, `db_guard`, `widget_routes`.
 
@@ -85,7 +85,7 @@ everything else works.
 
 ## 4. Settings
 
-One dict, `settings.MICROMCP`; every key is optional.
+One dict, `settings.HALMCP`; every key is optional.
 
 | key | default | meaning |
 |---|---|---|
@@ -94,13 +94,13 @@ One dict, `settings.MICROMCP`; every key is optional.
 | `"JOBS"` | `{"wait": 20.0}` | keyword arguments for the default `DjangoTasks` (`wait`, `max_age`, `secret`, `salt`); given keys replace the defaults one by one |
 | `"LOGIN_REQUIRED"` | `False` | refuse a request with no authenticated user (`401`) |
 | `"AUTHENTICATE"` | `None` | a callable, or a dotted path to one, `(request) -> user or None`; replaces `request.user` as the source of the caller |
-| `"PATH"` | `"mcp"` | the route `micromcp.django.urls` serves, relative to its include |
+| `"PATH"` | `"mcp"` | the route `halmcp.django.urls` serves, relative to its include |
 
 An unknown key, a value of the wrong type, or one of the refused `SERVER`
 keys is system check `E001`, and the same message is the
 `ImproperlyConfigured` raised when the setting is first used
 (`get_server()`, `mcp`, `jobs`, a request). Importing
-`micromcp.django.urls` never raises for a bad setting (it routes the default
+`halmcp.django.urls` never raises for a bad setting (it routes the default
 `PATH` then), so `manage.py check` reports the error instead of failing on
 the URLconf. In a project whose `mcp.py` modules use `mcp`, that first use
 is at startup, so a bad setting stops `django.setup()` with the message
@@ -108,23 +108,23 @@ before any check runs; either way the project cannot start unnoticed.
 
 ## 5. The registry and autodiscovery
 
-`micromcp.django.mcp` is one `MCP`, built on first access from
-`MICROMCP["MCP"]`. `micromcp.django.jobs` is one `DjangoTasks`, built on
-first access from `MICROMCP["JOBS"]`. They are real objects, not proxies:
-`from micromcp.django import mcp` binds the `MCP` itself. Each is an
+`halmcp.django.mcp` is one `MCP`, built on first access from
+`HALMCP["MCP"]`. `halmcp.django.jobs` is one `DjangoTasks`, built on
+first access from `HALMCP["JOBS"]`. They are real objects, not proxies:
+`from halmcp.django import mcp` binds the `MCP` itself. Each is an
 instance of a thin subclass, which records what the system checks need
 (which entries have guards, which task each tool runs).
 
-`MicromcpConfig.ready()` calls `autodiscover_modules("mcp")`, so each
+`HalmcpConfig.ready()` calls `autodiscover_modules("mcp")`, so each
 installed app's `mcp.py` is imported at startup, in `INSTALLED_APPS` order.
 An import error in one propagates, as it does for `admin.py`.
 
 `get_server()` returns the app's one server, an `ASGIServer`, built on first
-use from `mcp`, `MICROMCP["SERVER"]`, and the app's own options: the
+use from `mcp`, `HALMCP["SERVER"]`, and the app's own options: the
 thread scope of section 8, and `path=` as in section 6. `task_owner` is left
 at its default, which reads the principal's `sub`. Building is thread-safe
 and happens once per process. A project that sets
-`MICROMCP["SERVER"]["tasks"]` (an in-process store) gets what it asked for;
+`HALMCP["SERVER"]["tasks"]` (an in-process store) gets what it asked for;
 the app neither sets nor refuses it. Such tasks need Django's ASGI handler:
 under the WSGI handler the request's loop ends with the request, and a task
 running on it ends too, as the README says of `django_async_view`.
@@ -156,7 +156,7 @@ One code path serves both of Django's handlers. The view drives an
   at the timeout but keeps its worker thread until it returns, so such
   calls can fill the pool (`503` for the others). The web server's own
   timeout is the real bound. A stronger one is not attempted: a thread
-  cannot be stopped from outside. Under the ASGI handler micromcp sets no
+  cannot be stopped from outside. Under the ASGI handler halmcp sets no
   bound on a call.
 
 The view is marked `login_not_required` (Django 5.1's decorator). With
@@ -178,13 +178,13 @@ the app leaves on: a request that carries an `Origin` not in
 allowed. A test must show a cross-origin POST with a valid session cookie
 refused.
 
-`micromcp.django.urls` routes, all to `view`:
+`halmcp.django.urls` routes, all to `view`:
 
-- `PATH` (default `mcp`), named `micromcp:endpoint`;
+- `PATH` (default `mcp`), named `halmcp:endpoint`;
 - the Server Card and the RFC 9728 protected-resource document, at the paths
   the server derives for that endpoint.
 
-The server's `path=` is the endpoint's URL, `reverse("micromcp:endpoint")`.
+The server's `path=` is the endpoint's URL, `reverse("halmcp:endpoint")`.
 A project that routes `view` itself, without the include, gets the endpoint
 only, and the server is built with no `path=`.
 
@@ -207,8 +207,8 @@ close to the body would leave it open.
 
 1. With `AUTHENTICATE` set: what that callable returns for the request. A
    sync callable runs through `sync_to_async` (thread-sensitive); an async
-   one is awaited. If it raises micromcp's `Unauthorized`, or another
-   micromcp `Error`, that is the answer. Any other exception is a logged
+   one is awaited. If it raises halmcp's `Unauthorized`, or another
+   halmcp `Error`, that is the answer. Any other exception is a logged
    `500`.
 2. Otherwise the user Django's middleware left on the request, read
    without a sync query on the event loop: `request.user` when a middleware
@@ -453,11 +453,11 @@ OpenAPI operation.
 
 ## 11. System checks
 
-Registered by the app; IDs under `micromcp.`.
+Registered by the app; IDs under `halmcp.`.
 
 | ID | level | when |
 |---|---|---|
-| `E001` | error | `MICROMCP` is not a dict, has an unknown key, or a value of the wrong type (section 4), including an `MCP` `name` or `version` that is not a str and a `SERVER` `timeout` that is not None or a finite number of seconds |
+| `E001` | error | `HALMCP` is not a dict, has an unknown key, or a value of the wrong type (section 4), including an `MCP` `name` or `version` that is not a str and a `SERVER` `timeout` that is not None or a finite number of seconds |
 | `E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
 | `E003` | error | a tool is registered on `jobs`, `JOBS` gives no `secret`, and `SECRET_KEY` is empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode (the first task request would fail) |
 | `E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware: nobody could ever be authenticated |
@@ -480,7 +480,7 @@ a module, which escapes as it does from Django's own import.
   database, `django.contrib.auth`, and Django's test client driving the view
   under both the WSGI and the ASGI handler. Skips without Django 5.2; the
   parts that need `django.tasks` skip without Django 6.0. Skips when
-  `micromcp.django` cannot be imported (the one-file bundle).
+  `halmcp.django` cannot be imported (the one-file bundle).
 - `tests/test_django_oauth.py` (default suite, `unit`): the OAuth recipe
   of docs/django.md, its code and settings read from that page, against
   django-oauth-toolkit in process (its own flow mints the tokens) under both
@@ -506,7 +506,7 @@ a module, which escapes as it does from Django's own import.
 
 ## 13. Decisions taken here, for review
 
-- **`LOGIN_REQUIRED` defaults to false**, as Django's views and micromcp's
+- **`LOGIN_REQUIRED` defaults to false**, as Django's views and halmcp's
   own server are open by default, with a `--deploy` warning. Django has no
   built-in bearer-token authentication, so a default of true would make a
   new project answer `401` to every MCP client until it adds one.

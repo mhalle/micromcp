@@ -65,7 +65,7 @@ async def core(url, label, mode):
                 return "no error"
             except MCPError as e:
                 return e.code, e.data
-        await acheck("a tool raising micromcp.Error -> MCPError with its code and data",
+        await acheck("a tool raising halmcp.Error -> MCPError with its code and data",
                      rpc_boom, (-32099, {"why": "testing"}))
 
         async def bad_args():
@@ -127,7 +127,7 @@ async def core(url, label, mode):
                     base64.b64decode(r2.contents[0].blob), r3.contents[0].text)
         await acheck("resources: list, templates, read text/blob/template", resources,
                      (["data://blob", "info://about"], ["item://{item_id}"],
-                      "micromcp interop server", b"\x00\x01\x02binary", '{"id": 9}'))
+                      "halmcp interop server", b"\x00\x01\x02binary", '{"id": 9}'))
 
         async def resource_errors():
             out = []
@@ -149,7 +149,7 @@ async def core(url, label, mode):
                      (["greet"], "Hello Bo Hello Bo "))
 
         async def twice():
-            # mcp 2.3 caches cacheable results per ttlMs; micromcp sends ttlMs 0.
+            # mcp 2.3 caches cacheable results per ttlMs; halmcp sends ttlMs 0.
             a = await c.list_tools()
             b = await c.list_tools()
             return len(a.tools), len(b.tools)

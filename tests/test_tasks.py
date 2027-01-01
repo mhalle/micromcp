@@ -25,7 +25,7 @@ import traceback
 from typing import TypedDict
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (MCP, META_CAPS, META_SUB, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context,
+from halmcp import (MCP, META_CAPS, META_SUB, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context,
                       Error, MemoryTaskStore, Principal, Server, Unauthorized, _Fork)
 
 OK = FAIL = 0
@@ -62,9 +62,9 @@ class Capture(logging.Handler):
 
 
 CAPTURE = Capture()
-logging.getLogger("micromcp").addHandler(CAPTURE)
-logging.getLogger("micromcp").setLevel(logging.DEBUG)
-logging.getLogger("micromcp").propagate = False
+logging.getLogger("halmcp").addHandler(CAPTURE)
+logging.getLogger("halmcp").setLevel(logging.DEBUG)
+logging.getLogger("halmcp").propagate = False
 SEEN_IDS: set = set()
 
 # ── schema ───────────────────────────────────────────────────────────────────
@@ -1110,7 +1110,7 @@ def s_ends(kind):
     check("outputSchema mismatch: completed isError, as inline",
           (r.get("status"), r["result"].get("isError")), ("completed", True))
     r = wait_for(c, start(c, "rpcfail")["taskId"])
-    check("micromcp.Error: failed", r.get("status"), "failed")
+    check("halmcp.Error: failed", r.get("status"), "failed")
     check("  with {code, message, data}", r.get("error"),
           {"code": -32050, "message": "custom failure", "data": {"k": 1}})
     check("  statusMessage says why", r.get("statusMessage"), "custom failure")
@@ -1215,7 +1215,7 @@ def s_cancel(kind):
     tid = start(c, "syncpoll")["taskId"]
     until(lambda: "syncpoll_thread" in SEEN)
     check("sync task handlers run on the task pool",
-          SEEN.get("syncpoll_thread", "").startswith("micromcp-task"), True)
+          SEEN.get("syncpoll_thread", "").startswith("halmcp-task"), True)
     cancel(c, tid)
     until(lambda: "syncpoll_saw_cancel" in SEEN)
     check("tasks/cancel: a sync handler sees ctx.cancelled", SEEN.get("syncpoll_saw_cancel"), True)

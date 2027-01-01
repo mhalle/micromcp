@@ -6,7 +6,7 @@ import json
 import logging
 import pathlib
 
-from micromcp import (MCP, META_CAPS, META_SERVER, META_VER, PROTOCOL, SERVER_CARD_MIME,
+from halmcp import (MCP, META_CAPS, META_SERVER, META_VER, PROTOCOL, SERVER_CARD_MIME,
                       SERVER_CARD_SCHEMA, ASGIServer, Server)
 
 OK = FAIL = 0
@@ -199,7 +199,7 @@ print("\nthe card is public: no authentication, no guards")
 
 
 def deny(headers):
-    from micromcp import Unauthorized
+    from halmcp import Unauthorized
     raise Unauthorized()
 
 
@@ -225,9 +225,9 @@ check("a legacy server lists both eras",
 seen = []
 handler = logging.Handler()
 handler.emit = lambda rec: seen.append(rec.getMessage())
-logging.getLogger("micromcp").addHandler(handler)
+logging.getLogger("halmcp").addHandler(handler)
 Server(mcp, path="/api", server_card=CARD)
-logging.getLogger("micromcp").removeHandler(handler)
+logging.getLogger("halmcp").removeHandler(handler)
 check("a url path that differs from path= is warned about",
       any("/mcp/server-card" in s for s in seen), True)
 
@@ -252,7 +252,7 @@ else:
     from django.test import AsyncClient, Client
     from django.urls import path as route
 
-    from micromcp import django_async_view, django_view
+    from halmcp import django_async_view, django_view
     asrv_a = ASGIServer(mcp, server_card={**CARD, "url": "https://mcp.example.com/a/mcp"})
     urlpatterns = [route("mcp/server-card", django_view(srv)),
                    route("a/mcp/server-card", django_async_view(asrv_a))]

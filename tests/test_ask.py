@@ -27,7 +27,7 @@ import time
 from typing import Literal, NotRequired, TypedDict
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (ASK_TTL, MCP, META_CAPS, META_VER, PROTOCOL, TASK_STATUSES, TASK_TERMINAL,
+from halmcp import (ASK_TTL, MCP, META_CAPS, META_VER, PROTOCOL, TASK_STATUSES, TASK_TERMINAL,
                       TASKS_EXT, Answer, ASGIServer, CannotAsk, Context, MemoryTaskStore,
                       Server, TaskRecord, TaskTokens, input_request, new_secret, question,
                       url_question)
@@ -75,9 +75,9 @@ class Capture(logging.Handler):
 
 
 CAPTURE = Capture()
-logging.getLogger("micromcp").addHandler(CAPTURE)
-logging.getLogger("micromcp").setLevel(logging.DEBUG)
-logging.getLogger("micromcp").propagate = False
+logging.getLogger("halmcp").addHandler(CAPTURE)
+logging.getLogger("halmcp").setLevel(logging.DEBUG)
+logging.getLogger("halmcp").propagate = False
 # asyncio's own complaints ("Task exception was never retrieved") too: a stop
 # that escaped a task would be logged there.
 logging.getLogger("asyncio").addHandler(CAPTURE)
@@ -991,14 +991,14 @@ def options_suite():
           True)
     check("  and as a TaskTokens secret",
           TaskTokens(made).read(TaskTokens(made).issue({}, 1.0), 2.0), ({}, 1.0))
-    run = subprocess.run([sys.executable, "-m", "micromcp", "secret"], capture_output=True,
+    run = subprocess.run([sys.executable, "-m", "halmcp", "secret"], capture_output=True,
                          text=True, env={**os.environ}, timeout=30)
     line = run.stdout.strip()
-    check("`python -m micromcp secret` prints one secret and nothing else",
+    check("`python -m halmcp secret` prints one secret and nothing else",
           (run.returncode, bool(re.fullmatch(r"[A-Za-z0-9_-]{64}", line)), run.stderr),
           (0, True, ""))
     check("  which a server accepts", isinstance(Server(MCP("g", "1"), secret=line), Server), True)
-    run = subprocess.run([sys.executable, "-m", "micromcp", "nope"], capture_output=True, text=True,
+    run = subprocess.run([sys.executable, "-m", "halmcp", "nope"], capture_output=True, text=True,
                          env={**os.environ}, timeout=30)
     check("an unknown command: usage, exit 2", (run.returncode, "usage:" in run.stdout), (2, True))
     try:
@@ -1006,7 +1006,7 @@ def options_suite():
         told = ""
     except ValueError as exc:
         told = str(exc)
-    check("a short secret's error says how to make one", "python -m micromcp secret" in told, True)
+    check("a short secret's error says how to make one", "python -m halmcp secret" in told, True)
 
 
 def store_suite():
@@ -1353,7 +1353,7 @@ def inline_suite(kind):
     # ran) by the time the answer came back, so nothing was left blocked.
     check(T + "ask_sync stops the handler at once (no blocking)",
           (result(r1)["resultType"], SEEN.get("sync_greet_left")), ("input_required", True))
-    check(T + "the handler ran on a pool thread", SEEN["sync_thread"].startswith("micromcp-"),
+    check(T + "the handler ran on a pool thread", SEEN["sync_thread"].startswith("halmcp-"),
           True)
     k1 = list(result(r1)["inputRequests"])
     r2 = call(c, "sync_greet", responses={k1[0]: accept({"name": "Di"})},

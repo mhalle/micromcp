@@ -10,7 +10,7 @@ import json
 import sys
 import warnings
 
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, ASGIServer, Context, Server,
+from halmcp import (MCP, META_CAPS, META_VER, PROTOCOL, ASGIServer, Context, Server,
                       Unauthorized)
 
 OK = FAIL = 0
@@ -251,7 +251,7 @@ else:
     from django.test import Client
     from django.urls import path as route
 
-    from micromcp import django_async_view
+    from halmcp import django_async_view
 
     urlpatterns = [route("mcp", django_async_view(ASGIServer(smcp)))]
 

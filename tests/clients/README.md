@@ -1,7 +1,7 @@
 # Client suites
 
-Other implementations' clients, driven against micromcp servers. Each one
-catches what micromcp's own tests cannot: a real client's reading of the wire.
+Other implementations' clients, driven against halmcp servers. Each one
+catches what halmcp's own tests cannot: a real client's reading of the wire.
 They found real bugs (the worst: errors sent under HTTP 4xx/5xx made the
 `mcp` 1.x client tear down its session).
 
@@ -20,10 +20,10 @@ on a port the OS picks) and stops them when it ends, whatever happened.
 ## When a prerequisite is missing
 
 A missing client package, `uv`, `node`/`npm`, or the network for a first
-install prints a `SKIP` line and exits 0. With `MICROMCP_REQUIRE=1` (CI sets
+install prints a `SKIP` line and exits 0. With `HALMCP_REQUIRE=1` (CI sets
 it) the same thing is a failure: a suite that did not run must not read as
 green. `python_clients.py` without FastMCP's tasks package runs its `mcp`
-groups and skips the FastMCP ones; under `MICROMCP_REQUIRE=1` it also fails
+groups and skips the FastMCP ones; under `HALMCP_REQUIRE=1` it also fails
 when an installed client differs from its pin.
 
 ## python_clients.py
@@ -49,7 +49,7 @@ process, and one group must run without it), four at a time by default.
   the `mcp` client with FastMCP's `TasksClientExtension`; FastMCP in
   `mode="legacy"`; `max_tasks` and `task_timeout`.
 
-Needs, in the interpreter that runs it (micromcp installed):
+Needs, in the interpreter that runs it (halmcp installed):
 
     mcp==2.3.0
     fastmcp[tasks]==4.2.6      # brings fastmcp-tasks 4.2.6
@@ -74,7 +74,7 @@ task tool running inline, `logging/setLevel`, progress, ping.
 (`legacy_v1_client.py`, stdlib and `mcp` only) runs in a virtual environment
 this file builds with `uv` into `tests/clients/.cache/` (git-ignored) the
 first time; `--fresh` rebuilds it. The servers run in the interpreter that
-runs `legacy_v1.py` (micromcp, uvicorn, waitress).
+runs `legacy_v1.py` (halmcp, uvicorn, waitress).
 
 Needs `uv` on PATH, and the network (or a warm uv cache) for the first build.
 The pin is `MCP_V1` (and `PYTHON`, the environment's interpreter) at the top
@@ -100,15 +100,15 @@ as `zod`, float within their ranges). To bump: change both versions in
 `ts/package.json` and run the file twice; it reinstalls on its own.
 
 Needs node >= 20 and npm on PATH, and the network for the first install. The
-servers run in the interpreter that runs `ts_tasks.py` (micromcp, uvicorn,
+servers run in the interpreter that runs `ts_tasks.py` (halmcp, uvicorn,
 waitress).
 
 ## pytest and CI
 
-`pytest -m clients` runs all three, with `MICROMCP_REQUIRE=1` unless the
+`pytest -m clients` runs all three, with `HALMCP_REQUIRE=1` unless the
 environment sets it otherwise; a plain `pytest` leaves them out. CI's
 `clients` job installs the `clients` group, `uv`, and Node 22, and runs:
 
-    MICROMCP_REQUIRE=1 python tests/clients/python_clients.py
-    MICROMCP_REQUIRE=1 python tests/clients/legacy_v1.py
-    MICROMCP_REQUIRE=1 python tests/clients/ts_tasks.py
+    HALMCP_REQUIRE=1 python tests/clients/python_clients.py
+    HALMCP_REQUIRE=1 python tests/clients/legacy_v1.py
+    HALMCP_REQUIRE=1 python tests/clients/ts_tasks.py

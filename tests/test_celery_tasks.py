@@ -31,7 +31,7 @@ from celery.worker import state as _celery_worker_state
 from celery.signals import before_task_publish
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, CeleryTasks,
+from halmcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, CeleryTasks,
                       Context, Principal, Server, TaskRunner, TaskTokens)
 
 OK = FAIL = 0
@@ -62,14 +62,14 @@ def refused(fn):
 
 HERE = pathlib.Path(__file__).parent
 
-print("importing micromcp does not import Celery")
-proc = subprocess.run([sys.executable, "-c", "import micromcp, sys; "
-                       "print(micromcp.CeleryTasks.__name__, 'celery' in sys.modules)"],
+print("importing halmcp does not import Celery")
+proc = subprocess.run([sys.executable, "-c", "import halmcp, sys; "
+                       "print(halmcp.CeleryTasks.__name__, 'celery' in sys.modules)"],
                       capture_output=True, text=True, cwd=HERE, env={**os.environ})
 check("a fresh interpreter: CeleryTasks there, celery not imported", proc.stdout.strip(),
       "CeleryTasks False")
 proc = subprocess.run([sys.executable, "-c", "import sys; sys.modules['celery'] = None; "
-                       "from micromcp import CeleryTasks; "
+                       "from halmcp import CeleryTasks; "
                        "print(CeleryTasks(secret='x' * 32).terminate)"],
                       capture_output=True, text=True, cwd=HERE, env={**os.environ})
 check("with Celery unimportable: CeleryTasks imports and constructs", proc.stdout.strip(),
@@ -552,7 +552,7 @@ def suite(kind, make):
           (r.get("resultType"), r.get("structuredContent")), ("complete", {"x": 3, "ran": "here"}))
     check(T + "  nothing published for either", published_since(n), [])
     r = call(c, "explode", {"x": 1}, declare=False)
-    # Inline, the tool is an ordinary micromcp tool: the exception's text is
+    # Inline, the tool is an ordinary halmcp tool: the exception's text is
     # the isError result, as for every inline call (design 5.3). The class-only
     # rule is for failures read back from Celery. Left out of the leak scan.
     BODIES.pop()
@@ -721,6 +721,6 @@ with start_worker(app, perform_ping_check=False, loglevel="ERROR", pool="threads
     suite("ASGI", AsgiClient)
     GATE.set()
 
-logging.getLogger("micromcp").handlers.clear()
+logging.getLogger("halmcp").handlers.clear()
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

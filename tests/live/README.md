@@ -1,16 +1,16 @@
 # Live suites
 
-Three opt-in suites that run micromcp against real processes: web servers
+Three opt-in suites that run halmcp against real processes: web servers
 and queue workers started as separate programs, talking over HTTP and a real
 queue, the way they would in a deployment. Two cover the queue runners; the
-third covers the Django app, `micromcp.django`, with a real OAuth login. The
+third covers the Django app, `halmcp.django`, with a real OAuth login. The
 fixture projects double as deployment examples.
 
 | Suite | What runs | Takes |
 |---|---|---|
 | `celery_queue.py` | `CeleryTasks`: uvicorn with 2 web processes (`celery_app/server.py`) and a `celery worker` process, sharing a file-based broker and result backend (`celery_app/jobs.py`) | about 20 s |
-| `django_queue.py` | `DjangoTasks`, twice: micromcp mounted in a Django site under gunicorn with 3 workers (`django_site/urls.py`, `wsgi.py`), then served by uvicorn directly with Django only configured, 2 workers (`django_site/standalone.py`); each with `manage.py db_worker` and django-tasks-db on SQLite | about 15 s |
-| `django_app.py` | `micromcp.django`, twice: the project in `django_app_site/` (the app, django-oauth-toolkit as its authorization server, Django's login page, django-tasks-db) as Django's WSGI application under gunicorn with 2 workers, then as its ASGI application under uvicorn with 2 workers; each with `manage.py db_worker`. The client is the official `mcp` SDK signing in through its own OAuth client | about 30 s |
+| `django_queue.py` | `DjangoTasks`, twice: halmcp mounted in a Django site under gunicorn with 3 workers (`django_site/urls.py`, `wsgi.py`), then served by uvicorn directly with Django only configured, 2 workers (`django_site/standalone.py`); each with `manage.py db_worker` and django-tasks-db on SQLite | about 15 s |
+| `django_app.py` | `halmcp.django`, twice: the project in `django_app_site/` (the app, django-oauth-toolkit as its authorization server, Django's login page, django-tasks-db) as Django's WSGI application under gunicorn with 2 workers, then as its ASGI application under uvicorn with 2 workers; each with `manage.py db_worker`. The client is the official `mcp` SDK signing in through its own OAuth client | about 30 s |
 
 ## What they prove
 
@@ -87,7 +87,7 @@ itself. In each arrangement:
   `Origin`, and the same cookie on a cross-origin POST is `403`.
 
 Once per run: `manage.py check` reports nothing, `check --deploy` reports no
-`micromcp` message (it prints what it does report), and a broken setting
+`halmcp` message (it prints what it does report), and a broken setting
 (`SITE_JOBS_WAIT=-1`) stops the command with the app's
 `ImproperlyConfigured` message. And what refuses a Client ID Metadata
 Document over plain http or on a loopback address: the SDK (an http URL) and
@@ -101,7 +101,7 @@ settings.
 
 ## What they need
 
-Both: micromcp itself, `uvicorn`, and `httpx`.
+Both: halmcp itself, `uvicorn`, and `httpx`.
 `celery_queue.py`: `celery` (5.3 or later; no Redis or RabbitMQ).
 `django_queue.py`: `django` 6.0 or later, `django-tasks-db`, and `gunicorn`.
 `django_app.py`: those, `django-oauth-toolkit` 3.4 or later, `mcp` 2.3 or
@@ -125,12 +125,12 @@ python tests/live/django_queue.py
 python tests/live/django_app.py
 ```
 
-`pytest -m live` runs all three, with `MICROMCP_REQUIRE=1` unless the environment
+`pytest -m live` runs all three, with `HALMCP_REQUIRE=1` unless the environment
 sets it otherwise; a plain `pytest` leaves them out, and so does CI.
 
 Each prints `PASS` / `FAIL` per check and "N passed, M failed", and exits 1
 on a failure. Missing prerequisites print `SKIP` lines and exit 0; set
-`MICROMCP_REQUIRE=1` to make them a failure instead (for an environment that
+`HALMCP_REQUIRE=1` to make them a failure instead (for an environment that
 is meant to have them, such as CI).
 
 Everything a run writes (the broker spool, the SQLite databases, the

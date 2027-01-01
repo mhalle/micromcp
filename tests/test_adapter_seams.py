@@ -28,8 +28,8 @@ import time
 from typing import TypedDict
 
 # Root names only: the suite also runs against the one-file bundle.
-import micromcp
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Error, JobState,
+import halmcp
+from halmcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Error, JobState,
                       MemoryTaskStore, Principal, QueueRunner, Server, TaskRecord, TaskRunner,
                       Unauthorized)
 
@@ -69,9 +69,9 @@ class Capture(logging.Handler):
 
 
 CAPTURE = Capture()
-logging.getLogger("micromcp").addHandler(CAPTURE)
-logging.getLogger("micromcp").setLevel(logging.DEBUG)
-logging.getLogger("micromcp").propagate = False
+logging.getLogger("halmcp").addHandler(CAPTURE)
+logging.getLogger("halmcp").setLevel(logging.DEBUG)
+logging.getLogger("halmcp").propagate = False
 
 
 def errors_logged(since):
@@ -782,7 +782,7 @@ def queue_server(Srv, wait, *, runner=None, **kw):
 
 
 def in_web(since=0):
-    return [r for r in RAN[since:] if r[1].startswith("micromcp")]
+    return [r for r in RAN[since:] if r[1].startswith("halmcp")]
 
 
 def wait_of(**kw):
@@ -804,7 +804,7 @@ for bad in (True, False, "1", 0, 0.0, -1, -0.5, math.nan, math.inf, -math.inf, [
 
 for cls_name, module, kw in (("DjangoTasks", "django", {}),
                              ("CeleryTasks", "celery", {"secret": SECRET})):
-    cls = getattr(micromcp, cls_name, None)
+    cls = getattr(halmcp, cls_name, None)
     try:
         __import__(module)
         have = cls is not None
@@ -908,7 +908,7 @@ def section_10_3(kind, make):
           (got[0], result(got)), (want[0], result(want)))
     check(T + "  it is a complete result", result(got).get("resultType"), "complete")
     check(T + "the function did not run in the web process",
-          ([r for r in ran if r[1].startswith("micromcp")], len(ran)), ([], 1))
+          ([r for r in ran if r[1].startswith("halmcp")], len(ran)), ([], 1))
     check(T + "the job was not stopped", q.stops(), [])
 
     fut, _ = later(c, "shout", {"text": "hi"})
@@ -1122,7 +1122,7 @@ def section_10_3(kind, make):
     @pm.tool(task=True, runner=pr)
     def direct(n: int = 0) -> dict:
         """Runs inline for a client that cannot take a task."""
-        return {"n": n, "thread": threading.current_thread().name.startswith("micromcp")}
+        return {"n": n, "thread": threading.current_thread().name.startswith("halmcp")}
     r = call(make(Srv(pm)), "direct", {"n": 3})
     check(T + "runs inline in the web process, start not asked",
           (r.get("structuredContent"), pr.started), ({"n": 3, "thread": True}, 0))
@@ -1478,6 +1478,6 @@ for Srv, make in ((Server, WsgiClient), (ASGIServer, AsgiClient)):
            "top must be integer", "p.q must be integer"])
 
 POOL.shutdown(wait=False)
-logging.getLogger("micromcp").handlers.clear()
+logging.getLogger("halmcp").handlers.clear()
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

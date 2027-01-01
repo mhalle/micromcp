@@ -1,4 +1,4 @@
-"""A minimal Django project whose only job is to run micromcp's task tools on
+"""A minimal Django project whose only job is to run halmcp's task tools on
 a real queue: Django 6.0's Tasks framework with the database backend from
 django-tasks-db, so jobs are rows in the site's database and `manage.py
 db_worker` runs them.
@@ -17,7 +17,7 @@ ROOT_URLCONF = "urls"
 WSGI_APPLICATION = "wsgi.application"
 
 # The queue's tables (and its db_worker command). Nothing else is needed:
-# micromcp brings no models, templates, or static files.
+# halmcp brings no models, templates, or static files.
 INSTALLED_APPS = ["django_tasks_db"]
 # Names the answering worker in a header; only the suite needs it.
 MIDDLEWARE = ["served_by.middleware"]

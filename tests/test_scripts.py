@@ -18,7 +18,7 @@ network the first time. Each directory's README says what it needs.
     pytest -m live              # real web servers, queue workers, OAuth (--group live)
 
 Asking for one of them means it should run, so a missing prerequisite is a
-failure there, not a skip that reads as green (MICROMCP_REQUIRE=0 restores
+failure there, not a skip that reads as green (HALMCP_REQUIRE=0 restores
 the skip).
 """
 import os
@@ -31,7 +31,7 @@ import pytest
 HERE = pathlib.Path(__file__).parent
 
 SUITES = [
-    ("test_micromcp.py", ["unit"], 120),
+    ("test_halmcp.py", ["unit"], 120),
     ("ergonomics.py", ["unit"], 60),
     ("test_ui.py", ["unit"], 60),
     ("test_content.py", ["unit"], 60),
@@ -95,7 +95,7 @@ def test_suite(script):
     marks, timeout = next((m, t) for n, m, t in SUITES if n == script)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     if OPT_IN & set(marks):
-        env.setdefault("MICROMCP_REQUIRE", "1")
+        env.setdefault("HALMCP_REQUIRE", "1")
     try:
         proc = subprocess.run([sys.executable, str(HERE / script)], cwd=HERE, env=env,
                               capture_output=True, text=True, timeout=timeout)

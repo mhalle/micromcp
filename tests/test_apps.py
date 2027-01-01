@@ -1,4 +1,4 @@
-"""micromcp.apps: fragments, model context, widget pages, Widget, channels,
+"""halmcp.apps: fragments, model context, widget pages, Widget, channels,
 and Django views served to widgets through django_routes.
 
 The bridge's JavaScript is exercised end to end in examples/devhost.html (see
@@ -14,15 +14,15 @@ import sys
 import tempfile
 
 try:
-    import micromcp.apps  # noqa: F401
+    import halmcp.apps  # noqa: F401
 except ModuleNotFoundError:            # the single-file bundle carries only the core
-    print("skip: micromcp.apps is not part of the single-file bundle")
+    print("skip: halmcp.apps is not part of the single-file bundle")
     sys.exit(0)
 
-from micromcp import META_CAPS, META_SERVER, META_VER, MCP, PROTOCOL, Server
-from micromcp.apps import (BRIDGE_JS, BRIDGE_TYPES, CONTEXT_META, Channel, SupportsHTML, Widget,
+from halmcp import META_CAPS, META_SERVER, META_VER, MCP, PROTOCOL, Server
+from halmcp.apps import (BRIDGE_JS, BRIDGE_TYPES, CONTEXT_META, Channel, SupportsHTML, Widget,
                            fragment, page, tool_url)
-from micromcp.apps.django import django_routes, set_mcp_context
+from halmcp.apps.django import django_routes, set_mcp_context
 
 OK = FAIL = 0
 
@@ -90,7 +90,7 @@ rpc = client(mcp)
 print("fragments")
 f = fragment("<p>hi</p>")
 check("fragment is one text block", f["content"], [{"type": "text", "text": "<p>hi</p>"}])
-check("fragment carries its status", f["_meta"]["micromcp/http"],
+check("fragment carries its status", f["_meta"]["halmcp/http"],
       {"status": 200, "contentType": "text/html; charset=utf-8"})
 check("fragment under 400 is not an error", "isError" in f, False)
 check("fragment at 404 is an error", fragment("x", status=404).get("isError"), True)
@@ -302,7 +302,7 @@ class Heard(logging.Handler):
         heard.append(record.getMessage())
 
 
-logging.getLogger("micromcp.apps").addHandler(Heard())
+logging.getLogger("halmcp.apps").addHandler(Heard())
 Widget("warned", body="<p>x</p>",
        modules=['const logo = "./logo.svg"; await import("./chunk-a1.js");'])
 said = " ".join(m for m in heard if "'warned'" in m)
@@ -907,7 +907,7 @@ if django:
         r = drpc("tools/call", {"name": "django_http", "arguments": args}, auth=auth)[1]
         r = r.get("result") or r
         meta = r.get("_meta") or {}
-        return (r.get("isError", False), meta.get("micromcp/http", {}).get("status"),
+        return (r.get("isError", False), meta.get("halmcp/http", {}).get("status"),
                 "".join(b.get("text", "") for b in r.get("content", [])), meta.get(CONTEXT_META))
 
     dtools = {t["name"]: t for t in drpc("tools/list")[1]["result"]["tools"]}
@@ -1095,7 +1095,7 @@ check("inline alone, or nothing, is the default and writes no meta",
 check("display_modes= reaches an html= page with bridge=True, and page()",
       ('content="fullscreen"' in Widget("mh", html="<!doctype html><p>x</p>",
                                         bridge=True, display_modes={"fullscreen"}).html,
-       'content="pip"' in micromcp.apps.page("<p>x</p>", display_modes=iter(["pip"]))),
+       'content="pip"' in halmcp.apps.page("<p>x</p>", display_modes=iter(["pip"]))),
       (True, True))
 check("a generator is read once: Widget keeps it and the page declares it",
       [('content="pip"' in w.html, w.display_modes) for w in (
@@ -1320,20 +1320,20 @@ check("... until one closes", bool(ctool("channel_open", {"channel": "few"})["co
 print("boundary")
 import ast  # noqa: E402
 
-import micromcp  # noqa: E402
+import halmcp  # noqa: E402
 
 used = set()
-for src in (pathlib.Path(micromcp.__file__).parent / "apps").glob("*.py"):
+for src in (pathlib.Path(halmcp.__file__).parent / "apps").glob("*.py"):
     for node in ast.walk(ast.parse(src.read_text())):
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module \
-                and node.module.split(".")[0] == "micromcp":
-            used |= ({a.name for a in node.names} if node.module == "micromcp"
+                and node.module.split(".")[0] == "halmcp":
+            used |= ({a.name for a in node.names} if node.module == "halmcp"
                      else {f"<{node.module}>"})
         elif isinstance(node, ast.ImportFrom) and node.level > 1:
             used.add(f"<{'.' * node.level}{node.module or ''}>")
-check("micromcp.apps imports only micromcp's public API", sorted(used - set(micromcp.__all__)), [])
-check("import micromcp does not load micromcp.apps",
-      subprocess.run([sys.executable, "-c", "import micromcp, sys; print('micromcp.apps' in sys.modules)"],
+check("halmcp.apps imports only halmcp's public API", sorted(used - set(halmcp.__all__)), [])
+check("import halmcp does not load halmcp.apps",
+      subprocess.run([sys.executable, "-c", "import halmcp, sys; print('halmcp.apps' in sys.modules)"],
                      capture_output=True, text=True).stdout.strip(), "False")
 
 print("\nNovember review: import-map keys that are paths do not excuse paths")

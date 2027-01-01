@@ -1,4 +1,4 @@
-"""A small Django project serving an MCP server with `micromcp.django`, with
+"""A small Django project serving an MCP server with `halmcp.django`, with
 django-oauth-toolkit as its own OAuth authorization server: an MCP client
 signs the user in through the site's login page once, and every request after
 that carries a bearer token that resolves to that Django user.
@@ -9,7 +9,7 @@ Configured from the environment, as a deployment would be:
   SITE_BASE_URL        the site's public origin, as clients reach it
                        (https://mcp.example.com; the suite uses
                        http://127.0.0.1:<port>)
-  SITE_JOBS_WAIT       optional: MICROMCP["JOBS"]["wait"], seconds (default 20)
+  SITE_JOBS_WAIT       optional: HALMCP["JOBS"]["wait"], seconds (default 20)
   SITE_GATE_DIR        optional: where the progress tool looks for its gate
                        files (the suite's streaming check; see reports/mcp.py)
 
@@ -45,7 +45,7 @@ INSTALLED_APPS = [
     "django_tasks_db",
     "oauth2_provider",
     "reports",
-    "micromcp.django",
+    "halmcp.django",
 ]
 
 MIDDLEWARE = [
@@ -139,8 +139,8 @@ if LOOPBACK_TEST:
     # django-oauth-toolkit's. A production site keeps the default fetcher.
     OAUTH2_PROVIDER["CIMD_METADATA_FETCHER"] = "mcpsite.loopback.LoopbackMetadataFetcher"
 
-# ── the MCP server (micromcp.django) ────────────────────────────────────────
-MICROMCP = {
+# ── the MCP server (halmcp.django) ────────────────────────────────────────
+HALMCP = {
     "MCP": {"name": "reports", "version": "1.0.0"},
     "LOGIN_REQUIRED": True,
     "SERVER": {
@@ -154,7 +154,7 @@ MICROMCP = {
     },
 }
 if os.environ.get("SITE_JOBS_WAIT"):
-    MICROMCP["JOBS"] = {"wait": float(os.environ["SITE_JOBS_WAIT"])}
+    HALMCP["JOBS"] = {"wait": float(os.environ["SITE_JOBS_WAIT"])}
 
 GATE_DIR = os.environ.get("SITE_GATE_DIR")
 
@@ -163,6 +163,6 @@ LOGGING = {
     "disable_existing_loggers": False,
     "handlers": {"console": {"class": "logging.StreamHandler"}},
     # oauth2_provider at INFO: it says there why it refused a client or a token.
-    "loggers": {"micromcp": {"handlers": ["console"], "level": "INFO"},
+    "loggers": {"halmcp": {"handlers": ["console"], "level": "INFO"},
                 "oauth2_provider": {"handlers": ["console"], "level": "INFO"}},
 }

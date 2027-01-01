@@ -1,7 +1,7 @@
-"""micromcp as an MCP App on Modal — verified rendering in the Claude desktop chat.
+"""halmcp as an MCP App on Modal — verified rendering in the Claude desktop chat.
 
     modal deploy examples/mcp_app_modal.py     # prints a public HTTPS URL
-    modal app logs micromcp-ui -f              # one WIRE line per request
+    modal app logs halmcp-ui -f                # one WIRE line per request
 
 Add `<url>/mcp` as a custom connector in Claude's settings and ask a chat for
 "the crash chart for Beacon St". What the wire log shows, from a 2026-09-14
@@ -21,23 +21,23 @@ extension spec: it accepts messages only from its parent, completes
 DOM APIs, never innerHTML), shows errors, applies the host's theme, and
 reports its size from a ResizeObserver once initialized.
 
-Deployment notes: pin MICROMCP_REF to a release tag for reproducible builds;
+Deployment notes: pin HALMCP_REF to a release tag for reproducible builds;
 this demo has no `authenticate=` because it serves only fixture data — a real
 deployment sets it, plus `allowed_origins=`/`allowed_hosts=`.
 """
 import modal
 
-MICROMCP_REF = "main"      # pin to a tag (e.g. "v0.1.0") for reproducible images
+HALMCP_REF = "main"      # pin to a tag (e.g. "v0.8.0") for reproducible images
 image = (modal.Image.debian_slim(python_version="3.12")
-         .pip_install(f"https://github.com/mhalle/micromcp/archive/refs/heads/{MICROMCP_REF}.zip"))
-app = modal.App("micromcp-ui")
+         .pip_install(f"https://github.com/mhalle/halmcp/archive/{HALMCP_REF}.zip"))
+app = modal.App("halmcp-ui")
 
 
 @app.function(image=image, timeout=600)
 @modal.asgi_app()
 def web():
     import json, os, time
-    from micromcp import MCP, ASGIServer, result
+    from halmcp import MCP, ASGIServer, result
 
     mcp = MCP("newton-civic-ui", "0.1.0")
 
@@ -50,7 +50,7 @@ h1{font-size:18px;margin:0 0 8px}.row{margin:4px 0}
 .err{color:#b00}small{color:var(--muted,#666);display:block;margin-top:10px}
 </style></head>
 <body><h1 id="t">Crashes by year</h1><div id="bars"><em>waiting for host data&hellip;</em></div>
-<small id="s">micromcp widget loaded; no host handshake yet</small>
+<small id="s">halmcp widget loaded; no host handshake yet</small>
 <script>
 // A vanilla MCP Apps client (spec 2026-01-26): JSON-RPC over postMessage with the host.
 const HOST = window.parent;                       // the only window we talk to or listen to

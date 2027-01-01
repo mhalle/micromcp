@@ -1,4 +1,4 @@
-"""The MCP server's tools, imported at startup by micromcp.django (as admin.py
+"""The MCP server's tools, imported at startup by halmcp.django (as admin.py
 is). The process ID in some results lets the live suite show where each one
 ran: a web process or `manage.py db_worker`."""
 import asyncio
@@ -10,8 +10,8 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.tasks import task
 
-from micromcp import Context, Principal
-from micromcp.django import aget_user, get_user, jobs, mcp, permission_required
+from halmcp import Context, Principal
+from halmcp.django import aget_user, get_user, jobs, mcp, permission_required
 
 
 @mcp.tool

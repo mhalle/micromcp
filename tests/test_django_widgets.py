@@ -1,14 +1,14 @@
-"""micromcp.django and MCP Apps widgets: the views `widget_routes` serves see
+"""halmcp.django and MCP Apps widgets: the views `widget_routes` serves see
 the MCP caller as Django's `request.user`, and the route is guarded by default.
 
 Django is configured here: a SQLite file in a temporary directory, auth,
-contenttypes and sessions, `micromcp.django`, and a URLconf with the MCP
+contenttypes and sessions, `halmcp.django`, and a URLconf with the MCP
 endpoint and a few views under /app/. The endpoint is driven through Django's
 `Client` (the WSGI handler) and `AsyncClient` (the ASGI handler), logged in
 with a session as a browser would be; the views are reached through the
 route tool, as a widget reaches them.
 
-Skips: Django missing or older than 5.2; micromcp being the one-file bundle.
+Skips: Django missing or older than 5.2; halmcp being the one-file bundle.
 """
 import asyncio
 import json
@@ -25,16 +25,16 @@ except ImportError:
     print("  SKIP  django is not installed")
     sys.exit(0)
 if django.VERSION < (5, 2):
-    print(f"  SKIP  micromcp.django needs Django 5.2+; found {django.get_version()}")
+    print(f"  SKIP  halmcp.django needs Django 5.2+; found {django.get_version()}")
     sys.exit(0)
 
-import micromcp
+import halmcp
 
-if not hasattr(micromcp, "__path__"):
-    print("  SKIP  micromcp.django is not part of the single-file bundle")
+if not hasattr(halmcp, "__path__"):
+    print("  SKIP  halmcp.django is not part of the single-file bundle")
     sys.exit(0)
 
-from micromcp import META_CAPS, META_VER, PROTOCOL
+from halmcp import META_CAPS, META_VER, PROTOCOL
 
 OK = FAIL = 0
 
@@ -53,11 +53,11 @@ print("version floor")
 child = subprocess.run(
     [sys.executable, "-c",
      "import django; django.VERSION = (5, 1, 0, 'final', 0)\n"
-     "try:\n    import micromcp.django\nexcept Exception as e:\n"
+     "try:\n    import halmcp.django\nexcept Exception as e:\n"
      "    print(type(e).__name__, str(e))"],
     capture_output=True, text=True, timeout=60)
-check("micromcp.django refuses Django before 5.2, naming the version it needs",
-      child.stdout.strip().startswith("ImproperlyConfigured micromcp.django needs Django 5.2"),
+check("halmcp.django refuses Django before 5.2, naming the version it needs",
+      child.stdout.strip().startswith("ImproperlyConfigured halmcp.django needs Django 5.2"),
       True)
 
 # ── the site ─────────────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ settings.configure(
     DEBUG=False, SECRET_KEY="x" * 50, ALLOWED_HOSTS=["*"], USE_TZ=True,
     ROOT_URLCONF="widgetsite",
     INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes",
-                    "django.contrib.sessions", "micromcp.django"],
+                    "django.contrib.sessions", "halmcp.django"],
     MIDDLEWARE=["django.contrib.sessions.middleware.SessionMiddleware",
                 "django.middleware.csrf.CsrfViewMiddleware",
                 "django.contrib.auth.middleware.AuthenticationMiddleware"],
@@ -95,7 +95,7 @@ from django.template import RequestContext, Template  # noqa: E402
 from django.test import AsyncClient, Client  # noqa: E402
 from django.urls import include, path  # noqa: E402
 
-from micromcp.django import widget_routes  # noqa: E402
+from halmcp.django import widget_routes  # noqa: E402
 
 
 def name_of(user):
@@ -196,7 +196,7 @@ def bad_location(request):
     return r
 
 
-site.urlpatterns = [path("", include("micromcp.django.urls")),
+site.urlpatterns = [path("", include("halmcp.django.urls")),
                     path("app/who/", who), path("app/who-async/", who_async),
                     path("app/private/", private), path("app/perm/", perm),
                     path("app/page/", page), path("app/finish/", finish),
@@ -275,7 +275,7 @@ class Caller:
         if "error" in msg:
             return ("error", msg["error"]["code"])
         r = msg["result"]
-        status = (r.get("_meta") or {}).get("micromcp/http", {}).get("status")
+        status = (r.get("_meta") or {}).get("halmcp/http", {}).get("status")
         return (r.get("isError", False), status,
                 "".join(b.get("text", "") for b in r.get("content", [])))
 
@@ -304,7 +304,7 @@ for kind in ("WSGI", "ASGI"):
           (a.page("/app/finish/")[:2], done), ((True, 404), ["alice"]))
     # Found by review after 0.5.2: Django's default backend never loads an inactive
     # user from the session, so this checked Django. With a backend that
-    # does, micromcp is what refuses.
+    # does, halmcp is what refuses.
     with override_settings(AUTHENTICATION_BACKENDS=[
             "django.contrib.auth.backends.AllowAllUsersModelBackend"]):
         check(f"[{kind}] an inactive user is no caller: refused",
@@ -416,7 +416,7 @@ for kind in ("WSGI", "ASGI"):
 
 print("system checks")
 found = [m.msg for m in checks.run_checks(include_deployment_checks=True)
-         if m.id == "micromcp.W001"]
+         if m.id == "halmcp.W001"]
 check("W001 names the open routes and not the guarded ones",
       (len(found) == 1, "'open_http'" in found[0], "'lrm_http'" in found[0],
        "'django_http'" in found[0], "'noauth_http'" in found[0]),

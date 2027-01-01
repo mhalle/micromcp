@@ -32,7 +32,7 @@ import traceback
 import uuid
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (JOB_STATES, MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer,
+from halmcp import (JOB_STATES, MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer,
                       CeleryTasks, Context, JobState, MemoryTaskStore, Principal, QueueRunner,
                       Server, TaskRecord, TaskRunner, TaskTokens)
 
@@ -74,9 +74,9 @@ class Capture(logging.Handler):
 
 
 CAPTURE = Capture()
-logging.getLogger("micromcp").addHandler(CAPTURE)
-logging.getLogger("micromcp").setLevel(logging.DEBUG)
-logging.getLogger("micromcp").propagate = False
+logging.getLogger("halmcp").addHandler(CAPTURE)
+logging.getLogger("halmcp").setLevel(logging.DEBUG)
+logging.getLogger("halmcp").propagate = False
 FMT = logging.Formatter()
 
 
@@ -412,7 +412,7 @@ check("32 bytes, bytes, a list, a tuple, and a 32-byte multibyte str are fine",
       [type(TaskTokens(s)).__name__ for s in
        ("x" * 32, b"y" * 32, ["x" * 32, b"z" * 40], ("x" * 32,), "é" * 16)], ["TaskTokens"] * 5)
 t = TaskTokens(SECRET)
-check("defaults", (t.salt, t.max_age), ("micromcp.tasks", 86400.0))
+check("defaults", (t.salt, t.max_age), ("halmcp.tasks", 86400.0))
 check("issue refuses a payload that is not a dict", raises(lambda: t.issue([1], 1.0), TypeError),
       "TypeError")
 check("issue refuses a payload that is not JSON",
@@ -443,8 +443,8 @@ check("two secrets in a list sign with the first",
 check("a str secret is its UTF-8 bytes: the str and bytes forms interoperate",
       TaskTokens(b"k" * 32).read(TaskTokens("k" * 32).issue(P, NOW), NOW), (P, ISSUED))
 check("the defaults at work: readable a second before 86400 s, not at 86400 s",
-      (TaskTokens(SECRET, salt="micromcp.tasks", max_age=86400).read(tok, NOW + 86399),
-       t.read(TaskTokens(SECRET, salt="micromcp.tasks", max_age=86400).issue(P, NOW),
+      (TaskTokens(SECRET, salt="halmcp.tasks", max_age=86400).read(tok, NOW + 86399),
+       t.read(TaskTokens(SECRET, salt="halmcp.tasks", max_age=86400).issue(P, NOW),
               NOW + 86400)), ((P, ISSUED), None))
 
 print("TaskTokens: expiry and clock skew (the clock is passed in)")
@@ -573,7 +573,7 @@ for bad in (0, -1, float("inf"), float("nan"), True, "60", None):
           raises(lambda b=bad: FakeQueue(max_age=b), ValueError), "ValueError")
 check("a bad secret is refused at once", raises(lambda: FakeQueue(secret="short"), ValueError),
       "ValueError")
-check("defaults", (FakeQueue().salt, FakeQueue().max_age), ("micromcp.tasks", 86400.0))
+check("defaults", (FakeQueue().salt, FakeQueue().max_age), ("halmcp.tasks", 86400.0))
 
 print("QueueRunner.add: registration")
 mcp, q = build()
@@ -703,7 +703,7 @@ def suite(kind, make):
           ("task", "working", "queued"))
     check(T + "enqueue called once, with the tool, its job, and the client's arguments",
           [x[:4] for x in q.calls], [("enqueue", "add", JOBS["add"], {"a": 2, "b": 3})])
-    check(T + "  on a pool thread", q.calls[0][4].startswith("micromcp-worker"), True)
+    check(T + "  on a pool thread", q.calls[0][4].startswith("halmcp-worker"), True)
     check(T + "ttlMs is max_age", h.get("ttlMs"), 86400 * 1000)
     check(T + "createdAt equals lastUpdatedAt", h["createdAt"], h["lastUpdatedAt"])
     check(T + "CreateTaskResult fits the schema", valid("CreateTaskResult", h), [])
@@ -729,7 +729,7 @@ def suite(kind, make):
           ("working", "queued"))
     check(T + "  lookup got the tool, its job, and the job ID",
           [x[:4] for x in q.calls], [("lookup", "add", JOBS["add"], pay["j"])])
-    check(T + "  on a pool thread", q.calls[0][4].startswith("micromcp-worker"), True)
+    check(T + "  on a pool thread", q.calls[0][4].startswith("halmcp-worker"), True)
     check(T + "GetTaskResult (working) fits the schema", valid("GetTaskResult", g), [])
     q.set(tid, JobState("queued", message="third in line"))
     check(T + "queued with a message: the message",
@@ -1586,12 +1586,12 @@ else:
     print("CeleryTasks\n  SKIP  Celery is not installed")
 
 # 13.6: packaging. Runs with or without Celery.
-print("importing micromcp imports neither celery nor django")
-_micromcp = sys.modules["micromcp"]
-_f = pathlib.Path(_micromcp.__file__).resolve()
+print("importing halmcp imports neither celery nor django")
+_halmcp = sys.modules["halmcp"]
+_f = pathlib.Path(_halmcp.__file__).resolve()
 _root = _f.parent.parent if _f.name == "__init__.py" else _f.parent
-_code = ("import sys, micromcp; from micromcp import CeleryTasks, DjangoTasks, QueueRunner, "
-         "TaskTokens; print(micromcp.__file__); "
+_code = ("import sys, halmcp; from halmcp import CeleryTasks, DjangoTasks, QueueRunner, "
+         "TaskTokens; print(halmcp.__file__); "
          "print(sorted(m for m in sys.modules if m.split('.')[0] in ('celery', 'django', "
          "'kombu')))")
 _env = dict(os.environ, PYTHONPATH=str(_root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
@@ -1599,7 +1599,7 @@ _p = subprocess.run([sys.executable, "-c", _code], capture_output=True, text=Tru
                     env=_env, cwd=str(pathlib.Path(__file__).parent))
 _lines = _p.stdout.strip().splitlines()
 check("the subprocess ran", (_p.returncode, _p.stderr.strip()[-200:]), (0, ""))
-check("  against the same micromcp", pathlib.Path(_lines[0]).resolve() if _lines else None, _f)
+check("  against the same halmcp", pathlib.Path(_lines[0]).resolve() if _lines else None, _f)
 check("  and loaded no celery, kombu, or django module", _lines[1] if len(_lines) > 1 else None,
       "[]")
 
@@ -1655,6 +1655,6 @@ for label, Client, App in (("WSGI", WsgiClient, Server), ("ASGI", AsgiClient, AS
           (True, "add is still running after 0.3 seconds; it was not stopped, and this "
                  "client cannot collect its result later", False))
 
-logging.getLogger("micromcp").handlers.clear()
+logging.getLogger("halmcp").handlers.clear()
 print(f"\n{OK} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

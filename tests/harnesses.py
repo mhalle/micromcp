@@ -1,11 +1,11 @@
-"""Mount micromcp under every common Python web harness and prove each one works.
+"""Mount halmcp under every common Python web harness and prove each one works.
 
 Each case starts a real server on a real port and does a real HTTP tools/call.
 """
 import json, socket, subprocess, sys, threading, time
 import urllib.request, urllib.error
 
-from micromcp import MCP, Server, ASGIServer, PROTOCOL, META_VER, META_CAPS
+from halmcp import MCP, Server, ASGIServer, PROTOCOL, META_VER, META_CAPS
 from _helpers import free_port
 
 mcp = MCP("demo", "0.1.0")
@@ -191,7 +191,7 @@ def main():
         if err:
             print(f"          {err}")
     bad = sum(1 for g, *_ in RESULTS if not g)
-    print(f"\n{len(RESULTS)-bad}/{len(RESULTS)} harnesses served micromcp")
+    print(f"\n{len(RESULTS)-bad}/{len(RESULTS)} harnesses served halmcp")
     raise SystemExit(1 if bad else 0)
 
 

@@ -1,7 +1,7 @@
 {
-  "name": "micromcp-ts-tasks-client-suite",
+  "name": "halmcp-ts-tasks-client-suite",
   "private": true,
-  "description": "The official TypeScript Tasks client against micromcp; run through ../ts_tasks.py. Exact pins: bump both together, then delete node_modules and run ts_tasks.py twice.",
+  "description": "The official TypeScript Tasks client against halmcp; run through ../ts_tasks.py. Exact pins: bump both together, then delete node_modules and run ts_tasks.py twice.",
   "type": "module",
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0",

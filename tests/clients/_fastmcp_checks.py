@@ -87,7 +87,7 @@ async def core(url, label, mode):
                 return e.code, e.data
             except ToolError as e:
                 return f"ToolError (code lost): {e}"
-        await acheck("a tool raising micromcp.Error -> MCPError", rpc_boom,
+        await acheck("a tool raising halmcp.Error -> MCPError", rpc_boom,
                      (-32099, {"why": "testing"}))
 
         async def picture():
@@ -139,7 +139,7 @@ async def core(url, label, mode):
             t = await c.read_resource("item://5")
             return a[0].text, base64.b64decode(b[0].blob), t[0].text
         await acheck("read text, blob, and templated resources", reads,
-                     ("micromcp interop server", b"\x00\x01\x02binary", '{"id": 5}'))
+                     ("halmcp interop server", b"\x00\x01\x02binary", '{"id": 5}'))
 
         async def read_errors():
             out = []
@@ -170,7 +170,7 @@ async def core(url, label, mode):
 
         async def ping():
             # ping does not exist in 2026-07-28; FastMCP's Client.ping() still
-            # sends it on a modern connection, and micromcp refuses it.
+            # sends it on a modern connection, and halmcp refuses it.
             try:
                 return await c.ping()
             except MCPError:
@@ -290,7 +290,7 @@ async def tasks(url, label):
                 raised = "task rpc failure" in str(e)
             err = final.error or {}
             return final.status, err.get("code"), err.get("data"), raised
-        await acheck("a task raising micromcp.Error -> failed with the error; result() raises",
+        await acheck("a task raising halmcp.Error -> failed with the error; result() raises",
                      rpc_fail, ("failed", -32050, {"detail": 42}, True))
 
         async def rpc_fail_transparent():

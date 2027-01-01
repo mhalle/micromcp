@@ -1,5 +1,5 @@
 """The official TypeScript Tasks client, @modelcontextprotocol/ext-tasks with
-@modelcontextprotocol/client, against micromcp's in-process tasks on uvicorn
+@modelcontextprotocol/client, against halmcp's in-process tasks on uvicorn
 (ASGI) and waitress (WSGI).
 
     python tests/clients/ts_tasks.py [--reinstall]
@@ -8,10 +8,10 @@ The pins are in ts/package.json, exact. When ts/node_modules is missing, or
 holds other versions than the pins, this file runs
 `npm install --ignore-scripts --no-audit --no-fund` there (node_modules and
 package-lock.json are git-ignored). The servers run in the interpreter that
-runs this file (micromcp, uvicorn, waitress); the checks are in ts/client.mjs.
+runs this file (halmcp, uvicorn, waitress); the checks are in ts/client.mjs.
 
 Needs node >= 20 and npm on PATH, and the network for the first install.
-Without them the suite SKIPs; MICROMCP_REQUIRE=1 makes that a failure.
+Without them the suite SKIPs; HALMCP_REQUIRE=1 makes that a failure.
 """
 import argparse
 import json

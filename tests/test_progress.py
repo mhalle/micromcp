@@ -5,7 +5,7 @@ where the client abstracts away what we need to assert.
 """
 import asyncio, io, json, socket, threading, time
 import httpx
-from micromcp import (MCP, Server, ASGIServer, Context, PROTOCOL, META_VER, META_CAPS, META_LOG,
+from halmcp import (MCP, Server, ASGIServer, Context, PROTOCOL, META_VER, META_CAPS, META_LOG,
                       META_SUB)
 from _helpers import free_port
 

@@ -1,5 +1,5 @@
 """OAuth: `Unauthorized`'s 403 step-up form (core; runs in the single-file
-bundle too), then `micromcp.contrib.oauth.OAuth` against local fake
+bundle too), then `halmcp.contrib.oauth.OAuth` against local fake
 authorization servers: discovery, JWT checks, scopes, introspection, static
 tokens, slow and broken providers, and the warnings that predict a failed
 sign-in.
@@ -7,7 +7,7 @@ sign-in.
 import asyncio, base64, collections, concurrent.futures, hashlib, hmac, http.server, inspect, io
 import json, logging, sys, threading, time
 from urllib.parse import parse_qs
-from micromcp import (MCP, Server, ASGIServer, Context, Error, Principal, Unauthorized, PROTOCOL,
+from halmcp import (MCP, Server, ASGIServer, Context, Error, Principal, Unauthorized, PROTOCOL,
                       META_VER, META_CAPS, META_LOG, WELL_KNOWN)
 from _helpers import free_port
 
@@ -248,8 +248,8 @@ try:
     import jwt
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from micromcp.contrib import oauth as oauth_mod
-    from micromcp.contrib.oauth import OAuth
+    from halmcp.contrib import oauth as oauth_mod
+    from halmcp.contrib.oauth import OAuth
 except ModuleNotFoundError as exc:
     print(f"skip: the rest needs {exc.name} (the single-file bundle carries only the core)")
     print(f"\n{OK} passed, {FAIL} failed")
@@ -266,7 +266,7 @@ class Grab(logging.Handler):
 
 
 grab = Grab()
-logging.getLogger("micromcp").addHandler(grab)
+logging.getLogger("halmcp").addHandler(grab)
 
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER = rsa.generate_private_key(public_exponent=65537, key_size=2048)

@@ -1,5 +1,5 @@
 """The `mcp` 1.x client (the 2025 handshake era) against a legacy="stateless"
-micromcp server. legacy_v1.py runs this file in its own isolated environment,
+halmcp server. legacy_v1.py runs this file in its own isolated environment,
 since mcp 1.x cannot be installed beside mcp 2.x: so it imports nothing from
 this directory and nothing but the standard library and mcp 1.x.
 
@@ -84,7 +84,7 @@ async def run(label, url):
             r = await s.call_tool("add", {"a": "x"})
             return r.isError
         await acheck("bad arguments -> isError", bad_args, True)
-        await acheck("a tool raising micromcp.Error -> its code",
+        await acheck("a tool raising halmcp.Error -> its code",
                      lambda: code_of(s.call_tool("rpc_boom", {})), -32099)
 
         async def boom():
@@ -102,7 +102,7 @@ async def run(label, url):
             b = await s.read_resource("data://blob")
             return a.contents[0].text, base64.b64decode(b.contents[0].blob)
         await acheck("read text and blob resources", resources,
-                     ("micromcp interop server", b"\x00\x01\x02binary"))
+                     ("halmcp interop server", b"\x00\x01\x02binary"))
 
         async def prompt():
             r = await s.get_prompt("greet", {"name": "Bo", "times": "2"})

@@ -1,10 +1,10 @@
 """The core's MCP Apps surface: tool visibility and `ui://` resources.
-Widgets, fragments, and channels are micromcp.apps (test_apps.py)."""
+Widgets, fragments, and channels are halmcp.apps (test_apps.py)."""
 import io
 import json
 import sys
 
-from micromcp import MCP, MCP_APP_MIME, META_CAPS, META_VER, PROTOCOL, Server
+from halmcp import MCP, MCP_APP_MIME, META_CAPS, META_VER, PROTOCOL, Server
 
 OK = FAIL = 0
 

@@ -57,9 +57,9 @@ jobs:
         run: |
           .venv/bin/python tools/bundle.py
           PYTHONPATH=build .venv/bin/python -c "
-          import micromcp, sys
-          assert micromcp.__file__.startswith(sys.argv[1]), micromcp.__file__
-          missing = set(micromcp.__all__) - set(dir(micromcp))
+          import halmcp, sys
+          assert halmcp.__file__.startswith(sys.argv[1]), halmcp.__file__
+          missing = set(halmcp.__all__) - set(dir(halmcp))
           assert not missing, missing
           " "$PWD/build"
           PYTHONPATH="$PWD/build" .venv/bin/pytest -q
@@ -71,7 +71,7 @@ jobs:
   conformance:
     runs-on: ubuntu-latest
     env:
-      MICROMCP_REQUIRE: "1"   # a suite that could not run is a failure, not a skip
+      HALMCP_REQUIRE: "1"   # a suite that could not run is a failure, not a skip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
@@ -88,7 +88,7 @@ jobs:
   clients:
     runs-on: ubuntu-latest
     env:
-      MICROMCP_REQUIRE: "1"
+      HALMCP_REQUIRE: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2

@@ -1,16 +1,16 @@
-# The Django app: `micromcp.django` (experimental)
+# The Django app: `halmcp.django` (experimental)
 
-`micromcp.django` serves a micromcp server from a Django project the way
+`halmcp.django` serves a halmcp server from a Django project the way
 Django does things: the caller is Django's user, handlers run with Django's
 database hygiene, task tools go through Django's task queue, and system
 checks report a configuration that cannot work.
 
-It is built on `micromcp.contrib.django`, the low-level adapters (a view
+It is built on `halmcp.contrib.django`, the low-level adapters (a view
 around a server, and `DjangoTasks`). Those leave identity, threads, and the
-queue as micromcp does them: the caller comes from the server's
+queue as halmcp does them: the caller comes from the server's
 `authenticate=`, a client that cannot poll gets a task tool run in the web
 process, and nothing goes in `INSTALLED_APPS`. Use the adapters when you want
-micromcp's own model inside Django; use the app when you want Django's.
+halmcp's own model inside Django; use the app when you want Django's.
 
 Requires Django 5.2 or later. `jobs` (task tools) needs Django 6.0's
 `django.tasks`. The app is in the wheel, not in the one-file bundle. The
@@ -26,13 +26,13 @@ INSTALLED_APPS = [
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "reports",
-    "micromcp.django",
+    "halmcp.django",
 ]
 MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
 ]
-MICROMCP = {
+HALMCP = {
     "MCP": {"name": "reports", "version": "1.2.0"},
     "LOGIN_REQUIRED": True,
 }
@@ -42,15 +42,15 @@ MICROMCP = {
 # urls.py
 from django.urls import include, path
 
-urlpatterns = [path("", include("micromcp.django.urls"))]    # serves /mcp
+urlpatterns = [path("", include("halmcp.django.urls"))]    # serves /mcp
 ```
 
 ```python
 # reports/mcp.py: imported at startup, as admin.py is
 from django.contrib.auth import get_user_model
 
-from micromcp import Principal
-from micromcp.django import mcp, permission_required
+from halmcp import Principal
+from halmcp.django import mcp, permission_required
 
 
 @mcp.tool(guards=[permission_required("auth.view_user")])
@@ -62,14 +62,14 @@ def list_users(who: Principal) -> list[str]:
     return [u.username for u in users]
 ```
 
-`mcp` is the app's one `MCP`, built on first use from `MICROMCP["MCP"]`;
+`mcp` is the app's one `MCP`, built on first use from `HALMCP["MCP"]`;
 every installed app's `mcp.py` registers on it. It is a real `MCP`, so
 everything in the README applies: resources, prompts, `Context`, skills,
 `ctx.ask`.
 
 ## Settings
 
-One dict, `settings.MICROMCP`. Every key is optional.
+One dict, `settings.HALMCP`. Every key is optional.
 
 | key | default | meaning |
 |---|---|---|
@@ -81,13 +81,13 @@ One dict, `settings.MICROMCP`. Every key is optional.
 | `"PATH"` | `"mcp"` | the endpoint's route, relative to the URL include |
 
 A setting that is not a dict, an unknown key, a value of the wrong type, or
-a refused `SERVER` key is system check `micromcp.E001`, and the same message
+a refused `SERVER` key is system check `halmcp.E001`, and the same message
 is the `ImproperlyConfigured` raised when the setting is first used (`mcp`,
 `jobs`, `get_server()`, a request). Since each app's `mcp.py` uses `mcp` at
 startup, a bad setting usually stops `django.setup()` with that message.
 
 `mcp` and `jobs` are built once per process. The server and the view are
-too, and are rebuilt when a test changes `MICROMCP` or `ROOT_URLCONF` with
+too, and are rebuilt when a test changes `HALMCP` or `ROOT_URLCONF` with
 `override_settings`; `PATH` is read when the URLconf is imported.
 
 ## Identity
@@ -98,8 +98,8 @@ checks, so a request refused for those costs no session read or token lookup,
 and a notification none at all.
 
 - With `AUTHENTICATE` set, the user it returns. A sync callable runs through
-  `sync_to_async`, an async one is awaited. Raising micromcp's `Unauthorized`
-  (or another micromcp `Error`) makes that the answer; any other exception
+  `sync_to_async`, an async one is awaited. Raising halmcp's `Unauthorized`
+  (or another halmcp `Error`) makes that the answer; any other exception
   is a logged `500`. It may return `request.user` itself: a lazy user is
   evaluated on a thread, through any lazy objects wrapping it (django-otp's
   middleware wraps it in another).
@@ -118,7 +118,7 @@ the account was disabled, an `AUTHENTICATE` callable), as Django's
 `ModelBackend` refuses it. This holds also in a project that uses
 `AllowAllUsersModelBackend`. A user whose `pk` is `None` (an `AUTHENTICATE`
 that builds `User(username=...)` without saving it) is anonymous too, with a
-warning logged on `micromcp.django` (once per process): every such user
+warning logged on `halmcp.django` (once per process): every such user
 would share one `sub`, and so one another's tasks.
 `get_user` in a queue worker does not recheck it (below). The app
 never calls `django.contrib.auth.authenticate()`, so `user_login_failed` is
@@ -134,7 +134,7 @@ up directly:
 # reports/tokens.py
 from django.contrib.auth import get_user_model
 
-from micromcp import Unauthorized
+from halmcp import Unauthorized
 
 TOKENS = {"s3cret-token-for-alice": "alice"}      # a real project looks tokens up
 
@@ -148,7 +148,7 @@ def from_token(request):
         raise Unauthorized.invalid()               # 401, error="invalid_token"
     return get_user_model().objects.get(username=username)
 
-# settings.py: MICROMCP = {..., "AUTHENTICATE": "reports.tokens.from_token"}
+# settings.py: HALMCP = {..., "AUTHENTICATE": "reports.tokens.from_token"}
 ```
 
 **The principal.** Guards and `Principal` parameters receive, for a user,
@@ -177,7 +177,7 @@ decided by `LOGIN_REQUIRED` and the guards.
 | `db_guard(fn)` | what the sync guard `fn(who)` allows; it may query the database: it runs through `sync_to_async`. `fn` returns a bool, or None for no (`.exists()`, not the QuerySet): any other result denies, logged. An `async def`, async generator, or generator function (also behind `functools.partial`) is refused with `TypeError` when the guard is made. It relies on Django's request handling to close its connection: on a server driven outside a Django view (mounted raw) it runs on asgiref's one shared thread, whose connection nothing closes. The async ORM runs on that thread too, so serve the server through the app's view |
 
 A guard that denies hides the entry from the caller, as everywhere in
-micromcp.
+halmcp.
 
 **`get_user(who)`** returns the user behind a principal: `who.user` in the
 web process, a query by primary key in a queue worker, `None` for `None`.
@@ -225,7 +225,7 @@ INSTALLED_APPS = [
     "django_tasks_db",          # the queue, for jobs (see Tasks)
     "oauth2_provider",
     "reports",
-    "micromcp.django",
+    "halmcp.django",
 ]
 ```
 
@@ -290,7 +290,7 @@ from django.urls import include, path
 from oauth2_provider.views import OAuthServerMetadataView
 
 urlpatterns = [
-    path("", include("micromcp.django.urls")),
+    path("", include("halmcp.django.urls")),
     path("o/", include("oauth2_provider.urls")),
     path(".well-known/oauth-authorization-server/o", OAuthServerMetadataView.as_view()),
     path("accounts/", include("django.contrib.auth.urls")),
@@ -310,7 +310,7 @@ callable of step 5 decides who the caller is:
 ```python
 BASE_URL = "https://mcp.example.com"          # the site's public origin
 
-MICROMCP = {
+HALMCP = {
     "MCP": {"name": "reports", "version": "1.0.0"},
     "LOGIN_REQUIRED": True,
     "SERVER": {
@@ -337,7 +337,7 @@ from django.conf import settings
 from oauth2_provider.oauth2_backends import get_oauthlib_core
 from oauth2_provider.utils import parse_bearer_token
 
-from micromcp import Unauthorized
+from halmcp import Unauthorized
 
 SCOPE = "mcp"
 
@@ -358,7 +358,7 @@ def mcp_token_user(request):
         # A list of URIs (django-oauth-toolkit 3.4), empty when the client
         # asked for none. A token also issued for another server is one
         # that server holds, and could replay here.
-        resource = settings.MICROMCP["SERVER"]["resource_metadata"]["resource"]
+        resource = settings.HALMCP["SERVER"]["resource_metadata"]["resource"]
         if r.access_token.resource != [resource]:
             raise Unauthorized.invalid("The access token was not issued for this server")
         return r.user
@@ -467,7 +467,7 @@ pages, tools as the signed-in user, and task tools completing in the queue
 worker. That site had no step 5; Claude.ai has not been checked against it
 (whether it sends `resource` decides whether it can connect).
 
-`manage.py check --deploy` on the test site reports no `micromcp` message.
+`manage.py check --deploy` on the test site reports no `halmcp` message.
 Among its warnings (the others are Django's https settings, which the
 loopback test turns off) is `oauth2_provider.W008`: `http` redirect URIs are
 allowed. A native client signs in through a loopback redirect
@@ -479,7 +479,7 @@ in the default) if such clients should connect.
 
 - **An external identity provider.** When the tokens come from another
   authorization server (Auth0, Keycloak, Entra ID, ...), validate them with
-  `micromcp.contrib.oauth` in an `AUTHENTICATE` callable that maps the
+  `halmcp.contrib.oauth` in an `AUTHENTICATE` callable that maps the
   token's subject to a Django user, and point `resource_metadata` at that
   server. See the README's "Auth".
 - **A personal token.** A token the project issues and stores itself, looked
@@ -532,8 +532,8 @@ not copied to a worker thread: a handler that needs it activates it.
 # reports/mcp.py
 from django.tasks import task
 
-from micromcp import Principal
-from micromcp.django import get_user, jobs, login_required, mcp
+from halmcp import Principal
+from halmcp.django import get_user, jobs, login_required, mcp
 
 
 @jobs.tool(mcp, guards=[login_required])
@@ -579,8 +579,8 @@ their requests to, on the app's `mcp`:
 # reports/mcp.py
 from pathlib import Path
 
-from micromcp.apps import Widget
-from micromcp.django import login_required, mcp, widget_routes
+from halmcp.apps import Widget
+from halmcp.django import login_required, mcp, widget_routes
 
 HTMX = Path(__file__).parent / "static" / "htmx.min.js"      # inlined into the page
 ROUTE = widget_routes(["/app/"])        # registers "django_http": once, then reuse the name
@@ -604,7 +604,7 @@ one [Identity](#identity) describes, the same as for a tool call.
 
 - **Guarded by default.** The route tool takes `login_required` as its guard,
   so an anonymous MCP client reaches no view. `widget_routes(..., guards=())`
-  opens it, and `micromcp.W001` then names it.
+  opens it, and `halmcp.W001` then names it.
 - **GET only by default.** Any other method is answered `405` before Django
   sees it, also when a redirect would keep it (`307`, `308`);
   `widget_routes(["/app/"], methods=("GET", "POST"))` serves a form's `POST`
@@ -658,7 +658,7 @@ not change data on a GET. Serve only views that are safe for that, under a
 prefix of their own, and keep the rest outside it.
 
 Each request runs through Django's whole handler, middleware included, in the
-web process. `micromcp.apps.django.django_routes` is the same tool on any
+web process. `halmcp.apps.django.django_routes` is the same tool on any
 `MCP` and with no default guard. The caller is `request.user` whenever the
 principal is this app's (on the app's `mcp`, or a server built with
 `make_view`); with a principal of any other kind it is only
@@ -668,14 +668,14 @@ principal is this app's (on the app's `mcp`, or a server built with
 
 | ID | level | when |
 |---|---|---|
-| `micromcp.E001` | error | `MICROMCP` is not a dict, has an unknown key, a value of the wrong type (an `MCP` `name` or `version` not a str, a `SERVER` `timeout` not None or a finite number of seconds, ...), a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
-| `micromcp.E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
-| `micromcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` cannot sign the task IDs: empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode |
-| `micromcp.E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware |
-| `micromcp.W003` | warning | as E004, but `MIDDLEWARE` holds middleware of the project's or a third party's, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them. Silence it if one does |
-| `micromcp.W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and a tool, resource, or prompt has no guard; it names up to five |
-| `micromcp.W002` | warning | a tool on `jobs` uses a backend that cannot read results back, so it runs in the web process |
-| `micromcp.E005` | error | one of these checks raised (a setting it reads has a value of an unexpected type); it names the check and the exception class. A `SystemExit` raised while a check imports a module (a middleware, or `AUTHENTICATE`'s) escapes, as it does from Django's own import |
+| `halmcp.E001` | error | `HALMCP` is not a dict, has an unknown key, a value of the wrong type (an `MCP` `name` or `version` not a str, a `SERVER` `timeout` not None or a finite number of seconds, ...), a refused `SERVER` key, or an `AUTHENTICATE` path that does not import |
+| `halmcp.E002` | error | the server cannot be built from the settings and the registered tools; the message is the exception's |
+| `halmcp.E003` | error | a tool is on `jobs`, `JOBS` has no `secret`, and `SECRET_KEY` cannot sign the task IDs: empty or not set, shorter than 32 bytes, neither a str nor bytes, or a str UTF-8 cannot encode |
+| `halmcp.E004` | error | `LOGIN_REQUIRED` is true, `AUTHENTICATE` is not set, and `MIDDLEWARE` holds no `AuthenticationMiddleware` (or subclass) and nothing but Django's own middleware |
+| `halmcp.W003` | warning | as E004, but `MIDDLEWARE` holds middleware of the project's or a third party's, which may set `request.user` itself, or an entry the check could not examine (not a str, or its import raised); it names them. Silence it if one does |
+| `halmcp.W001` | warning, `--deploy` only | `LOGIN_REQUIRED` is false and a tool, resource, or prompt has no guard; it names up to five |
+| `halmcp.W002` | warning | a tool on `jobs` uses a backend that cannot read results back, so it runs in the web process |
+| `halmcp.E005` | error | one of these checks raised (a setting it reads has a value of an unexpected type); it names the check and the exception class. A `SystemExit` raised while a check imports a module (a middleware, or `AUTHENTICATE`'s) escapes, as it does from Django's own import |
 
 `E002` builds the server through `get_server()`, so `manage.py check` and the
 first request fail the same way.
@@ -712,7 +712,7 @@ first request fail the same way.
   handler is answered at the timeout, but its worker thread stays busy until
   the handler returns: enough such calls fill the server's `workers` pool,
   and other calls get `503`. The web server's own timeout (gunicorn's)
-  remains the real bound. Under ASGI micromcp sets no bound on a call at
+  remains the real bound. Under ASGI halmcp sets no bound on a call at
   all.
 - **Request timeouts.** A client that cannot poll holds its request open for
   up to `JOBS["wait"]` seconds. Keep it below the web server's own timeout
@@ -735,7 +735,7 @@ first request fail the same way.
 - **Behind a prefix.** The include routes the RFC 9728 document at
   `/.well-known/oauth-protected-resource/...` relative to itself, which is
   right only when the include is at the root. Under a prefix, also route
-  `micromcp.django.view` at that path in the root URLconf.
+  `halmcp.django.view` at that path in the root URLconf.
 
 ## Tools beside an existing API (Django Ninja)
 
@@ -801,8 +801,8 @@ def list_orders(request, filters: Query[OrderFilter]):
 
 ```python
 # shop/mcp.py: the tools
-from micromcp import Principal
-from micromcp.django import login_required, mcp
+from halmcp import Principal
+from halmcp.django import login_required, mcp
 
 from . import services
 from .api import OrderFilter, OrderIn, OrderOut
@@ -880,7 +880,7 @@ function, not the view.
   of its own (django-oauth-toolkit can be one; see above).
 - A queued job cannot be cancelled (Django Tasks cannot), and is not stopped
   when a waiting client gives up.
-- Django views served to a widget through `micromcp.apps.django.django_routes`
+- Django views served to a widget through `halmcp.apps.django.django_routes`
   receive the caller as `request.mcp_principal` (here the principal above,
   so `request.mcp_principal.user` is the Django user), not as
   `request.user`. A view behind `@login_required` or a permission check

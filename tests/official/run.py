@@ -1,4 +1,4 @@
-"""Run the official MCP conformance suite against micromcp, and check the result
+"""Run the official MCP conformance suite against halmcp, and check the result
 against the baseline of failures we expect.
 
     python tests/official/run.py                      # every scenario, ASGI and WSGI
@@ -12,7 +12,7 @@ scenarios in expected_failures.json fail: a new failure fails the run, and so
 does a baseline entry that now passes, so the baseline cannot go stale.
 
 Without node/npx, the server packages, or the network for the first fetch,
-this prints SKIP and exits 0; with MICROMCP_REQUIRE=1 (CI) that is a failure.
+this prints SKIP and exits 0; with HALMCP_REQUIRE=1 (CI) that is a failure.
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ BASELINE = HERE / "expected_failures.json"
 TRANSPORTS = ("asgi", "wsgi")
 SERVER_PACKAGE = {"asgi": "uvicorn", "wsgi": "waitress"}
 
-REQUIRE = os.environ.get("MICROMCP_REQUIRE") == "1"
+REQUIRE = os.environ.get("HALMCP_REQUIRE") == "1"
 # The version is exact, so a cached copy is never stale: prefer it, and the
 # suite runs without a registry round trip per scenario, or any network once
 # fetched. No update notice in every captured log, either.
@@ -60,12 +60,12 @@ STOP = threading.Event()
 
 
 class Missing(Exception):
-    """A prerequisite is not available (not a failure of micromcp)."""
+    """A prerequisite is not available (not a failure of halmcp)."""
 
 
 def skip_or_fail(what: str) -> int:
     if REQUIRE:
-        print(f"FAIL  official conformance suite: {what} (MICROMCP_REQUIRE=1)")
+        print(f"FAIL  official conformance suite: {what} (HALMCP_REQUIRE=1)")
         return 1
     print(f"SKIP  official conformance suite: {what}")
     return 0
@@ -273,7 +273,7 @@ def main() -> int:
 
     results: dict = {}
     errors: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="micromcp-official-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="halmcp-official-") as tmp:
         root = a.output.resolve() if a.output else pathlib.Path(tmp)
 
         def worker(t):

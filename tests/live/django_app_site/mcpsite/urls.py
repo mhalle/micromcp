@@ -6,8 +6,8 @@ from oauth2_provider.views import OAuthServerMetadataView
 
 urlpatterns = [
     # /mcp, and /.well-known/oauth-protected-resource/mcp (from
-    # MICROMCP["SERVER"]["resource_metadata"]).
-    path("", include("micromcp.django.urls")),
+    # HALMCP["SERVER"]["resource_metadata"]).
+    path("", include("halmcp.django.urls")),
     # The authorization server; its issuer is <SITE_BASE_URL>/o.
     path("o/", include("oauth2_provider.urls")),
     # RFC 8414: the metadata of an issuer with a path is at the root, with the

@@ -1,12 +1,12 @@
-"""micromcp.django, the Django app: docs/design/django.md sections 4 to 9 and 11.
+"""halmcp.django, the Django app: docs/design/django.md sections 4 to 9 and 11.
 
 Black-box: written from the design document (and the README's public
 behavior of the server it builds on), not from the implementation. Django is
 configured by this script: a SQLite file in a temporary directory, auth,
-contenttypes and sessions, `micromcp.django`, two tiny apps written to the
+contenttypes and sessions, `halmcp.django`, two tiny apps written to the
 temporary directory at run time (each with an `mcp.py`, to show
 autodiscovery and its order), and a URLconf that includes
-`micromcp.django.urls`. The view is driven through Django's own test tools,
+`halmcp.django.urls`. The view is driven through Django's own test tools,
 `django.test.Client` (the WSGI handler) and `django.test.AsyncClient` (the
 ASGI handler), and where real streaming matters through Django's
 `ASGIHandler` with a hand-built scope.
@@ -21,7 +21,7 @@ The app builds its server once per process, so a case that needs other
 settings runs in a child process (this file again, `--child <case>`); the
 children run in parallel and their PASS/FAIL lines count here.
 
-Skips: Django missing or older than 5.2; micromcp being the one-file bundle
+Skips: Django missing or older than 5.2; halmcp being the one-file bundle
 (no subpackages). Parts that need `django.tasks` skip on Django before 6.0.
 Where the design leaves room, the reading tested is marked ASSUMPTION.
 """
@@ -53,17 +53,17 @@ except ImportError:
     print("  SKIP  django is not installed")
     sys.exit(0)
 if django.VERSION < (5, 2):
-    print(f"  SKIP  micromcp.django needs Django 5.2+; found {django.get_version()}")
+    print(f"  SKIP  halmcp.django needs Django 5.2+; found {django.get_version()}")
     sys.exit(0)
 
-import micromcp
+import halmcp
 
-if not hasattr(micromcp, "__path__"):
-    # The single-file bundle carries only the core: micromcp.django is not in it.
-    print("  SKIP  micromcp.django is not part of the single-file bundle")
+if not hasattr(halmcp, "__path__"):
+    # The single-file bundle carries only the core: halmcp.django is not in it.
+    print("  SKIP  halmcp.django is not part of the single-file bundle")
     sys.exit(0)
 
-from micromcp import (LEGACY_VERSIONS, MCP, META_CAPS, META_SERVER, META_VER, PROTOCOL,
+from halmcp import (LEGACY_VERSIONS, MCP, META_CAPS, META_SERVER, META_VER, PROTOCOL,
                       SERVER_CARD_MIME, TASKS_EXT, ASGIServer, Context, DjangoTasks,
                       MemoryTaskStore, Principal, TaskTokens, Unauthorized)
 
@@ -135,7 +135,7 @@ write("mmtest_app_a/mcp.py", '''\
 from mmtest_order import ORDER
 ORDER.append("mmtest_app_a")
 
-from micromcp.django import mcp
+from halmcp.django import mcp
 
 
 @mcp.tool
@@ -158,13 +158,13 @@ import __main__
 from django.urls import include, path
 
 urlpatterns = getattr(__main__, "EXTRA_URLS", [])
-urlpatterns.insert(0, path("", include("micromcp.django.urls")))
+urlpatterns.insert(0, path("", include("halmcp.django.urls")))
 ''')
 # A project that routes the app's view itself, without the include.
 write("mmtestown/__init__.py", "")
 write("mmtestown/urls.py", '''\
 from django.urls import path
-from micromcp.django import view
+from halmcp.django import view
 
 urlpatterns = [path("api/mine", view)]
 ''')
@@ -183,7 +183,7 @@ MW_FULL = ["django.contrib.sessions.middleware.SessionMiddleware",
            "django.middleware.csrf.CsrfViewMiddleware", AUTH_MW]
 MW_NOAUTH = MW_FULL[:2]
 APPS_CORE = ["django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions",
-             "micromcp.django"]
+             "halmcp.django"]
 # b before a: autodiscovery must follow INSTALLED_APPS order.
 APPS_TEST = APPS_CORE + ["mmtest_app_b", "mmtest_app_a"]
 ABSENT = object()
@@ -308,8 +308,8 @@ def token_user_only(get_response):
         return get_response(request)
     return middleware
 
-PARENT_MICROMCP = {
-    "MCP": {"name": "mmtest", "version": "1.2.0", "description": "The micromcp.django test app"},
+PARENT_HALMCP = {
+    "MCP": {"name": "mmtest", "version": "1.2.0", "description": "The halmcp.django test app"},
     "SERVER": {"allowed_origins": [ALLOWED],
                "server_card": {"url": "http://testserver/mcp", "name": "com.example/mmtest"}},
     "JOBS": {"max_age": 3600.0, "salt": "mmtest.salt", "secret": JOB_SECRET},
@@ -319,54 +319,54 @@ PARENT_MICROMCP = {
 CASES = {
     # sections 3 to 6
     "bare": dict(run="case_bare"),
-    "defaults": dict(micromcp=ABSENT, apps=APPS_CORE, run="case_defaults"),
-    "own_route": dict(micromcp={}, apps=APPS_CORE, extra={"ROOT_URLCONF": "mmtestown.urls"},
+    "defaults": dict(halmcp=ABSENT, apps=APPS_CORE, run="case_defaults"),
+    "own_route": dict(halmcp={}, apps=APPS_CORE, extra={"ROOT_URLCONF": "mmtestown.urls"},
                       run="case_own_route"),
-    "import_error": dict(micromcp={}, apps=APPS_CORE + ["mmtest_broken"], run="case_import_error"),
-    "small_body": dict(micromcp={}, apps=APPS_CORE, extra={"DATA_UPLOAD_MAX_MEMORY_SIZE": 4096},
+    "import_error": dict(halmcp={}, apps=APPS_CORE + ["mmtest_broken"], run="case_import_error"),
+    "small_body": dict(halmcp={}, apps=APPS_CORE, extra={"DATA_UPLOAD_MAX_MEMORY_SIZE": 4096},
                        run="case_small_body"),
     # section 7
-    "login": dict(micromcp={"LOGIN_REQUIRED": True, "PATH": "tools/mcp",
+    "login": dict(halmcp={"LOGIN_REQUIRED": True, "PATH": "tools/mcp",
                             "SERVER": {"resource_metadata": RM, "allowed_origins": [ALLOWED]}},
                   db=True, run="case_login"),
-    "auth_path": dict(micromcp={"LOGIN_REQUIRED": True, "AUTHENTICATE": "__main__.header_user"},
+    "auth_path": dict(halmcp={"LOGIN_REQUIRED": True, "AUTHENTICATE": "__main__.header_user"},
                       mw=MW_NOAUTH, db=True, run="case_auth_path"),
-    "auth_async": dict(micromcp={"AUTHENTICATE": header_user_async}, db=True,
+    "auth_async": dict(halmcp={"AUTHENTICATE": header_user_async}, db=True,
                        run="case_auth_async"),
-    "token_mw": dict(micromcp={"LOGIN_REQUIRED": True}, db=True, run="case_token_mw",
+    "token_mw": dict(halmcp={"LOGIN_REQUIRED": True}, db=True, run="case_token_mw",
                      mw=[MW_FULL[0], "__main__.token_before_auth", *MW_FULL[1:],
                          "__main__.token_after_auth", "__main__.token_user_only"]),
-    "lazy_mw": dict(micromcp={}, db=True, run="case_lazy_mw",
+    "lazy_mw": dict(halmcp={}, db=True, run="case_lazy_mw",
                     mw=[*MW_NOAUTH, "__main__.lazy_user_no_auth"]),
-    "own_mw": dict(micromcp={"LOGIN_REQUIRED": True}, db=True, run="case_own_mw",
+    "own_mw": dict(halmcp={"LOGIN_REQUIRED": True}, db=True, run="case_own_mw",
                    mw=[*MW_NOAUTH, "__main__.lazy_user_no_auth"]),
-    "atomic": dict(micromcp={}, apps=APPS_CORE, run="case_atomic",
+    "atomic": dict(halmcp={}, apps=APPS_CORE, run="case_atomic",
                    extra={"DATABASES": {
                        alias: {"ENGINE": "django.db.backends.sqlite3", "ATOMIC_REQUESTS": True,
                                "NAME": os.path.join(TMP, f"atomic-{alias}.sqlite3")}
                        for alias in ("default", "other")}}),
     # section 9
-    "legacy": dict(micromcp={"SERVER": {"legacy": "stateless"}}, apps=APPS_CORE, tasks=True,
+    "legacy": dict(halmcp={"SERVER": {"legacy": "stateless"}}, apps=APPS_CORE, tasks=True,
                    run="case_legacy"),
-    "wait_none": dict(micromcp={"JOBS": {"wait": None}}, apps=APPS_CORE, tasks=True,
+    "wait_none": dict(halmcp={"JOBS": {"wait": None}}, apps=APPS_CORE, tasks=True,
                       run="case_wait_none"),
-    "wait_small": dict(micromcp={"JOBS": {"wait": 0.5}}, apps=APPS_CORE, tasks=True,
+    "wait_small": dict(halmcp={"JOBS": {"wait": 0.5}}, apps=APPS_CORE, tasks=True,
                        run="case_wait_small"),
-    "immediate": dict(micromcp={}, apps=APPS_CORE, tasks=True, backend="immediate",
+    "immediate": dict(halmcp={}, apps=APPS_CORE, tasks=True, backend="immediate",
                       run="case_immediate"),
-    "store": dict(micromcp={"SERVER": {"tasks": MemoryTaskStore()}}, apps=APPS_CORE, db=True,
+    "store": dict(halmcp={"SERVER": {"tasks": MemoryTaskStore()}}, apps=APPS_CORE, db=True,
                   run="case_store"),
     # section 11
-    "e002": dict(micromcp={}, apps=APPS_CORE, run="case_e002"),
-    "e003_short": dict(micromcp={}, apps=APPS_CORE, key=SHORT_KEY, tasks=True,
+    "e002": dict(halmcp={}, apps=APPS_CORE, run="case_e002"),
+    "e003_short": dict(halmcp={}, apps=APPS_CORE, key=SHORT_KEY, tasks=True,
                        run="case_e003_short"),
-    "e003_secret": dict(micromcp={"JOBS": {"secret": JOB_SECRET}}, apps=APPS_CORE, key=SHORT_KEY,
+    "e003_secret": dict(halmcp={"JOBS": {"secret": JOB_SECRET}}, apps=APPS_CORE, key=SHORT_KEY,
                         tasks=True, run="case_e003_secret"),
-    "e003_nojobs": dict(micromcp={}, apps=APPS_CORE, key=SHORT_KEY, mw=MW_NOAUTH,
+    "e003_nojobs": dict(halmcp={}, apps=APPS_CORE, key=SHORT_KEY, mw=MW_NOAUTH,
                         run="case_e003_nojobs"),
-    "e004": dict(micromcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE, mw=MW_NOAUTH,
+    "e004": dict(halmcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE, mw=MW_NOAUTH,
                  run="case_e004"),
-    "e004_subclass": dict(micromcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE,
+    "e004_subclass": dict(halmcp={"LOGIN_REQUIRED": True}, apps=APPS_CORE,
                           mw=[*MW_NOAUTH, "__main__.SubAuthMiddleware"],
                           run="case_e004_subclass"),
 }
@@ -374,33 +374,33 @@ CASES = {
 # mcp.py would read the setting at startup). (setting, check IDs accepted, a
 # word the message must contain).
 BAD_CONF = {
-    "conf_not_dict": (["LOGIN_REQUIRED", True], {"micromcp.E001"}, None),
-    "conf_unknown_key": ({"LOGIN_REQUIERD": True}, {"micromcp.E001"}, "LOGIN_REQUIERD"),
-    "conf_login_type": ({"LOGIN_REQUIRED": "yes"}, {"micromcp.E001"}, "LOGIN_REQUIRED"),
-    "conf_path_type": ({"PATH": 5}, {"micromcp.E001"}, "PATH"),
-    "conf_mcp_type": ({"MCP": "reports"}, {"micromcp.E001"}, "MCP"),
-    "conf_server_type": ({"SERVER": "stateless"}, {"micromcp.E001"}, "SERVER"),
-    "conf_jobs_type": ({"JOBS": ["wait", 1]}, {"micromcp.E001"}, "JOBS"),
-    "conf_auth_type": ({"AUTHENTICATE": 42}, {"micromcp.E001"}, "AUTHENTICATE"),
+    "conf_not_dict": (["LOGIN_REQUIRED", True], {"halmcp.E001"}, None),
+    "conf_unknown_key": ({"LOGIN_REQUIERD": True}, {"halmcp.E001"}, "LOGIN_REQUIERD"),
+    "conf_login_type": ({"LOGIN_REQUIRED": "yes"}, {"halmcp.E001"}, "LOGIN_REQUIRED"),
+    "conf_path_type": ({"PATH": 5}, {"halmcp.E001"}, "PATH"),
+    "conf_mcp_type": ({"MCP": "reports"}, {"halmcp.E001"}, "MCP"),
+    "conf_server_type": ({"SERVER": "stateless"}, {"halmcp.E001"}, "SERVER"),
+    "conf_jobs_type": ({"JOBS": ["wait", 1]}, {"halmcp.E001"}, "JOBS"),
+    "conf_auth_type": ({"AUTHENTICATE": 42}, {"halmcp.E001"}, "AUTHENTICATE"),
     # ASSUMPTION: a SERVER key the app sets itself is refused as E001 (a bad
-    # MICROMCP value) or E002 (the server cannot be built); 4 does not say which.
+    # HALMCP value) or E002 (the server cannot be built); 4 does not say which.
     "conf_server_authenticate": ({"SERVER": {"authenticate": print}},
-                                 {"micromcp.E001", "micromcp.E002"}, "authenticate"),
+                                 {"halmcp.E001", "halmcp.E002"}, "authenticate"),
     "conf_server_thread_scope": ({"SERVER": {"thread_scope": contextlib.nullcontext}},
-                                 {"micromcp.E001", "micromcp.E002"}, "thread_scope"),
+                                 {"halmcp.E001", "halmcp.E002"}, "thread_scope"),
     "conf_server_path": ({"SERVER": {"path": "/elsewhere"}},
-                         {"micromcp.E001", "micromcp.E002"}, "path"),
+                         {"halmcp.E001", "halmcp.E002"}, "path"),
     "conf_server_fallback": ({"SERVER": {"fallback": print}},
-                             {"micromcp.E001", "micromcp.E002"}, "fallback"),
+                             {"halmcp.E001", "halmcp.E002"}, "fallback"),
     # Found by the fourth review (after 0.5.2): accepted, with no check
     # error. A bad timeout made every request under the WSGI handler a 500.
-    "conf_mcp_name": ({"MCP": {"name": 5}}, {"micromcp.E001"}, "name"),
-    "conf_mcp_version": ({"MCP": {"version": 5}}, {"micromcp.E001"}, "version"),
-    "conf_server_timeout": ({"SERVER": {"timeout": "x"}}, {"micromcp.E001"}, "timeout"),
-    "conf_server_timeout_neg": ({"SERVER": {"timeout": -1}}, {"micromcp.E001"}, "timeout"),
+    "conf_mcp_name": ({"MCP": {"name": 5}}, {"halmcp.E001"}, "name"),
+    "conf_mcp_version": ({"MCP": {"version": 5}}, {"halmcp.E001"}, "version"),
+    "conf_server_timeout": ({"SERVER": {"timeout": "x"}}, {"halmcp.E001"}, "timeout"),
+    "conf_server_timeout_neg": ({"SERVER": {"timeout": -1}}, {"halmcp.E001"}, "timeout"),
 }
 for _name, (_value, _ids, _word) in BAD_CONF.items():
-    CASES[_name] = dict(micromcp=_value, apps=APPS_CORE, run="case_bad_conf")
+    CASES[_name] = dict(halmcp=_value, apps=APPS_CORE, run="case_bad_conf")
 
 
 def settings_for(case):
@@ -412,9 +412,9 @@ def settings_for(case):
                                     "NAME": os.path.join(TMP, "db.sqlite3"),
                                     "OPTIONS": {"timeout": 20}}},
              DEFAULT_AUTO_FIELD="django.db.models.AutoField")
-    mm = spec.get("micromcp", PARENT_MICROMCP) if case else PARENT_MICROMCP
+    mm = spec.get("halmcp", PARENT_HALMCP) if case else PARENT_HALMCP
     if mm is not ABSENT:
-        s["MICROMCP"] = mm
+        s["HALMCP"] = mm
     if HAVE_TASKS:
         immediate = {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}
         default = immediate if spec.get("backend") == "immediate" else \
@@ -426,9 +426,9 @@ def settings_for(case):
 
 # ── configure (the "bare" child imports the package with no settings at all) ─
 if CHILD == "bare":
-    say("importing micromcp.django needs no configured settings")
-    e = raised(lambda: importlib.import_module("micromcp.django"))
-    check("import micromcp.django with Django unconfigured", kind(e), None)
+    say("importing halmcp.django needs no configured settings")
+    e = raised(lambda: importlib.import_module("halmcp.django"))
+    check("import halmcp.django with Django unconfigured", kind(e), None)
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"\n{OK} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
@@ -447,7 +447,7 @@ settings.configure(**settings_for(CHILD))
 
 # Section 8 says the thread scope calls django.db.close_old_connections(). It
 # is replaced here by a recording wrapper BEFORE django.setup() imports
-# micromcp.django, so the app gets the wrapper whether it looks the function
+# halmcp.django, so the app gets the wrapper whether it looks the function
 # up at call time or binds it at import: the test observes the documented
 # call, not how the app is written. Django's own request_started/finished
 # receivers were bound to the original at import and are not counted.
@@ -625,7 +625,7 @@ if HAVE_TASKS:
     task_enqueued.connect(_on_enqueued, weak=False)
 
 # ── the tools (registered per process by the case that needs them) ───────────
-from micromcp.django import aget_user, get_user
+from halmcp.django import aget_user, get_user
 
 
 def describe(who, via):
@@ -1103,7 +1103,7 @@ def poll_task(caller, tid, timeout=60.0, **k):
 
 
 def asgi_run(app, method, path, headers=None, body=b"", timeout=60.0):
-    """Drive an ASGI app (Django's ASGIHandler or a micromcp ASGIServer) with a
+    """Drive an ASGI app (Django's ASGIHandler or a halmcp ASGIServer) with a
     hand-built scope; the client never disconnects early."""
     async def go():
         hdrs = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
@@ -1141,13 +1141,13 @@ def asgi_rpc(app, method, params=None, *, path=ENDPOINT, headers=None, **k):
     return asgi_run(app, "POST", path, hdrs, raw)
 
 
-def micromcp_checks(deploy=False):
+def halmcp_checks(deploy=False):
     """The app's check messages, or the exception run_checks raised."""
     try:
         msgs = run_checks(include_deployment_checks=deploy)
     except Exception as e:  # noqa: BLE001 - a check run that raises is the finding
         return e
-    return [m for m in msgs if str(m.id or "").startswith("micromcp.")]
+    return [m for m in msgs if str(m.id or "").startswith("halmcp.")]
 
 
 def check_ids(msgs):
@@ -1177,11 +1177,11 @@ def section(title, fn):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# The parent process: PARENT_MICROMCP, every test app installed.
+# The parent process: PARENT_HALMCP, every test app installed.
 # ═════════════════════════════════════════════════════════════════════════════
 def parent():
-    import micromcp.django as app
-    from micromcp.django import (db_guard, get_server, login_required, make_view,
+    import halmcp.django as app
+    from halmcp.django import (db_guard, get_server, login_required, make_view,
                                  permission_required, staff_required, superuser_required)
 
     migrate()
@@ -1269,8 +1269,8 @@ def parent():
         check("  an ASGIServer", isinstance(first, ASGIServer), True)
         check("  the same object on later calls", get_server() is first, True)
         check("  built from the app's mcp", first.mcp is app.mcp, True)
-        check("  with path= the endpoint's URL, reverse('micromcp:endpoint')",
-              first.path, reverse("micromcp:endpoint"))
+        check("  with path= the endpoint's URL, reverse('halmcp:endpoint')",
+              first.path, reverse("halmcp:endpoint"))
     section("section 5: get_server()", server_once)
 
     def package():
@@ -1279,15 +1279,15 @@ def parent():
                   "permission_required", "db_guard"]
         check("the public names exist", [n for n in public if n != "jobs" and not hasattr(app, n)],
               [])
-        from micromcp.django import mcp as m1
+        from halmcp.django import mcp as m1
         # The design allows a thin subclass (the app's records which entries
         # have guards); what it rules out is a lazy proxy standing in for one.
-        check("mcp is a real micromcp.MCP, not a proxy",
+        check("mcp is a real halmcp.MCP, not a proxy",
               (isinstance(m1, MCP), MCP in type(m1).__mro__), (True, True))
         check("  the same object on every import",
-              (m1 is app.mcp, importlib.import_module("micromcp.django").mcp is m1), (True, True))
+              (m1 is app.mcp, importlib.import_module("halmcp.django").mcp is m1), (True, True))
         if HAVE_TASKS:
-            from micromcp.django import jobs as j1
+            from halmcp.django import jobs as j1
             check("jobs is a DjangoTasks",
                   (isinstance(j1, DjangoTasks), DjangoTasks in type(j1).__mro__), (True, True))
             check("  the same object on every import", j1 is app.jobs, True)
@@ -1297,10 +1297,10 @@ def parent():
                   "ImproperlyConfigured")
             check("  saying it needs Django 6.0", "6.0" in str(e), True)
         from django.apps import apps
-        cfg = apps.get_app_config("micromcp")
-        check("the app config: label micromcp, name micromcp.django",
+        cfg = apps.get_app_config("halmcp")
+        check("the app config: label halmcp, name halmcp.django",
               (cfg.label, cfg.name, type(cfg).__name__),
-              ("micromcp", "micromcp.django", "MicromcpConfig"))
+              ("halmcp", "halmcp.django", "HalmcpConfig"))
         import mmtest_order
         check("each app's mcp.py imported at startup, in INSTALLED_APPS order",
               mmtest_order.ORDER, ["mmtest_app_b", "mmtest_app_a"])
@@ -1310,13 +1310,13 @@ def parent():
     section("sections 3 and 5: the package, the app, autodiscovery", package)
 
     def settings_honored():
-        check("MCP: name and version from MICROMCP['MCP']", (app.mcp.name, app.mcp.version),
+        check("MCP: name and version from HALMCP['MCP']", (app.mcp.name, app.mcp.version),
               ("mmtest", "1.2.0"))
         r = rpc(caller("WSGI"), "server/discover")
         info = ((r.result or {}).get("_meta") or {}).get(META_SERVER) or {}
         check("  serverInfo carries them", (info.get("name"), info.get("version")),
               ("mmtest", "1.2.0"))
-        check("PATH: the default, /mcp", reverse("micromcp:endpoint"), "/mcp")
+        check("PATH: the default, /mcp", reverse("halmcp:endpoint"), "/mcp")
         if HAVE_TASKS:
             j = app.jobs
             check("JOBS: given keys replace the defaults one by one (wait kept at 20.0)",
@@ -1342,7 +1342,7 @@ def parent():
             r = call(caller(k, "plain", csrf=True), "ident_sync")
             check(f"[{k}] no Origin, a session cookie, CSRF checks on: served as that user",
                   (r.status, (r.sc or {}).get("who")), (200, {"sub": str(U["plain"].pk)}))
-        for label, v in (("make_view(mcp)", views["plain"]), ("micromcp.django.view", app.view)):
+        for label, v in (("make_view(mcp)", views["plain"]), ("halmcp.django.view", app.view)):
             check(f"{label} is an async view", inspect.iscoroutinefunction(v), True)
             check(f"{label} is CSRF-exempt", getattr(v, "csrf_exempt", False), True)
         for k in KINDS:
@@ -1517,13 +1517,13 @@ def parent():
             # Found by the third review (after 0.5.2): a user never saved
             # (pk None) became {"sub": "None"}, one identity for every such
             # user, each able to read the others' tasks.
-            with collected("micromcp.django", logging.WARNING) as warned:
+            with collected("halmcp.django", logging.WARNING) as warned:
                 r = call(anon, "ident_sync", path="/x/unsaved")
             check(f"[{k}] authenticate= returns an unsaved user: anonymous",
                   (r.status, (r.sc or {}).get("who", "missing")), (200, None))
             # Fourth review (after 0.5.2): logged once per process, not per
             # request (a client could flood the log). WSGI runs first.
-            check(f"[{k}]   with a warning on micromcp.django saying so, once per process",
+            check(f"[{k}]   with a warning on halmcp.django saying so, once per process",
                   any("unsaved user" in m for m in warned), k == "WSGI")
             r = call(anon, "ident_sync", path="/x/unsaved_login")
             check(f"[{k}]   and under login_required, 401", r.status, 401)
@@ -1676,7 +1676,7 @@ def parent():
             check(f"[WSGI] {tool}:   and the handler is cancelled",
                   TIMED_ENDED[tool].wait(60), True)
         r = call(caller("ASGI"), "outlasts_timeout", path="/x/timed")
-        check("[ASGI] micromcp sets no bound: a call outlasting the server's timeout is served",
+        check("[ASGI] halmcp sets no bound: a call outlasting the server's timeout is served",
               (r.status, r.sc), (200, {"done": True}))
     section("section 6: the server's timeout under the WSGI handler", wsgi_timeout)
 
@@ -1748,7 +1748,7 @@ def parent():
         # Found by the review of that change (after 0.5.2): `who is not None and ...` gives
         # None for an anonymous caller, and every such evaluation was logged
         # as an error. None is a quiet no.
-        with collected("micromcp", logging.WARNING) as logged:
+        with collected("halmcp", logging.WARNING) as logged:
             got = asyncio.run(db_guard(lambda who: who and True)(None))
         check("db_guard returning None: no, and nothing logged", (got, logged), (False, []))
 
@@ -1760,7 +1760,7 @@ def parent():
 
             def has_perms(self, perms):
                 return perms == ("auth.view_group",)
-        from micromcp.django.auth import UserPrincipal
+        from halmcp.django.auth import UserPrincipal
         g = permission_required("auth.view_group")
         check("permission_required asks has_perms (a user with no ahas_perms)",
               asyncio.run(g(UserPrincipal(SyncOnlyUser()))), True)
@@ -1775,7 +1775,7 @@ def parent():
                   asyncio.run(g(UserPrincipal(user))), False)
         # Found by the same review (after 0.5.2): the docs say any non-bool denies; an int
         # (a .count()) was untested.
-        with collected("micromcp", logging.WARNING):
+        with collected("halmcp", logging.WARNING):
             got = raised(lambda: asyncio.run(db_guard(lambda who: 1)(None)))
         check("db_guard returning an int (a .count()): raises, so denies", kind(got), "TypeError")
         # And closing a returned coroutine (never awaited) was untested.
@@ -1785,18 +1785,18 @@ def parent():
         async def never():
             return True
         with warnings.catch_warnings(record=True) as warned, \
-                collected("micromcp", logging.WARNING):
+                collected("halmcp", logging.WARNING):
             warnings.simplefilter("always")
             raised(lambda: asyncio.run(db_guard(lambda who: never())(None)))
             gc.collect()
         check("db_guard returning a coroutine closes it: no 'never awaited' warning",
               [str(w.message) for w in warned if issubclass(w.category, RuntimeWarning)], [])
         # And the lazy-object depth limit was untested.
-        from micromcp.django.views import _concrete
+        from halmcp.django.views import _concrete
         # Found by review after 0.5.2: with no AUTHENTICATE, a request.user
         # already read (django-otp's lazy object around AuthenticationMiddleware's)
         # gave a lazy object as the caller's user.
-        from micromcp.django.views import _request_user
+        from halmcp.django.views import _request_user
 
         class Req:
             pass
@@ -1956,14 +1956,14 @@ def parent():
     section("section 9: tasks", tasks)
 
     def checks():
-        want = ["micromcp.W002"] if HAVE_TASKS else []
-        msgs = micromcp_checks()
+        want = ["halmcp.W002"] if HAVE_TASKS else []
+        msgs = halmcp_checks()
         check("checks: only W002 (a jobs tool on the immediate backend)", check_ids(msgs), want)
-        deploy = micromcp_checks(deploy=True)
-        check("checks --deploy: W001 too", check_ids(deploy), sorted(["micromcp.W001", *want]))
+        deploy = halmcp_checks(deploy=True)
+        check("checks --deploy: W001 too", check_ids(deploy), sorted(["halmcp.W001", *want]))
         if isinstance(deploy, Exception):
             return
-        w1 = [m for m in deploy if m.id == "micromcp.W001"]
+        w1 = [m for m in deploy if m.id == "halmcp.W001"]
         if w1:
             m = w1[0]
             unguarded = [("ident_sync",), ("ident_async",), ("orm_count",), ("orm_aget",),
@@ -1978,7 +1978,7 @@ def parent():
             check("W001 names no guarded entry",
                   [n for n in ("g_login", "g_staff", "g_super", "g_perm", "member_prompt",
                                "mmtest://staff-only") if n in t], [])
-        w2 = [m for m in msgs if m.id == "micromcp.W002"] if not isinstance(msgs, Exception) \
+        w2 = [m for m in msgs if m.id == "halmcp.W002"] if not isinstance(msgs, Exception) \
             else []
         if HAVE_TASKS and w2:
             t = text_of(w2[0])
@@ -1995,10 +1995,10 @@ def parent():
 # Child cases
 # ═════════════════════════════════════════════════════════════════════════════
 def case_defaults():
-    import micromcp.django as app
-    check("MICROMCP absent: MCP name is ROOT_URLCONF's first component", app.mcp.name,
+    import halmcp.django as app
+    check("HALMCP absent: MCP name is ROOT_URLCONF's first component", app.mcp.name,
           "mmtestsite")
-    check("PATH default: the endpoint is /mcp", reverse("micromcp:endpoint"), "/mcp")
+    check("PATH default: the endpoint is /mcp", reverse("halmcp:endpoint"), "/mcp")
     check("get_server() is built with path='/mcp'", app.get_server().path, "/mcp")
     if HAVE_TASKS:
         check("JOBS default: wait is 20.0", app.jobs.wait, 20.0)
@@ -2007,25 +2007,25 @@ def case_defaults():
         info = ((r.result or {}).get("_meta") or {}).get(META_SERVER) or {}
         check(f"[{k}] LOGIN_REQUIRED default false: anonymous is served",
               (r.status, info.get("name")), (200, "mmtestsite"))
-    check("no check fires on an empty registry", check_ids(micromcp_checks()), [])
-    check("  nor with --deploy (nothing is unguarded)", check_ids(micromcp_checks(True)), [])
+    check("no check fires on an empty registry", check_ids(halmcp_checks()), [])
+    check("  nor with --deploy (nothing is unguarded)", check_ids(halmcp_checks(True)), [])
 
 
 def case_own_route():
-    import micromcp.django as app
+    import halmcp.django as app
     from django.urls import NoReverseMatch
     app.mcp.tool(ident_sync)
     for k in KINDS:
         r = call(Caller(k), "ident_sync", path="/api/mine")
         check(f"[{k}] the app's view routed by the project itself serves the endpoint",
               (r.status, (r.sc or {}).get("who", "missing")), (200, None))
-    check("without the include there is no micromcp:endpoint",
-          isinstance(raised(lambda: reverse("micromcp:endpoint")), NoReverseMatch), True)
+    check("without the include there is no halmcp:endpoint",
+          isinstance(raised(lambda: reverse("halmcp:endpoint")), NoReverseMatch), True)
     check("  and the server is built with no path=", app.get_server().path, None)
 
 
 def case_small_body():
-    import micromcp.django as app
+    import halmcp.django as app
     app.mcp.tool(open_prompt, name="small")
     pad = {"name": "small", "arguments": {}, "pad": "x" * 10000}
     hdrs, raw = envelope("tools/call", pad)
@@ -2044,13 +2044,13 @@ def case_small_body():
 
 
 def case_login():
-    from micromcp.django import get_server
-    import micromcp.django as app
+    from halmcp.django import get_server
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
     ep = "/tools/mcp"
-    check("PATH honored: reverse('micromcp:endpoint')", reverse("micromcp:endpoint"), ep)
+    check("PATH honored: reverse('halmcp:endpoint')", reverse("halmcp:endpoint"), ep)
     check("  and get_server()'s path=", get_server().path, ep)
 
     def deny(headers):
@@ -2088,18 +2088,18 @@ def case_login():
               (r.status, r.body), (200, RM))
         r = rpc(anon, "tools/list", path="/mcp")
         check(f"[{k}] nothing at the default path when PATH is set", r.status, 404)
-    check("E004 silent: AuthenticationMiddleware is installed", check_ids(micromcp_checks()), [])
+    check("E004 silent: AuthenticationMiddleware is installed", check_ids(halmcp_checks()), [])
     check("W001 silent with --deploy: LOGIN_REQUIRED is true",
-          check_ids(micromcp_checks(deploy=True)), [])
+          check_ids(halmcp_checks(deploy=True)), [])
 
 
 def case_auth_path():
-    import micromcp.django as app
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
     check("E004 silent: AUTHENTICATE is set (no AuthenticationMiddleware)",
-          check_ids(micromcp_checks()), [])
+          check_ids(halmcp_checks()), [])
     for k in KINDS:
         c = Caller(k)
         r = call(c, "ident_sync", headers={"X-Test-User": "staff"})
@@ -2117,7 +2117,7 @@ def case_auth_path():
 
 
 def case_auth_async():
-    import micromcp.django as app
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
@@ -2138,7 +2138,7 @@ def case_auth_async():
 
 
 def case_token_mw():
-    import micromcp.django as app
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
@@ -2172,7 +2172,7 @@ def case_token_mw():
 
 
 def case_lazy_mw():
-    import micromcp.django as app
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
@@ -2189,15 +2189,15 @@ def case_lazy_mw():
 
 
 def case_own_mw():
-    import micromcp.django as app
+    import halmcp.django as app
     migrate()
     U = make_users()
     app.mcp.tool(ident_sync)
     # Through 0.5.2 this was the error E004, "every request would be answered
     # 401", though the project's own middleware sets request.user.
-    msgs = micromcp_checks()
+    msgs = halmcp_checks()
     check("LOGIN_REQUIRED, no AuthenticationMiddleware, a project middleware: W003 only",
-          check_ids(msgs), ["micromcp.W003"])
+          check_ids(msgs), ["halmcp.W003"])
     if not isinstance(msgs, Exception) and msgs:
         check("  a warning naming that middleware",
               (msgs[0].level, "__main__.lazy_user_no_auth" in msgs[0].msg), (WARNING, True))
@@ -2208,7 +2208,7 @@ def case_own_mw():
 
 
 def case_atomic():
-    import micromcp.django as app
+    import halmcp.django as app
     app.mcp.tool(ident_sync)
     from django.db import connections
     check("(ATOMIC_REQUESTS on both databases)",
@@ -2223,7 +2223,7 @@ def case_atomic():
 
 
 def case_legacy():
-    import micromcp.django as app
+    import halmcp.django as app
     app.jobs.tool(app.mcp)(job_where)
     app.jobs.tool(app.mcp, required=True)(job_required)
     start_worker()
@@ -2242,7 +2242,7 @@ def case_legacy():
 
 
 def case_wait_none():
-    import micromcp.django as app
+    import halmcp.django as app
     app.jobs.tool(app.mcp)(job_where)
     start_worker()
     check("JOBS['wait'] None: jobs.wait is None", app.jobs.wait, None)
@@ -2258,7 +2258,7 @@ def case_wait_none():
 
 
 def case_wait_small():
-    import micromcp.django as app
+    import halmcp.django as app
     app.jobs.tool(app.mcp)(job_where)
     app.jobs.tool(app.mcp)(job_held)
     HOLD.add("job_held")
@@ -2292,7 +2292,7 @@ def case_wait_small():
 
 
 def case_immediate():
-    import micromcp.django as app
+    import halmcp.django as app
     app.jobs.tool(app.mcp)(job_where)
     for k in KINDS:
         sig = len(ENQUEUE_SIGNALS)
@@ -2302,8 +2302,8 @@ def case_immediate():
                   (r.status, (r.result or {}).get("resultType"), r.sc),
                   (200, "complete", {"x": 11, "worker": False}))
         check(f"[{k}]   nothing enqueued", ENQUEUE_SIGNALS[sig:], [])
-    msgs = micromcp_checks()
-    check("W002 fires", check_ids(msgs), ["micromcp.W002"])
+    msgs = halmcp_checks()
+    check("W002 fires", check_ids(msgs), ["halmcp.W002"])
     if not isinstance(msgs, Exception) and msgs:
         t = text_of(msgs[0])
         check("  naming the tool and the backend",
@@ -2312,14 +2312,14 @@ def case_immediate():
 
 
 def case_store():
-    import micromcp.django as app
-    from micromcp.django import login_required
+    import halmcp.django as app
+    from halmcp.django import login_required
     migrate()
     U = make_users()
     app.mcp.tool(local_task, task=True, guards=[login_required])
-    check("SERVER['tasks'] given: no E002", check_ids(micromcp_checks()), [])
+    check("SERVER['tasks'] given: no E002", check_ids(halmcp_checks()), [])
     check("W001 silent with --deploy when everything is guarded",
-          check_ids(micromcp_checks(deploy=True)), [])
+          check_ids(halmcp_checks(deploy=True)), [])
     # An in-process task runs on the event loop of the request that started
     # it. A real ASGI server runs one loop for every request; the ASGI caller
     # here is given one too (ServerLoop). On a loop of the request's own
@@ -2363,10 +2363,10 @@ def case_store():
 
 
 def case_e002():
-    import micromcp.django as app
+    import halmcp.django as app
     app.mcp.tool(local_task, task=True)
-    msgs = micromcp_checks()
-    check("E002: an in-process task tool and no store", check_ids(msgs), ["micromcp.E002"])
+    msgs = halmcp_checks()
+    check("E002: an in-process task tool and no store", check_ids(msgs), ["halmcp.E002"])
     e = raised(app.get_server)
     check("  get_server() raises", e is not None, True)
     if not isinstance(msgs, Exception) and msgs and e is not None:
@@ -2377,12 +2377,12 @@ def case_e002():
 
 
 def case_e003_short():
-    import micromcp.django as app
+    import halmcp.django as app
     app.jobs.tool(app.mcp)(job_where)
-    msgs = micromcp_checks()
+    msgs = halmcp_checks()
     check("E003: a jobs tool, no JOBS secret, a short SECRET_KEY: an error saying so",
           [(m.id, m.level >= ERROR, "cannot sign" in m.msg) for m in msgs]
-          if not isinstance(msgs, Exception) else msgs, [("micromcp.E003", True, True)])
+          if not isinstance(msgs, Exception) else msgs, [("halmcp.E003", True, True)])
     # Each SECRET_KEY the signer refuses, through the jobs check alone
     # (Django's own checks read these settings too). Found by the third
     # review (after 0.5.2): a key UTF-8 cannot encode made the check raise.
@@ -2390,8 +2390,8 @@ def case_e003_short():
     # raise, and an int passed (bytes(n) is n zero bytes). By the review of
     # the simplification: any object exposing 32 bytes passed, and a
     # memoryview (docs/design/hardening.md). The check asks the signer's own
-    # rule (micromcp.tasks), so it accepts exactly the keys that sign.
-    from micromcp.django import checks as app_checks
+    # rule (halmcp.tasks), so it accepts exactly the keys that sign.
+    from halmcp.django import checks as app_checks
     import array
     for label, key in (("a lone surrogate", "\udcff" * 40), ("empty", ""), ("an int", 10 ** 6),
                        ("an array of 32 bytes", array.array("i", [1] * 8)),
@@ -2399,24 +2399,24 @@ def case_e003_short():
         with override_settings(SECRET_KEY=key):
             got = app_checks.check_job_secret()
         check(f"E003: a SECRET_KEY that is {label}, not a crash",
-              [(m.id, "cannot sign" in m.msg) for m in got], [("micromcp.E003", True)])
+              [(m.id, "cannot sign" in m.msg) for m in got], [("halmcp.E003", True)])
 
 
 def case_e003_secret():
-    import micromcp.django as app
-    from micromcp.django import login_required
+    import halmcp.django as app
+    from halmcp.django import login_required
     app.jobs.tool(app.mcp, guards=[login_required])(job_where)
     check("E003 silent with JOBS['secret'] set (W002 silent on a queue backend)",
-          check_ids(micromcp_checks()), [])
+          check_ids(halmcp_checks()), [])
     check("W001 silent with --deploy when everything is guarded",
-          check_ids(micromcp_checks(deploy=True)), [])
+          check_ids(halmcp_checks(deploy=True)), [])
 
 
 def case_e003_nojobs():
-    import micromcp.django as app
+    import halmcp.django as app
     app.mcp.tool(ident_sync)
     check("E003 silent with no jobs tool; E004 silent with LOGIN_REQUIRED false",
-          check_ids(micromcp_checks()), [])
+          check_ids(halmcp_checks()), [])
     for k in KINDS:
         r = call(Caller(k), "ident_sync")
         check(f"[{k}] no AuthenticationMiddleware: the caller is anonymous",
@@ -2424,16 +2424,16 @@ def case_e003_nojobs():
 
 
 def case_e004():
-    msgs = micromcp_checks()
+    msgs = halmcp_checks()
     check("E004: LOGIN_REQUIRED, no AUTHENTICATE, no AuthenticationMiddleware, only Django's "
-          "own middleware", check_ids(msgs), ["micromcp.E004"])
+          "own middleware", check_ids(msgs), ["halmcp.E004"])
     if not isinstance(msgs, Exception) and msgs:
         check("  an error", msgs[0].level >= ERROR, True)
     # Found by the third review (after 0.5.2): a MIDDLEWARE entry that is not
     # a str (AttributeError) escaped the check; it is an entry it could not
     # examine: W003. A module that raises SystemExit on import is not caught
     # (a simplification after 0.5.2): Django's own import of it exits the same way.
-    from micromcp.django import checks as app_checks
+    from halmcp.django import checks as app_checks
     with override_settings(MIDDLEWARE=[*MW_NOAUTH, "mmtest_exit_mw.Middleware"]):
         got = None
         try:
@@ -2455,7 +2455,7 @@ def case_e004():
         check(f"{label} in MIDDLEWARE: W003 naming it as not examined, not a crash",
               [(m.id, named in m.msg, "could not be examined" in m.msg) for m in got]
               if isinstance(got, list) else f"raised {type(got).__name__}",
-              [("micromcp.W003", True, True)])
+              [("halmcp.W003", True, True)])
 
     # Found by the fourth review (after 0.5.2): settings of unexpected types
     # made checks raise. ROOT_URLCONF is read for the default MCP name.
@@ -2467,7 +2467,7 @@ def case_e004():
         got = app_checks.check_login_possible()
     check("a check that raises anyway: one E005 naming the check and the exception class",
           [(m.id, "check_login_possible" in m.msg, "RuntimeError" in m.msg) for m in got],
-          [("micromcp.E005", True, True)])
+          [("halmcp.E005", True, True)])
     with override_settings(ROOT_URLCONF=5):
         got = raised(app_checks.check_settings) or app_checks.check_settings()
     check("ROOT_URLCONF not a str: the settings check runs (no AttributeError)", got, [])
@@ -2476,29 +2476,29 @@ def case_e004():
 def case_e004_subclass():
     # Through 0.5.2 only the exact dotted path counted.
     check("E004 silent: a subclass of AuthenticationMiddleware is in MIDDLEWARE",
-          check_ids(micromcp_checks()), [])
+          check_ids(halmcp_checks()), [])
 
 
 def case_bad_conf():
-    import micromcp.django as app
+    import halmcp.django as app
     _value, ids, word = BAD_CONF[CHILD]
-    msgs = micromcp_checks()
+    msgs = halmcp_checks()
     got = check_ids(msgs)
     errs = [] if isinstance(msgs, Exception) else [m for m in msgs if m.level >= ERROR]
-    check(f"MICROMCP = {_value!r}: an error check, {' or '.join(sorted(ids))}",
+    check(f"HALMCP = {_value!r}: an error check, {' or '.join(sorted(ids))}",
           isinstance(got, list) and len(errs) == 1 and errs[0].id in ids, True)
     if not isinstance(got, list) or len(got) != 1:
         print(f"        checks: {got!r}")
     e = raised(app.get_server)
-    check("  reading the setting raises ImproperlyConfigured" if ids == {"micromcp.E001"}
+    check("  reading the setting raises ImproperlyConfigured" if ids == {"halmcp.E001"}
           else "  get_server() refuses it",
-          kind(e) if ids == {"micromcp.E001"} else e is not None,
-          "ImproperlyConfigured" if ids == {"micromcp.E001"} else True)
+          kind(e) if ids == {"halmcp.E001"} else e is not None,
+          "ImproperlyConfigured" if ids == {"halmcp.E001"} else True)
     if errs and e is not None:
         if word:
             check(f"  the message names {word}", (word in errs[0].msg, word in str(e)),
                   (True, True))
-        if errs[0].id == "micromcp.E001" and isinstance(e, ImproperlyConfigured):
+        if errs[0].id == "halmcp.E001" and isinstance(e, ImproperlyConfigured):
             check("  the check's message is the exception's", errs[0].msg, str(e))
 
 

@@ -6,7 +6,7 @@ import sys
 import time
 
 import store_conformance
-from micromcp import TASK_STATUSES, MemoryTaskStore
+from halmcp import TASK_STATUSES, MemoryTaskStore
 
 RUNNING = ("working", "input_required")
 

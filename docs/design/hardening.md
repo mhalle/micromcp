@@ -10,7 +10,7 @@ Each item names where the behavior lives, what a reviewer observed, and the
 smallest fix proposed. "Observed" means a reviewer ran a probe; line numbers
 are as of `a1fd805` and will drift.
 
-## OAuth: `micromcp.contrib.oauth`
+## OAuth: `halmcp.contrib.oauth`
 
 1. **Introspection mode answers 503 under a flood of junk tokens.**
    Invalid and inactive answers are never cached, each junk token costs one
@@ -113,7 +113,7 @@ replaces the toolkit's middleware and backend. What it does not cover:
    request; `keepalive` of the wrong type gives a 500 on every streamed call;
    `keepalive=0` gives an endless stream of keepalive frames; `max_body=-1`
    makes every request a 413. The core constructor does not validate these,
-   so `micromcp.E002` cannot report them. Fix: type and range checks in the
+   so `halmcp.E002` cannot report them. Fix: type and range checks in the
    server constructor.
 2. **`timeout` above `threading.TIMEOUT_MAX`** (about 9.2e9) passes
    validation and then every WSGI request raises `OverflowError`. Same gap in
@@ -125,7 +125,7 @@ replaces the toolkit's middleware and backend. What it does not cover:
    a queued job's `get_user` fails for such users. Fix: serialize with the
    field's `value_to_string`, or document that composite keys are
    unsupported.
-5. **`micromcp.E003` accepted a `memoryview` secret** that the runtime
+5. **`halmcp.E003` accepted a `memoryview` secret** that the runtime
    refuses. Fixed after 0.5.2: E003 asks the signer's own rule.
 6. **A streamed handler that nobody reads is never cancelled.** If the
    response body is never iterated, the handler parks on its queue forever.

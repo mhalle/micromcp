@@ -1,4 +1,4 @@
-"""Hypermedia MCP Apps with micromcp: htmx over tool calls, with and without Django.
+"""Hypermedia MCP Apps with halmcp: htmx over tool calls, with and without Django.
 
 A `Widget` is a static page the host renders in a sandboxed iframe, and
 `@widget.tool(mcp)` attaches it to the tool that shows it. Inside the page,
@@ -41,7 +41,7 @@ SWAP = {"hx_target": "#app", "hx_swap": "innerMorph"}   # component keywords: hx
 def todo_widget(title: str, load: dict, route: str | None = None):
     """The same page for both servers; `load` is the htmx attribute that fetches the list."""
     from fastcore.xml import H1, Div, Em, Main, Small
-    from micromcp.apps import Widget
+    from halmcp.apps import Widget
     return Widget("todos", title=title, styles=CSS, scripts=[HTMX], route=route, border=True,
                   body=Main(H1(title),
                             Div(Em("connecting…"), id="app", hx_trigger="mcp:ready", **load, **SWAP),
@@ -54,7 +54,7 @@ class Todos:
     def __init__(self):
         self.lock = threading.Lock()
         self.items = [{"id": 1, "text": "Try htmx inside an MCP App", "done": True},
-                      {"id": 2, "text": "Put Django behind micromcp", "done": False}]
+                      {"id": 2, "text": "Put Django behind halmcp", "done": False}]
         self.next = 3
 
     def add(self, text):
@@ -83,11 +83,11 @@ class Todos:
                 "data": {"items": [{"text": t["text"], "done": t["done"]} for t in self.items]}}
 
 
-# --- plain micromcp: app-only tools render the fragments ------------------------------
+# --- plain halmcp: app-only tools render the fragments ------------------------------
 
 def plain_mcp():
-    from micromcp import MCP
-    from micromcp.apps import fragment, tool_url
+    from halmcp import MCP
+    from halmcp.apps import fragment, tool_url
 
     mcp, todos = MCP("hm-plain", "0.1.0"), Todos()
 
@@ -134,7 +134,7 @@ def plain_mcp():
     return mcp
 
 
-# --- Django behind micromcp: views and templates render the fragments ------------------
+# --- Django behind halmcp: views and templates render the fragments ------------------
 
 TEMPLATES = {"todos.html": """<ul>{% for t in todos %}
 <li class="{% if t.done %}done{% endif %}"><button type="button" hx-post="{% url 'todo-toggle' t.id %}"
@@ -166,8 +166,8 @@ def django_asgi():
     from django.shortcuts import redirect, render
     from django.urls import path
     from django.views.decorators.http import require_POST
-    from micromcp import MCP, ASGIServer, django_async_view
-    from micromcp.apps.django import django_routes, set_mcp_context
+    from halmcp import MCP, ASGIServer, django_async_view
+    from halmcp.apps.django import django_routes, set_mcp_context
 
     mcp, todos = MCP("hm-django", "0.1.0"), Todos()
     route = django_routes(mcp, prefixes=["/django/ui/"], host="localhost")
@@ -217,8 +217,8 @@ def build(devhost: bool = False):
     import sys
     sys.path.insert(0, str(HERE))
     import toolkit_lab
-    from micromcp import MCP, ASGIServer
-    from micromcp.apps import DEVHOST_HTML
+    from halmcp import MCP, ASGIServer
+    from halmcp.apps import DEVHOST_HTML
     TEMPLATES.update(toolkit_lab.LAB_TEMPLATES)
     plain = ASGIServer(plain_mcp(), path="/mcp", allowed_origins=ORIGINS)
     dj = django_asgi()
@@ -270,7 +270,7 @@ if modal is not None:
              .add_local_dir(HERE.parent / "src", "/root/src")
              .add_local_dir(HERE / "vendor", "/root/vendor")
              .add_local_file(HERE / "toolkit_lab.py", "/root/toolkit_lab.py"))
-    app = modal.App("micromcp-hypermedia")
+    app = modal.App("halmcp-hypermedia")
 
     @app.function(image=image, max_containers=1, timeout=600)
     @modal.concurrent(max_inputs=50)

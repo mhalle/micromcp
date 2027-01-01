@@ -4,7 +4,7 @@ the official mcp client in both of its modes.
 """
 import asyncio, io, json, socket, threading, time
 import httpx
-from micromcp import (MCP, Server, ASGIServer, Context, Error, Unauthorized, PROTOCOL, META_VER,
+from halmcp import (MCP, Server, ASGIServer, Context, Error, Unauthorized, PROTOCOL, META_VER,
                       META_CAPS, META_CLIENT, META_LOG, LEGACY_VERSIONS, WELL_KNOWN)
 from _helpers import free_port
 

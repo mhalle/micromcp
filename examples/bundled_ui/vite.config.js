@@ -7,7 +7,7 @@ export default defineConfig({
     cssCodeSplit: false,
     assetsInlineLimit: 100_000_000,   // the logo becomes a data: URL
     rollupOptions: {
-      input: "src/main.js",           // no index.html: micromcp writes the page
+      input: "src/main.js",           // no index.html: halmcp writes the page
       output: {
         codeSplitting: false,
         entryFileNames: "widget.js",

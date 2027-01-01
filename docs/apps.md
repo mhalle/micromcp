@@ -1,7 +1,7 @@
-# micromcp.apps
+# halmcp.apps
 
-MCP Apps widgets for [micromcp](../README.md) servers, in the experimental
-`micromcp.apps` subpackage. A widget is a static
+MCP Apps widgets for [halmcp](../README.md) servers, in the experimental
+`halmcp.apps` subpackage. A widget is a static
 HTML page the host renders in a sandboxed iframe next to the conversation;
 the host proxies its tool calls to your server. This subpackage builds those
 pages and the server side they talk to:
@@ -15,9 +15,9 @@ pages and the server side they talk to:
 - `Channel`: WebSocket-style messaging between open widgets and server code
 - a development MCP Apps host (`DEVHOST_HTML`)
 
-It ships in the micromcp wheel but stays apart from the core: `import
-micromcp` does not load it, its names are not in `micromcp.__all__`, it uses
-only micromcp's public API (`MCP.tool(meta=, visibility=)`, `MCP.resource`,
+It ships in the halmcp wheel but stays apart from the core: `import
+halmcp` does not load it, its names are not in `halmcp.__all__`, it uses
+only halmcp's public API (`MCP.tool(meta=, visibility=)`, `MCP.resource`,
 `result`; a test enforces this), and it is not part of the single-file
 bundle. Like the core it needs nothing outside the standard library; Django
 is optional. It is **experimental**: it follows the MCP Apps extension
@@ -30,8 +30,8 @@ Declare a widget once and register the tools that show it through it:
 
 ```python
 from pathlib import Path
-from micromcp import MCP
-from micromcp.apps import Widget, fragment
+from halmcp import MCP
+from halmcp.apps import Widget, fragment
 
 mcp = MCP("todos")
 board = Widget("todos", title="Todos", scripts=[Path("htmx.min.js")], body="""
@@ -73,7 +73,7 @@ protocol-relative `//host/...`, or plain `http://`) is refused rather than
 inlined as source. Every widget needs either `body=` or `html=`; assets
 alone are refused.
 
-`csp=` declares the origins micromcp cannot infer, as a dict of the MCP Apps
+`csp=` declares the origins halmcp cannot infer, as a dict of the MCP Apps
 buckets, each a list of plain origins:
 
 ```python
@@ -88,7 +88,7 @@ The keys are `connectDomains`, `resourceDomains`, `frameDomains`, and
 bare host, or credentials is refused — declare a tile server or an API by its
 origin (`https://tile.openstreetmap.org`), never by the URL template your
 code builds from it. A complete `html=` page needs this:
-micromcp declares origins for the https URLs you hand to `scripts=`,
+halmcp declares origins for the https URLs you hand to `scripts=`,
 `modules=`, `styles=`, and `imports=`, but it does not go looking through a
 page you built yourself, so anything that page loads from a CDN must be
 declared here or the host blocks it. Claude enforces the
@@ -129,7 +129,7 @@ user-written data can go into an element's text or an attribute's value:
 
 ```python
 from fastcore.xml import Button, Div, Li, Span, Ul
-from micromcp.apps import tool_url
+from halmcp.apps import tool_url
 
 def render(todos):
     return Div(Ul(*[Li(Button("done", hx_post=tool_url("todo_toggle", id=t.id), hx_target="#app"),
@@ -159,15 +159,15 @@ yourself (`html.escape`). Scripts and styles belong in `scripts=` and
 A widget is one HTML document with no origin of its own, so the host cannot
 fetch anything it refers to by a relative URL: a bundler's split chunks,
 hashed asset files, and `public/` files all fail silently in the frame. Give
-micromcp either one script and one stylesheet, or one complete page, with
+halmcp either one script and one stylesheet, or one complete page, with
 everything else inlined (or loaded from an https URL). Any bundler can do
 that; it needs one output file per kind, assets as data URLs, and names
 without hashes.
 
-**One module and one stylesheet; micromcp writes the page.** The page then
+**One module and one stylesheet; halmcp writes the page.** The page then
 carries the bridge, so the app calls `mcp.callTool(...)`,
-`mcp.setContext(...)`, and `mcp.channel(...)`. Install micromcp as the server
-needs it (`pip install micromcp`, or from git until the first release), and
+`mcp.setContext(...)`, and `mcp.channel(...)`. Install halmcp as the server
+needs it (`pip install halmcp`, or from git until the first release), and
 the bundler as the app needs it — `npm init -y && npm i -D vite` — then, with
 Vite (checked with 8.3):
 
@@ -181,7 +181,7 @@ export default defineConfig({
     cssCodeSplit: false,              // one stylesheet, once there is more than one entry
     assetsInlineLimit: 100_000_000,   // images become data: URLs — but see fonts, below
     rollupOptions: {
-      input: "src/main.ts",           // no index.html: micromcp writes the page
+      input: "src/main.ts",           // no index.html: halmcp writes the page
       output: {
         codeSplitting: false,         // one file (Vite 8+ also spells it rolldownOptions)
         entryFileNames: "widget.js",
@@ -207,10 +207,10 @@ shows it in the dev host, are in "The dev host" below, and
 
 Two things about that config are worth knowing. `assetFileNames:
 "widget.[ext]"` gives stable names to pass, but it also strips the content
-hash micromcp's leftover-file warning looks for, so check `dist/` yourself:
+hash halmcp's leftover-file warning looks for, so check `dist/` yourself:
 anything besides `widget.js` and `widget.css` was left behind. And the inline
 limit inlines fonts as well as images, which a host's `font-src` then refuses
-— keep web fonts on a declared https origin, and micromcp warns if one ends
+— keep web fonts on a declared https origin, and halmcp warns if one ends
 up inlined. A misspelled `codeSplitting` is ignored silently and the chunks
 come back, so if a refusal names `./assets/...`, check that key first.
 
@@ -246,7 +246,7 @@ self-contained `dist/index.html`, images imported from scripts included, to
 pass as `html=` with `bridge=True`, since a Bun build brings no MCP Apps
 client. `--compile` is what makes it one file; without it Bun emits split,
 content-hashed files and a stub `index.html` of relative references, which
-micromcp refuses. `--target=browser` is not optional either: without it
+halmcp refuses. `--target=browser` is not optional either: without it
 `--compile` means Bun's standalone-executable build, and it fails with
 `cannot use --compile with --outdir`.
 
@@ -268,7 +268,7 @@ loader inlines them. (Bun's CLI has no `--loader` flag — esbuild's
 `loader: {".png": "dataurl"}` through `Bun.build()` makes such an import an
 empty string and rewrites a CSS `url()` to an absolute filesystem path, so
 leave the loader alone.) Do not add `--asset-naming "[name].[ext]"` either:
-it strips the content hash that micromcp's leftover-file warning looks for,
+it strips the content hash that halmcp's leftover-file warning looks for,
 which is the clearest signal that an asset was left behind. Pass
 `--production` in either shape, or React ships its development build (1.1 MB
 rather than 215 KB).
@@ -291,7 +291,7 @@ page gets it with `bridge=True`.
 For TypeScript, `BRIDGE_TYPES` declares `window.mcp`:
 
 ```sh
-python -c "from micromcp.apps import BRIDGE_TYPES; print(BRIDGE_TYPES)" > src/mcp-bridge.d.ts
+python -c "from halmcp.apps import BRIDGE_TYPES; print(BRIDGE_TYPES)" > src/mcp-bridge.d.ts
 ```
 
 It needs no import: it declares the global. Neither Vite nor Bun typechecks
@@ -307,21 +307,21 @@ to `lib` and declare the asset modules yourself. A tool result's
 verbatim: `Widget("chart", html=Path("ui/dist/index.html"))`. Such a page
 must bring its own MCP Apps client, typically
 `@modelcontextprotocol/ext-apps`; otherwise add `bridge=True` to put
-micromcp's first in its head, which is also what `route=` and `fetch=` apply
+halmcp's first in its head, which is also what `route=` and `fetch=` apply
 to. Use one bridge per page, never both, and note that `escape_scripts=` and
 the other page options belong to `body=` pages: an `html=` page is not
 rewritten.
 
-**What micromcp checks when the widget is built.** A page that loads a
+**What halmcp checks when the widget is built.** A page that loads a
 relative URL is refused, naming the URL and where it appears, because the
 host has no origin to fetch it from. The first five rows below are refusals,
 raised as a `ValueError` when the `Widget` is built; the rest are warnings on
-the `micromcp.apps` logger (Python prints them to stderr unless you configure
+the `halmcp.apps` logger (Python prints them to stderr unless you configure
 logging). Arguments are validated too, and those refusals say what they want:
 a name's character set, an https-only URL, the `csp=` buckets, `fetch=`, the
 size of a context update, and a `ui://` already taken.
 
-| micromcp sees | Result | What to do |
+| halmcp sees | Result | What to do |
 | --- | --- | --- |
 | a relative `src`/`href`/`srcset`/`background`, `url()`, `image-set()`, `@import`, import-map entry, or `srcdoc`/`<template>` content | refused | inline the asset as a data URL, or load it from an https URL |
 | a module whose static `import` names a relative path or a bare specifier (`import {clone} from "lodash-es"`) | refused | bundle the dependency in, or map it with `imports={"lodash-es": "https://esm.sh/lodash-es"}` |
@@ -333,9 +333,9 @@ size of a context update, and a `ui://` already taken.
 | an asset file next to what you passed that carries a content hash, sits in an `assets/`-style folder, or is named like a worker | warned | you left part of the build behind: pass it, or inline it |
 | a page of a few hundred KB | warned | a host fetches a widget whole, in one `resources/read` result, and caches it per connector: load big libraries from an https URL, or check what the bundler pulled in |
 | a font inlined as a `data:` URL | warned | a host's `font-src` refuses it; serve the font from a declared https origin |
-| no MCP Apps client micromcp recognises in an `html=` page | warned | pass `bridge=True`; if the page bundles a client micromcp cannot see, ignore it |
-| micromcp's own bridge already in the page, plus `bridge=True` | refused | leave `bridge=True` off |
-| micromcp's bridge beside another client it recognises | warned | keep one |
+| no MCP Apps client halmcp recognises in an `html=` page | warned | pass `bridge=True`; if the page bundles a client halmcp cannot see, ignore it |
+| halmcp's own bridge already in the page, plus `bridge=True` | refused | leave `bridge=True` off |
+| halmcp's bridge beside another client it recognises | warned | keep one |
 
 Links, hypermedia attributes (`hx-get`, `fx-action`), `<link rel="icon">`,
 and `<noscript>` content are not loads. Loads after a valid https `<base
@@ -385,7 +385,7 @@ Passing that file to `styles=` is refused, correctly: passing the file
 inlines the CSS but not the fonts beside it, and the widget has no origin to
 fetch them from. Load the CSS from its CDN as an https URL instead
 (`styles=["https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.css"]`),
-which serves its fonts too and whose origin micromcp declares for you.
+which serves its fonts too and whose origin halmcp declares for you.
 Bundling the stylesheet does inline the fonts, but as `data:` URLs, which
 that policy's `font-src` then refuses, so the CDN is the remedy that
 actually renders.
@@ -428,14 +428,14 @@ with the query, form, or JSON body as arguments. It is wired into htmx 4
 a hook (Datastar). With htmx, call
 tools with `hx-post`: htmx rewrites a GET URL to its path, dropping `tool:`.
 Any other URL goes to the widget's `route=` tool, which the page carries as
-`<meta name="mcp-route">`. micromcp warns when the host reads a widget whose
+`<meta name="mcp-route">`. halmcp warns when the host reads a widget whose
 `route=` names no tool on that server, which is the first moment it can tell; a browser error naming that meta tag means the
 widget has no `route=`, or that an `hx-get` dropped the `tool:` scheme where
 `hx-post` would have kept it. This is how existing Django views serve a
 widget:
 
 ```python
-from micromcp.apps.django import django_routes
+from halmcp.apps.django import django_routes
 
 board = Widget("todos", scripts=[Path("htmx.min.js")],
                route=django_routes(mcp, prefixes=["/app/"]),    # registers "django_http"
@@ -451,8 +451,8 @@ HTTP methods in `methods=` (GET, POST, PUT, PATCH and DELETE by default;
 others are `405`). The request carries no cookies: the MCP principal is
 `request.mcp_principal`, and CSRF is off, since the inner request carries no
 cookie or token to forge and the outer MCP request is where a forged one is
-refused. Under the `micromcp.django` app the views see the caller as
-`request.user` either way; use `micromcp.django.widget_routes`, which
+refused. Under the `halmcp.django` app the views see the caller as
+`request.user` either way; use `halmcp.django.widget_routes`, which
 registers the route on the app's `mcp`, guarded and GET-only by default (see
 [docs/django.md, "Widgets"](django.md#widgets-mcp-apps)). `fragment()` results
 from app-only tools reach only the widget in a host that honors app-only
@@ -484,7 +484,7 @@ on its next turn, and no turn is started. In the browser, `mcp.setContext(text,
 data)` does the same for client-side state (debounced), and `mcp.say(text)` or
 `<button data-mcp-say="...">` posts a message into the chat as the user,
 which does start a turn. From Django, `set_mcp_context(response, text, data)`
-(in `micromcp.apps.django`) on any response in a redirect chain has the same
+(in `halmcp.apps.django`) on any response in a redirect chain has the same
 effect.
 
 A context update carries at most 16 000 bytes (`CONTEXT_LIMIT`), counting
@@ -562,7 +562,7 @@ user — need a way in. A channel is that way in, with the WebSocket API on the
 widget's side:
 
 ```python
-from micromcp.apps import Channel
+from halmcp.apps import Channel
 
 scene = Channel(mcp, "scene")
 
@@ -661,8 +661,8 @@ import secrets
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
-from micromcp import MCP, Server
-from micromcp.apps import DEVHOST_HTML, Widget
+from halmcp import MCP, Server
+from halmcp.apps import DEVHOST_HTML, Widget
 
 PORT = 8770
 ORIGIN = f"http://127.0.0.1:{PORT}"

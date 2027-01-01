@@ -19,7 +19,7 @@ the Tasks extension (see `docs/design/tasks.md`, section 1).
 ## 1. Handler API
 
 ```python
-from micromcp import MCP, Context
+from halmcp import MCP, Context
 
 @mcp.tool(destructive=True)
 async def cleanup(folder: str, ctx: Context) -> dict:
@@ -179,7 +179,7 @@ to it. On a streaming call it is the stream's final frame.
 
 `requestState` carries the answers gathered so far, so the client need not
 resend them and the server keeps nothing between rounds. It is signed with
-`TaskTokens` (HMAC-SHA256, standard library) under salt `"micromcp.ask"`,
+`TaskTokens` (HMAC-SHA256, standard library) under salt `"halmcp.ask"`,
 with a lifetime of `ask_ttl` seconds, and bound to:
 
 - the method and its target (tool name, prompt name, or resource URI);
@@ -195,7 +195,7 @@ New server options:
 
 | Option | Meaning |
 | --- | --- |
-| `secret=None` | A `str` or `bytes` of at least 32 bytes, or a list of them for rotation (the first signs, all verify). Required for questions in ordinary calls. There is no generated default: a per-process key would fail whenever a retry reached another worker. `python -m micromcp secret` prints one to keep (`micromcp.new_secret()` in code); a one-process server can pass `new_secret()` at startup. |
+| `secret=None` | A `str` or `bytes` of at least 32 bytes, or a list of them for rotation (the first signs, all verify). Required for questions in ordinary calls. There is no generated default: a per-process key would fail whenever a retry reached another worker. `python -m halmcp secret` prints one to keep (`halmcp.new_secret()` in code); a one-process server can pass `new_secret()` at startup. |
 | `ask_ttl=600.0` | Seconds a `requestState` stays valid. |
 
 `TaskTokens` now requires secrets of at least 32 bytes (it was 16), matching
@@ -229,7 +229,7 @@ Details:
   cancel, or the timeout.
 - No `secret=` is needed: nothing leaves the process.
 
-Store changes (`src/micromcp/tasks.py`):
+Store changes (`src/halmcp/tasks.py`):
 
 - `TASK_STATUSES` gains `"input_required"`. It is not terminal.
 - `TaskRecord` gains `input_requests: dict | None = None`.

@@ -1,12 +1,30 @@
 # Changelog
 
+Releases up to 0.7.0 were published as micromcp; their entries keep that name.
+
 ## Unreleased
 
-Text goes out as UTF-8 characters, and registration refuses more things that
+**The library is now called halmcp; it was micromcp.** Text goes out as UTF-8 characters, and registration refuses more things that
 used to be published or run as if they were fine. **Incompatible:** a
 generator handler, and a default its own annotation refuses (often
 `s: str = None` written for `s: str | None = None`), now raise `TypeError` at
 registration; a lone surrogate is refused in requests and results.
+
+### Renamed: micromcp is now halmcp
+**Incompatible**, with no alias for the old name. To move a project:
+
+- Install `halmcp` and import `halmcp`; the repository is
+  `github.com/mhalle/halmcp`. Tags up to `v0.7.0` still hold the package
+  `micromcp`.
+- Django: `INSTALLED_APPS` takes `"halmcp.django"`, the URLs are
+  `halmcp.django.urls`, the setting is `HALMCP`, the URL name is
+  `halmcp:endpoint`, and system checks are `halmcp.E001` and so on (also in
+  `SILENCED_SYSTEM_CHECKS`).
+- Loggers are `halmcp`, `halmcp.apps` and `halmcp.django`.
+- Task IDs and `ctx.ask` state signed by micromcp are refused, because the
+  name is part of the signing salt: let running tasks finish before upgrading.
+- The MCP Apps bridge reads `halmcp/http` and `halmcp/context` in `_meta`. A
+  page that bundles its own copy of the bridge needs the new one.
 
 ### Core
 - **A parameter default its schema refuses is a `TypeError` at registration.**

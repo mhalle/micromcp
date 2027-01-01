@@ -19,7 +19,7 @@ their own.
   Python API directly, in the same suite.
 - A check that exists because of a bug says so in a comment, with the release
   or the cause. Those are never removed as duplicates.
-- Suites import from the root `micromcp` name only: CI also runs them against
+- Suites import from the root `halmcp` name only: CI also runs them against
   the one-file bundle, where submodules do not exist.
 
 ## Time

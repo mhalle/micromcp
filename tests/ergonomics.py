@@ -1,9 +1,9 @@
-"""Everything micromcp's decorators can express today — plus probes for the
+"""Everything halmcp's decorators can express today — plus probes for the
 things they can't, so the gaps are demonstrated rather than asserted.
 """
 import asyncio, io, json
 from typing import TypedDict
-from micromcp import MCP, Server, Principal, PROTOCOL, META_VER, META_CAPS
+from halmcp import MCP, Server, Principal, PROTOCOL, META_VER, META_CAPS
 
 
 class CrashCount(TypedDict):

@@ -1,15 +1,15 @@
-# micromcp
+# halmcp
 
 A minimum-viable MCP server for the stateless `2026-07-28` protocol revision.
 Pure standard library — no runtime dependencies, no framework. Apache-2.0.
 
 ```
-pip install micromcp            # Python 3.11+  (first release pending; until then:
-pip install "micromcp[django]"  #  pip install git+https://github.com/mhalle/micromcp)
+pip install halmcp            # Python 3.11+  (first release pending; until then:
+pip install "halmcp[django]"  #  pip install git+https://github.com/mhalle/halmcp)
 ```
 
 Prefer a single file you can vendor? `python tools/bundle.py` regenerates
-`build/micromcp.py` from the package; CI regenerates it and runs every suite
+`build/halmcp.py` from the package; CI regenerates it and runs every suite
 against it.
 
 One core, two transports:
@@ -23,7 +23,7 @@ pool, so a slow one neither serializes requests nor blocks the event loop.
 ## Quick start
 
 ```python
-from micromcp import MCP, ASGIServer
+from halmcp import MCP, ASGIServer
 
 mcp = MCP("newton-civic", "1.0.0")
 
@@ -32,7 +32,7 @@ def crash_count(street: str, since: int = 2020) -> dict:
     """Count crashes on a street since a given year."""
     return {"street": street, "count": 11}
 
-app = ASGIServer(mcp)          # uvicorn micromcp_app:app
+app = ASGIServer(mcp)          # uvicorn halmcp_app:app
 ```
 
 Type hints become JSON Schema, docstrings become tool descriptions, and a
@@ -251,7 +251,7 @@ A tool that returns anything other than JSON-able data builds its content
 blocks with `result()` and the helpers named after the spec's block types:
 
 ```python
-from micromcp import result, image_content, text_content, resource_link
+from halmcp import result, image_content, text_content, resource_link
 
 @mcp.tool
 def crash_map(street: str) -> dict:
@@ -437,11 +437,11 @@ want it advertised.
 
 A widget is a static HTML page the host renders in a sandboxed iframe next to
 the conversation. The core provides the protocol pieces below;
-`micromcp.apps`, an experimental subpackage ([docs/apps.md](docs/apps.md)),
+`halmcp.apps`, an experimental subpackage ([docs/apps.md](docs/apps.md)),
 builds on them with `Widget`, HTML fragments, hypermedia over tool calls (htmx,
 fixi, Django views), model context, links the host opens, display modes,
 WebSocket-style channels to open widgets, and a development host.
-`import micromcp` does not load it, and it is not part of the single-file
+`import halmcp` does not load it, and it is not part of the single-file
 bundle.
 
 A widget is a resource and a pointer to it:
@@ -520,7 +520,7 @@ Two annotations are filled server-side and excluded from the input schema, so
 the model never sees them and cannot supply them:
 
 ```python
-from micromcp import Principal, Context
+from halmcp import Principal, Context
 
 @mcp.tool
 def whoami(who: Principal) -> dict:
@@ -539,7 +539,7 @@ Both annotations work on tools, resources, and prompts, on plain functions,
 bound methods, callable instances, and `functools.partial`s, and through
 `Optional`, `Union`, `Annotated`, and PEP 695 `type` aliases. Detection
 survives an otherwise-unresolvable signature (PEP 563 / 649) as long as
-`micromcp.Principal` itself is importable at runtime; an annotation that merely
+`halmcp.Principal` itself is importable at runtime; an annotation that merely
 reads `Principal` but does not resolve to this class — your own ACL type under
 a `TYPE_CHECKING` import, say — or a subclass of it, is refused at registration
 rather than guessed at, because guessing either way is an auth bug.
@@ -591,7 +591,7 @@ question (the 2026-07-28 revision's *elicitation*):
 
 ```python
 import os
-from micromcp import MCP, Context, Server
+from halmcp import MCP, Context, Server
 
 @mcp.tool(destructive=True)
 async def cleanup(folder: str, ctx: Context) -> dict:
@@ -671,7 +671,7 @@ A tool with `runner=` takes no `Context`, so it cannot ask.
 
 **In an ordinary call** (`tools/call`, `prompts/get`, `resources/read`) the
 server keeps nothing between rounds: the answers gathered so far travel in
-`requestState`, signed with HMAC-SHA256 (`TaskTokens`, salt `micromcp.ask`)
+`requestState`, signed with HMAC-SHA256 (`TaskTokens`, salt `halmcp.ask`)
 and bound to the method and its target (tool or prompt name, resource URI),
 a digest of the arguments, and the caller's owner key (derived as for tasks:
 `task_owner`, or the principal's `iss` and `sub`). It is signed, not
@@ -701,12 +701,12 @@ Server(mcp,
 Make the secret once and keep it:
 
 ```
-$ python -m micromcp secret
+$ python -m halmcp secret
 GReLB35Mmqs9iQsZLwjaZTYrrjAS5yDmFUSXxCMYHNcqnfV03IVTvSDHKb6VVLFO
 ```
 
 Put it in an environment variable or a secret manager, and give every worker
-the same one (`micromcp.new_secret()` is the same generator, for code). There
+the same one (`halmcp.new_secret()` is the same generator, for code). There
 is no generated default: a secret made at startup is a different one in each
 process, and a retry that reached another worker would be refused. A server
 that is a single process can pass `secret=new_secret()` itself; questions in
@@ -842,7 +842,7 @@ by `authenticate` first, so an SDK client that falls back to the 2025
 handshake after a failed probe sees the `401` or `503`, not a version error.
 
 ```python
-from micromcp import Unauthorized
+from halmcp import Unauthorized
 
 def authenticate(headers):
     token = headers.get("authorization", "").removeprefix("Bearer ")
@@ -860,14 +860,14 @@ app = ASGIServer(mcp, authenticate=authenticate, path="/mcp",
                                     "bearer_methods_supported": ["header"]})
 ```
 
-**Tokens from an identity provider.** `micromcp.contrib.oauth` is the
+**Tokens from an identity provider.** `halmcp.contrib.oauth` is the
 resource server's side of MCP authorization for tokens that a provider such
-as Auth0, WorkOS, Keycloak, or Okta issues (`pip install "micromcp[oauth]"`,
+as Auth0, WorkOS, Keycloak, or Okta issues (`pip install "halmcp[oauth]"`,
 which adds PyJWT for the signature checks):
 
 ```python
-from micromcp import MCP, ASGIServer, Principal
-from micromcp.contrib.oauth import OAuth
+from halmcp import MCP, ASGIServer, Principal
+from halmcp.contrib.oauth import OAuth
 
 auth = OAuth(issuer="https://auth.example.com/",           # exactly as the provider writes it
              resource="https://todos.example.com/mcp",     # this server: the tokens' audience
@@ -923,7 +923,7 @@ the Tasks extension (`io.modelcontextprotocol/tasks`, ext-tasks v0.2.3), and
 it is experimental here until the extension settles.
 
 ```python
-from micromcp import ASGIServer, Context, MemoryTaskStore
+from halmcp import ASGIServer, Context, MemoryTaskStore
 
 @mcp.tool(task=True)
 async def render(scene: str, ctx: Context) -> dict:
@@ -969,7 +969,7 @@ JSON-RPC error once `failed`.
 |---|---|
 | returns | `completed`, after the same content and `outputSchema` checks as inline |
 | raises an ordinary exception | `completed`, an `isError` result with the exception text |
-| raises `micromcp.Error` | `failed`, with `{code, message, data}` |
+| raises `halmcp.Error` | `failed`, with `{code, message, data}` |
 | is cancelled (`tasks/cancel`) and unwinds | `cancelled` |
 | runs past `task_timeout` | `failed`, `-32603` "task timed out" |
 
@@ -1069,7 +1069,7 @@ does the rest (the task ID, the owner, the expiry, and the mapping to MCP
 task states). `DjangoTasks` is one; an adapter for another queue is a page.
 
 ```python
-from micromcp import JobState, QueueRunner
+from halmcp import JobState, QueueRunner
 
 class MyQueue(QueueRunner):
     def enqueue(self, tool, job, kwargs):        # -> the queue's job ID, or None: run inline
@@ -1153,24 +1153,24 @@ server's `timeout=`, so keep `wait` below it.
 `TaskResult` back, so the web process runs nothing, any worker can answer,
 and a task survives a restart.
 
-**An adapter, not a Django app.** `micromcp.contrib.django` (the views under
+**An adapter, not a Django app.** `halmcp.contrib.django` (the views under
 [Mounting](#mounting) and `DjangoTasks`) is the low-level layer: there is
 nothing to add to `INSTALLED_APPS`, and no models, settings, URL include, or
-system checks. It connects a micromcp server to Django's request handling
-and task queue, and leaves the rest as micromcp does it. The caller is
+system checks. It connects a halmcp server to Django's request handling
+and task queue, and leaves the rest as halmcp does it. The caller is
 whoever the server's `auth=` says it is: Django's `request.user`, sessions,
 and permissions are not consulted. A queued job receives the tool's JSON
 arguments and nothing about the caller. And a call can still run in the web
 process, as described below. The Django app built on it, where the caller is
 `request.user` and task tools go through the queue for every client, is
-`micromcp.django` ([docs/django.md](docs/django.md), experimental).
+`halmcp.django` ([docs/django.md](docs/django.md), experimental).
 
 ```python
 from django.tasks import task
-from micromcp import MCP, DjangoTasks
+from halmcp import MCP, DjangoTasks
 
 mcp = MCP("reports")
-jobs = DjangoTasks()                  # one per MCP; secret=None, max_age=86400.0, salt="micromcp.tasks", wait=None
+jobs = DjangoTasks()                  # one per MCP; secret=None, max_age=86400.0, salt="halmcp.tasks", wait=None
 
 @jobs.tool(mcp)                       # mcp.tool()'s options, plus required=False
 @task
@@ -1224,7 +1224,7 @@ answer, and a task survives a restart.
 
 ```python
 from celery import Celery
-from micromcp import MCP, CeleryTasks
+from halmcp import MCP, CeleryTasks
 
 app = Celery("reports", broker="redis://...", backend="redis://...")
 mcp = MCP("reports")
@@ -1274,7 +1274,7 @@ broker. If the backend cannot be read, a valid task reads as still `working`
 with "status unavailable" rather than as gone. Run inline, a failing function
 answers with its exception text, as any tool does; only a queued job's
 failure is reduced to the class name. Install with the `celery` extra;
-importing `micromcp` never imports Celery.
+importing `halmcp` never imports Celery.
 
 ## Mounting
 
@@ -1287,15 +1287,15 @@ combined = DispatcherMiddleware(flask_app, {"/mcp": Server(mcp)})
 from starlette.routing import Mount
 routes = [Mount("/mcp", app=ASGIServer(mcp))]
 
-# Django (low-level adapters in micromcp.contrib.django, also re-exported from
-# micromcp; not a Django app: nothing goes in INSTALLED_APPS, and the caller
+# Django (low-level adapters in halmcp.contrib.django, also re-exported from
+# halmcp; not a Django app: nothing goes in INSTALLED_APPS, and the caller
 # comes from the server's auth=, not from request.user)
-from micromcp.contrib.django import django_view, django_async_view
+from halmcp.contrib.django import django_view, django_async_view
 urlpatterns = [path("mcp", django_async_view(ASGIServer(mcp)))]
 ```
 
-The Django app `micromcp.django` (experimental) does the same with
-`INSTALLED_APPS`, one setting, and `include("micromcp.django.urls")`, the
+The Django app `halmcp.django` (experimental) does the same with
+`INSTALLED_APPS`, one setting, and `include("halmcp.django.urls")`, the
 caller taken from `request.user`: see [docs/django.md](docs/django.md).
 
 **For adapter authors.** An adapter that has already identified the caller
@@ -1337,9 +1337,9 @@ answers, headers, and CORS are its own. The one guard that still applies is
 the fallback is called. Set it whenever there is a fallback. The endpoint is
 also shielded from DNS rebinding by its Origin check, but a rebinding page's
 plain GET carries no Origin, so without `allowed_hosts` it can read whatever
-the fallback serves; a server built that way logs a warning. The Server Card and the RFC 9728 document stay micromcp's.
+the fallback serves; a server built that way logs a warning. The Server Card and the RFC 9728 document stay halmcp's.
 On `ASGIServer`, WebSocket connections to other paths go to the fallback too
-(one to the endpoint is still refused), and the lifespan stays micromcp's: the
+(one to the endpoint is still refused), and the lifespan stays halmcp's: the
 fallback gets no startup or shutdown events. A WSGI app given to `ASGIServer`,
 or an ASGI app given to `Server`, is refused at construction.
 
@@ -1351,9 +1351,9 @@ returns plain JSON.
 
 ## Constants
 
-The names above are the everyday API (and `micromcp.__all__`). Protocol
+The names above are the everyday API (and `halmcp.__all__`). Protocol
 constants and the defaults behind the constructor's tunables are importable
-from `micromcp` too, for tests, proxies, and clients that speak the wire
+from `halmcp` too, for tests, proxies, and clients that speak the wire
 format:
 
 | Group | Names |
@@ -1369,7 +1369,7 @@ format:
 
 The tunables are defaults only: change them per server with the constructor
 arguments shown under Auth, not by assigning to the module. `log` is the
-`"micromcp"` logger (`logging.getLogger("micromcp")` is the same object).
+`"halmcp"` logger (`logging.getLogger("halmcp")` is the same object).
 
 ## Scope
 
@@ -1499,18 +1499,18 @@ pytest -m live         # Celery and Django queue workers as real processes (--gr
 
 `tests/official/`, `tests/clients/`, and `tests/live/` each have a README: what
 the suite proves, what it needs, how to bump a pinned version, and, for the
-conformance suite, the baseline of scenarios micromcp fails by design. Asked
+conformance suite, the baseline of scenarios halmcp fails by design. Asked
 for by marker, a suite with a missing prerequisite fails instead of skipping.
 
 The suites under `tests/` are self-contained scripts that print `PASS`/`FAIL`
-lines and can be run directly (`cd tests && python test_micromcp.py`);
+lines and can be run directly (`cd tests && python test_halmcp.py`);
 [tests/README.md](tests/README.md) says how they are written, one suite per
 feature, and how they handle time;
 `test_scripts.py` is the pytest entry point that runs each in its own process
 on ephemeral ports. Ports and servers are never shared between suites.
 
 ```
-test_micromcp.py    29 unit assertions, stdlib only
+test_halmcp.py    29 unit assertions, stdlib only
 conform.py          12 checks against the strict mcp-types wire schema
 test_identity.py    83 checks: identity fields, icons, the Server Card on both transports
 test_guards.py      38 checks: async guards, hidden streaming tools, path=, shadowing, bad arguments

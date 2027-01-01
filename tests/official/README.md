@@ -2,11 +2,11 @@
 
 This runs the official conformance suite,
 [modelcontextprotocol/conformance](https://github.com/modelcontextprotocol/conformance),
-against micromcp on both ASGI (uvicorn) and WSGI (waitress), and checks the
+against halmcp on both ASGI (uvicorn) and WSGI (waitress), and checks the
 result against a baseline of the failures we expect.
 
 - `server.py` is the fixture server: the tools, resources, prompts, and skill
-  the scenarios call by name, written with micromcp's public API.
+  the scenarios call by name, written with halmcp's public API.
 - `run.py` fetches the suite with `npx`, starts the server on a free port,
   runs every server scenario, prints a table, and compares it with the
   baseline.
@@ -24,16 +24,16 @@ seconds; both transports run at once.
     .venv/bin/python tests/official/run.py tools-list caching   # some scenarios
     .venv/bin/python tests/official/run.py --output /tmp/conf   # keep the suite's results
 
-`pytest -m official` runs the same thing, with `MICROMCP_REQUIRE=1` unless
+`pytest -m official` runs the same thing, with `HALMCP_REQUIRE=1` unless
 the environment sets it otherwise; a plain `pytest` leaves it out. CI runs it
 on every push (the `conformance` job).
 
 It exits 0 when the run matches the baseline and 1 when it does not. Without
 `node`/`npx`, the server packages, or the network for the first fetch, it
-prints `SKIP` and exits 0, unless `MICROMCP_REQUIRE=1` is set (CI sets it), in
+prints `SKIP` and exits 0, unless `HALMCP_REQUIRE=1` is set (CI sets it), in
 which case a missing prerequisite fails the run.
 
-Core scenarios run at `--spec-version 2026-07-28`, the version micromcp
+Core scenarios run at `--spec-version 2026-07-28`, the version halmcp
 serves. Extension scenarios (`tasks-*`, `sep-2640-*`, listed as
 `[extension]`) run without one: the harness chooses their wire itself.
 
@@ -70,7 +70,7 @@ Each entry in `expected_failures.json` is a scenario that fails by design:
 | field | meaning |
 |---|---|
 | `transports` | where it fails: `asgi`, `wsgi`, or both |
-| `reason` | one line: why micromcp does not pass it |
+| `reason` | one line: why halmcp does not pass it |
 | `documented` | where that decision is written down; an entry needs one |
 | `checks` | the exact check IDs that fail; any other failing check is a regression |
 
@@ -82,7 +82,7 @@ Today's entries:
 - `completion-complete`: `completion/complete` is out of scope (README,
   Scope).
 - `http-custom-header-server-validation`: the scenario needs a tool
-  publishing the optional `x-mcp-header` annotation, which micromcp refuses
+  publishing the optional `x-mcp-header` annotation, which halmcp refuses
   at registration, so every check reports "not testable".
 - `tools-call-with-progress`, WSGI only: WSGI sends no notifications (README,
   Injected parameters).

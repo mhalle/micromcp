@@ -1,4 +1,4 @@
-"""micromcp.django, the Django app, against real processes, with a real OAuth
+"""halmcp.django, the Django app, against real processes, with a real OAuth
 login: the project in django_app_site/ (the app, django-oauth-toolkit as its
 authorization server, Django's login page, django-tasks-db as the queue)
 served twice, by gunicorn (Django's WSGI application, 2 workers) and by
@@ -19,14 +19,14 @@ that polls and for one that cannot; a small JOBS["wait"] answers "still
 running"; a garbage, revoked, or refreshed-away token is 401, and the SDK
 refreshes or signs in again; progress streams under uvicorn and arrives
 buffered under gunicorn; a cross-origin POST with a session cookie is 403.
-Once: `manage.py check` and `check --deploy` report no micromcp problem, a
+Once: `manage.py check` and `check --deploy` report no halmcp problem, a
 broken setting stops the site, and what refuses Client ID Metadata Documents
 over plain http or on a loopback address.
 
 Run: python tests/live/django_app.py [--keep]
 Needs Django 6.0 or later, django-tasks-db, django-oauth-toolkit 3.4 or
 later, mcp 2.3 or later, gunicorn, uvicorn, httpx, and cryptography; skips
-without them (MICROMCP_REQUIRE=1 makes that a failure). Takes about 30
+without them (HALMCP_REQUIRE=1 makes that a failure). Takes about 30
 seconds.
 Verified with Python 3.13, Django 6.1.3, django-oauth-toolkit 3.4.1
 (oauthlib 4.0.1), mcp 2.3.0, django-tasks-db 0.13.0, gunicorn 27.0.1,
@@ -188,7 +188,7 @@ class Signin:
         self.storage = storage
         self._back = None
         metadata = OAuthClientMetadata(
-            redirect_uris=[CALLBACK], client_name=f"micromcp live suite ({how})",
+            redirect_uris=[CALLBACK], client_name=f"halmcp live suite ({how})",
             grant_types=GRANTS, response_types=["code"], token_endpoint_auth_method="none")
         self.provider = OAuthClientProvider(
             server_url=f"{base}/mcp", client_metadata=metadata, storage=storage,
@@ -277,7 +277,7 @@ def make_tls(directory):
     now = datetime.datetime.now(datetime.timezone.utc)
     life = (now - datetime.timedelta(minutes=5), now + datetime.timedelta(days=1))
     ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "micromcp live suite CA")])
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "halmcp live suite CA")])
     usage = dict(content_commitment=False, key_encipherment=False, data_encipherment=False,
                  key_agreement=False, encipher_only=False, decipher_only=False)
     ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
@@ -326,7 +326,7 @@ class MetadataDocument:
         # value" at sign-in), and the site's fetcher narrows the list
         # (django_app_site/mcpsite/cimd.py).
         doc = json.dumps({
-            "client_id": self.url, "client_name": "micromcp live suite (CIMD)",
+            "client_id": self.url, "client_name": "halmcp live suite (CIMD)",
             "redirect_uris": [CALLBACK],
             "grant_types": [*GRANTS, "urn:ietf:params:oauth:grant-type:jwt-bearer"],
             "response_types": ["code"], "token_endpoint_auth_method": "none"}).encode()
@@ -661,13 +661,13 @@ def checks(live):
           (code, out.strip().splitlines()[-1:]), (0, ["System check identified no issues (0 silenced)."]))
     code, out = command(live, "check-deploy", ["check", "--deploy"], env)
     ids = sorted(set(re.findall(r"\(([\w.]+\.[EW]\d{3})\)", out)))
-    check("manage.py check --deploy: no micromcp message", [i for i in ids if i.startswith("micromcp.")], [])
+    check("manage.py check --deploy: no halmcp message", [i for i in ids if i.startswith("halmcp.")], [])
     print(f"        (it reports {', '.join(ids) or 'nothing'})")
     check("  among them oauth2_provider.W008 (http redirect URIs, which loopback clients use), and "
           "no error", ("oauth2_provider.W008" in ids, [i for i in ids if ".E" in i]), (True, []))
     code, out = command(live, "check-broken", ["check"], {**env, "SITE_JOBS_WAIT": "-1"})
     check("a broken setting (SITE_JOBS_WAIT=-1): the command fails, naming the setting",
-          (code != 0, "micromcp.E001" in out or "ImproperlyConfigured: settings.MICROMCP['JOBS']: "
+          (code != 0, "halmcp.E001" in out or "ImproperlyConfigured: settings.HALMCP['JOBS']: "
            "wait must be None or a finite number" in out), (True, True))
     code, out = command(live, "insecure-transport", ["shell", "-v", "0", "-c", (
         "import os\n"

@@ -18,7 +18,7 @@ import time
 from typing import TypedDict
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context, Error,
+from halmcp import (MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer, Context, Error,
                       MemoryTaskStore, Principal, Server, TaskRecord, TaskRunner)
 
 OK = FAIL = 0
@@ -53,9 +53,9 @@ class Capture(logging.Handler):
 
 
 CAPTURE = Capture()
-logging.getLogger("micromcp").addHandler(CAPTURE)
-logging.getLogger("micromcp").setLevel(logging.DEBUG)
-logging.getLogger("micromcp").propagate = False
+logging.getLogger("halmcp").addHandler(CAPTURE)
+logging.getLogger("halmcp").setLevel(logging.DEBUG)
+logging.getLogger("halmcp").propagate = False
 
 
 def logged(since, text, level=logging.ERROR):
@@ -366,14 +366,14 @@ def suite(kind, make):
           st[2], {"day": "2026-01-02", "who": None})
     check(T + "start got no owner (no authenticate=)", st[3], None)
     check(T + "start ran off the loop, on the request pool",
-          st[4].startswith("micromcp-worker"), True)
+          st[4].startswith("halmcp-worker"), True)
     tid = h["taskId"]
 
     print(f"{T}tasks/get routes to the runner")
     g = result(get(c, tid))
     check(T + "working, queued", (g.get("status"), g.get("statusMessage")), ("working", "queued"))
     check(T + "GetTaskResult (working) fits the schema", valid("GetTaskResult", g), [])
-    check(T + "get ran off the loop", r1.gets()[-1][2].startswith("micromcp-worker"), True)
+    check(T + "get ran off the loop", r1.gets()[-1][2].startswith("halmcp-worker"), True)
     r1.finish(app, tid, {"day": "str", "n": 1, "who": None})
     g = result(get(c, tid))
     check(T + "completed, with the runner's result inlined",

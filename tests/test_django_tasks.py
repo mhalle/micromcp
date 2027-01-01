@@ -16,7 +16,7 @@ The sections follow the design: the options and registration (12.3's code and
 `tool()`), the call table, the status table, the signed task ID with its expiry and
 owner binding, cancel and update, an unreadable backend, the connection hooks, the
 differences from in-process tasks (12.4), `secret=` and SECRET_KEY_FALLBACKS (13.4),
-and that importing micromcp does not import Django. A section that raises counts as
+and that importing halmcp does not import Django. A section that raises counts as
 one FAIL named after it, and the rest still run.
 
 Skips (exit 0) when Django is missing or older than 6.0 (no `django.tasks` before it).
@@ -51,7 +51,7 @@ from django.tasks.signals import task_enqueued
 from django.utils import timezone
 
 # Root names only: the suite also runs against the one-file bundle.
-from micromcp import (MAX_URI, MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer,
+from halmcp import (MAX_URI, MCP, META_CAPS, META_VER, PROTOCOL, TASKS_EXT, ASGIServer,
                       Context, DjangoTasks, MemoryTaskStore, Principal, QueueRunner, Server,
                       TaskRunner, TaskTokens, django_view)
 
@@ -84,7 +84,7 @@ EXT = {"extensions": {TASKS_EXT: {}}}
 INVALID_PARAMS, HEADER_MISMATCH, MISSING_CAPABILITY = -32602, -32020, -32021
 LEGACY = "2025-11-25"
 AUTO = object()
-DEFAULT_SALT = "micromcp.tasks"       # design 12.3: DjangoTasks() defaults
+DEFAULT_SALT = "halmcp.tasks"       # design 12.3: DjangoTasks() defaults
 DEFAULT_MAX_AGE = 86400.0
 MARKER = "zq-secret-" + uuid.uuid4().hex      # only ever inside an exception message
 UNKNOWN = "C" * 43                    # a random-looking ID nobody issued
@@ -125,7 +125,7 @@ def check_schema(label, defname, obj):
 
 
 # ── the queue backend and the worker ─────────────────────────────────────────
-# Django's task_backends handler keeps one backend instance per thread, and micromcp
+# Django's task_backends handler keeps one backend instance per thread, and halmcp
 # calls the runner on its own pool threads, so the queue lives at module level, where
 # every instance (and the "worker") sees it.
 QUEUE: dict = {}          # result id -> TaskResult
@@ -657,7 +657,7 @@ def section(title, kinds=("wsgi", "asgi")):
     return deco
 
 
-# The test's own parts, with plain Django and no micromcp ─────────────────────
+# The test's own parts, with plain Django and no halmcp ─────────────────────
 @section("harness: queue backend, worker steps, signing, schema", kinds=("-",))
 def s_harness(kind):
     backend = task_backends["default"]
@@ -846,7 +846,7 @@ def s_calls(kind):
         h = r.result or {}
         check("declared client: 200", r.status, 200)
         check("start: close_old_connections() before and after, on a pool thread",
-              (len(CLOSES), all(t.startswith("micromcp-worker") for t in CLOSES)), (2, True))
+              (len(CLOSES), all(t.startswith("halmcp-worker") for t in CLOSES)), (2, True))
         check_schema("the handle", "CreateTaskResult", h)
         check("... resultType task", h.get("resultType"), "task")
         check("... status working", h.get("status"), "working")
@@ -922,7 +922,7 @@ def s_calls(kind):
         check("... nothing enqueued on any backend", ENQUEUED[n:], [])
         check("... the function ran once", len(calls_of("imm_task")) - m, 1)
 
-        # Inline, the tool is an ordinary micromcp tool: an exception's text is the
+        # Inline, the tool is an ordinary halmcp tool: an exception's text is the
         # isError result, as for every inline call (design 5.3). The class-only rule
         # is for failures read back from Django.
         r = tool(drv, "fail_task", {"n": 1}, ext=False)
@@ -1519,18 +1519,18 @@ def s_view(kind):
 
 
 # 12.3, Django is imported lazily ─────────────────────────────────────────────
-@section("import isolation: importing micromcp does not import Django", kinds=("-",))
+@section("import isolation: importing halmcp does not import Django", kinds=("-",))
 def s_isolation(kind):
     def probe(code):
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            timeout=60, cwd=str(HERE.parent))
         return (p.stdout.strip().splitlines() or [p.stderr.strip()[-300:]])[-1]
-    check("import micromcp leaves django out of sys.modules",
-          probe("import micromcp, sys; print('django' in sys.modules)"), "False")
+    check("import halmcp leaves django out of sys.modules",
+          probe("import halmcp, sys; print('django' in sys.modules)"), "False")
     # ASSUMPTION (design 12.3, "Django is imported lazily"): naming the class
     # does not import Django either; only using it does.
-    check("from micromcp import DjangoTasks leaves it out too",
-          probe("import sys\nfrom micromcp import DjangoTasks\nprint('django' in sys.modules)"),
+    check("from halmcp import DjangoTasks leaves it out too",
+          probe("import sys\nfrom halmcp import DjangoTasks\nprint('django' in sys.modules)"),
           "False")
 
 

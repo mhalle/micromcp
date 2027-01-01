@@ -1,4 +1,4 @@
-# Tasks for micromcp: design draft
+# Tasks for halmcp: design draft
 
 Status: implemented, 2026-11-30, except the SQLite store of sections 7 and 10,
 which was not built. This is the design record, kept as it was written and
@@ -8,7 +8,7 @@ section 13). `README.md` is the user documentation.
 
 Target: the Tasks extension `io.modelcontextprotocol/tasks`, as specified in
 [ext-tasks](https://github.com/modelcontextprotocol/ext-tasks) v0.2.3
-(`specification/2026-07-28/tasks.md`, schema v2), on top of micromcp 0.3.1.
+(`specification/2026-07-28/tasks.md`, schema v2), on top of halmcp 0.3.1.
 
 ## 1. What the extension asks of a server
 
@@ -45,7 +45,7 @@ Out of scope:
   the README excludes. A task never enters that status. (Superseded: tasks
   ask through `input_required` since `docs/design/ask.md`.)
 - `notifications/tasks`. The spec makes them optional; polling is enough, and
-  micromcp sends no other subscription notifications either.
+  halmcp sends no other subscription notifications either.
 - Resuming a task after its process dies. A handler is ordinary Python, not a
   replayable job; the task is reported as failed instead (section 7).
 - Tasks for 2025-era clients. The 2025-11-25 experimental tasks were a
@@ -57,7 +57,7 @@ Out of scope:
 ### 3.1 Declaring a task tool
 
 ```python
-from micromcp import MCP, Context
+from halmcp import MCP, Context
 
 mcp = MCP("render-farm")
 
@@ -163,7 +163,7 @@ Details:
   client accepts SSE.
 - `respond()` today adds `resultType: "complete"`, `ttlMs: 0`, and
   `cacheScope: "private"` to every result
-  ([core.py:1417](../../src/micromcp/core.py)). On task shapes `ttlMs` means the
+  ([core.py:1417](../../src/halmcp/core.py)). On task shapes `ttlMs` means the
   task's lifetime, not a cache hint, so task results must set `resultType` and
   `ttlMs` themselves and skip the cache defaults. A task that inherited
   `ttlMs: 0` would read as already expired.
@@ -175,7 +175,7 @@ Details:
 | --- | --- | --- |
 | returns | `completed` | the `CallToolResult`, after the same content and `outputSchema` checks as inline |
 | raises an ordinary exception | `completed` | an `isError` result with the exception text, as inline today |
-| raises `micromcp.Error` | `failed` | `error: {code, message, data}` |
+| raises `halmcp.Error` | `failed` | `error: {code, message, data}` |
 | is cancelled and unwinds | `cancelled` | none |
 | runs past `task_timeout` | `failed` | `-32603`, "task timed out" |
 
@@ -196,7 +196,7 @@ Two consequences worth documenting for users:
 
 - `params.taskId` must be a string. On a modern request the `Mcp-Name` header
   must equal it; this extends the binding block at
-  [core.py:915](../../src/micromcp/core.py) with `tasks/*` and the field
+  [core.py:915](../../src/halmcp/core.py) with `tasks/*` and the field
   `taskId`.
 - The client must have declared the extension on this request, else `-32021`.
 - Unknown, expired, or someone else's task: `-32602` "Task not found". The
@@ -274,7 +274,7 @@ draft (open question 4).
 A small interface, synchronous, called through the aux pool unless the store
 says it never blocks. The caller always passes the time in, so a store never
 reads the clock. The full contract is in the docstrings of
-`src/micromcp/tasks.py`:
+`src/halmcp/tasks.py`:
 
 ```python
 class TaskStore(Protocol):
@@ -297,11 +297,11 @@ error as JSON.
 **`MemoryTaskStore`** (first version): a dict under a lock. One process only.
 If the process restarts, its tasks are gone and `tasks/get` answers "not
 found". Clients route `tasks/*` by `Mcp-Name`, so a load balancer can pin a
-task to its process, but micromcp cannot arrange that itself. When the store
+task to its process, but halmcp cannot arrange that itself. When the store
 is used in a forked child (`_Fork.gen > 0`, which usually means several
 workers), it logs one warning that points at the SQLite store.
 
-**`SqliteTaskStore`** (second step): stdlib `sqlite3`, WAL mode, so micromcp
+**`SqliteTaskStore`** (second step): stdlib `sqlite3`, WAL mode, so halmcp
 stays dependency-free. Any worker on the host can answer `tasks/get`.
 
 - The creating process still runs the handler. Its runner writes a heartbeat
@@ -321,7 +321,7 @@ user-written Redis or Postgres store can be checked the same way.
 
 | File | Change |
 | --- | --- |
-| `src/micromcp/tasks.py` (new) | `TaskStore`, `TaskRecord`, `MemoryTaskStore`, later `SqliteTaskStore`, the runner |
+| `src/halmcp/tasks.py` (new) | `TaskStore`, `TaskRecord`, `MemoryTaskStore`, later `SqliteTaskStore`, the runner |
 | `core.py` | `tasks/*` dispatch, `Mcp-Name` binding, capability, `-32021`, `wants_stream`, task-shaped results, shared `tools/call` tail, `close()` |
 | `registry.py` | `task=` on `tool()`, stored as `_task` on the entry |
 | `markers.py` | `Context` task mode, `task_id`, `set_status` |
@@ -329,7 +329,7 @@ user-written Redis or Postgres store can be checked the same way.
 | `tests/test_tasks.py`, `tests/store_conformance.py` (new) | see section 9 |
 | `README.md`, `CHANGELOG.md` | scope section, a Tasks section |
 
-Unlike `micromcp.apps`, this cannot sit behind the public API: it needs new
+Unlike `halmcp.apps`, this cannot sit behind the public API: it needs new
 methods in dispatch and a different result wrapper. It ships in the core
 package, documented as experimental until the extension settles.
 
@@ -386,7 +386,7 @@ beyond this draft:
   `-32021` whether or not this server serves tasks.
 
 **Interop, 2026-11-30.** The official client, `@modelcontextprotocol/ext-tasks`
-0.2.3 (with `@modelcontextprotocol/client` 2.4.0), was run against micromcp
+0.2.3 (with `@modelcontextprotocol/client` 2.4.0), was run against halmcp
 under uvicorn and waitress: 62 of 62 checks. The client chose every request
 body and parsed every response with its own V2 schemas; the test supplied
 only the HTTP hop. Covered: a task to completion with status messages, a tool
@@ -431,7 +431,7 @@ mcp.tool(fn, task=True, runner=some_runner)      # runner=None: this process, as
 ```
 
 ```python
-class TaskRunner(Protocol):                       # in micromcp/tasks.py
+class TaskRunner(Protocol):                       # in halmcp/tasks.py
     def start(self, core, tool: str, kwargs: dict, owner: str | None, now: float) -> TaskRecord | None: ...
     def get(self, core, task_id: str, now: float) -> TaskRecord | None: ...
     def cancel(self, core, rec: TaskRecord, now: float) -> None: ...
@@ -500,10 +500,10 @@ The core does not trust a runner:
 
 ```python
 from django.tasks import task
-from micromcp import MCP, DjangoTasks
+from halmcp import MCP, DjangoTasks
 
 mcp = MCP("reports")
-jobs = DjangoTasks()                 # one per MCP; max_age=86400.0, salt="micromcp.tasks"
+jobs = DjangoTasks()                 # one per MCP; max_age=86400.0, salt="halmcp.tasks"
 
 @jobs.tool(mcp)                      # takes mcp.tool()'s options, plus required=False
 @task
@@ -532,7 +532,7 @@ different tasks under one tool name on the same `DjangoTasks` is refused.
 | `FAILED` | `completed`; `result` is `core.tool_error("<tool> failed: <ExceptionClass>")`, the class name only (last component of `exception_class_path`); the traceback never leaves the server |
 | no such result, or it belongs to another task | not found |
 
-**The task ID is a signed token**, so there is no micromcp store:
+**The task ID is a signed token**, so there is no halmcp store:
 `django.core.signing.dumps({"r": result_id, "o": owner, "t": tool, "c": created}, salt=..., compress=True)`.
 `get` verifies it with `signing.loads(..., max_age=max_age)`; a bad or expired
 signature, a tool this `DjangoTasks` does not hold, or a missing result all
@@ -558,13 +558,13 @@ One `DjangoTasks` serves one MCP (a second is refused), since a token names
 its tool by name.
 
 Django's database connections are per thread, and these calls run on
-micromcp's pool threads, outside Django's request cycle. Each of `start` and
+halmcp's pool threads, outside Django's request cycle. Each of `start` and
 `get` therefore calls `django.db.close_old_connections()` before and after
 its work.
 
 Django is imported lazily, as in the rest of `contrib/django.py`: importing
-`micromcp` must not import Django. `DjangoTasks` is importable from the root
-`micromcp` package (the one-file bundle has no submodules).
+`halmcp` must not import Django. `DjangoTasks` is importable from the root
+`halmcp` package (the one-file bundle has no submodules).
 
 ### 12.4 Limits, and where this differs from in-process tasks
 
@@ -617,7 +617,7 @@ The layers, from the protocol down:
 ### 13.2 `TaskTokens`
 
 ```python
-tokens = TaskTokens(secret, salt="micromcp.tasks", max_age=86400.0)
+tokens = TaskTokens(secret, salt="halmcp.tasks", max_age=86400.0)
 token = tokens.issue({"j": "job-1", "o": owner, "t": "build_report"}, now)
 tokens.read(token, now)          # -> (payload, issued) or None
 ```
@@ -643,7 +643,7 @@ on the server's pool threads:
 
 ```python
 class QueueRunner:
-    def __init__(self, *, secret=None, salt="micromcp.tasks", max_age=86400.0,
+    def __init__(self, *, secret=None, salt="halmcp.tasks", max_age=86400.0,
                  wait=None): ...
 
     # hooks
@@ -729,7 +729,7 @@ when first needed.
 
 ```python
 from celery import Celery
-from micromcp import MCP, CeleryTasks
+from halmcp import MCP, CeleryTasks
 
 app = Celery("reports", broker="redis://...", backend="redis://...")
 mcp = MCP("reports")
@@ -741,8 +741,8 @@ def build_report(account: int, fmt: str = "pdf") -> dict:
     ...
 ```
 
-In `src/micromcp/contrib/celery.py`, importing Celery only inside methods;
-`CeleryTasks` is importable from the root `micromcp` with or without Celery
+In `src/halmcp/contrib/celery.py`, importing Celery only inside methods;
+`CeleryTasks` is importable from the root `halmcp` with or without Celery
 installed. `secret` is required (Celery has no secret of its own).
 
 - `tool(...)`: above `@app.task`; registers `task.__wrapped__`, the plain
@@ -860,11 +860,11 @@ Not verified: Redis or RabbitMQ as the Celery broker, the prefork pool,
     as before.
   - **The forked-worker warning stays** for a `MemoryTaskStore` that was
     passed in.
-- **Queues come from adapters (2026-11-30).** micromcp owns the protocol and
+- **Queues come from adapters (2026-11-30).** halmcp owns the protocol and
   the runner contract and ships the in-process runner; durable execution is
   delegated to queue adapters (`DjangoTasks`, `CeleryTasks`) on a generic
   `QueueRunner`. The phase 2 SQLite store in sections 7 and 10 is not planned:
-  it would be micromcp building part of a queue itself.
+  it would be halmcp building part of a queue itself.
 
 ## 15. Open questions
 
@@ -904,14 +904,14 @@ Not verified: Redis or RabbitMQ as the Celery broker, the prefork pool,
   `InputRequiredResult`), progress through a dependency, an embedded worker
   plus extra workers from a CLI, auth-scoped task keys, and an optional
   encryption key for the caller snapshot it stores for workers.
-- **Same shape as micromcp:** `task=True`, the optional and required modes,
+- **Same shape as halmcp:** `task=True`, the optional and required modes,
   inline answers for clients without the extension, tools only, polling only.
 - **Different:** FastMCP has one engine and needs Redis beyond one process;
-  micromcp has a dependency-free in-process runner and adapters for the queue
+  halmcp has a dependency-free in-process runner and adapters for the queue
   a site already runs. FastMCP requires explicit enablement so nobody ends up
-  on the in-memory backend by accident; micromcp defaults to memory with a
+  on the in-memory backend by accident; halmcp defaults to memory with a
   warning. FastMCP supports mid-task input and refuses sync functions;
-  micromcp is the reverse on both.
+  halmcp is the reverse on both.
 - **Both were then used (2026-11-30).** The official conformance suite
   (`modelcontextprotocol/conformance` 0.2.0-alpha.12): every `tasks-*`
   scenario this design covers passes on ASGI and WSGI (lifecycle, capability

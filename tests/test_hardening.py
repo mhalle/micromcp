@@ -7,7 +7,7 @@ gunicorn where it was not.   needs: uvicorn, httpx, waitress, gunicorn, mcp
 import asyncio, contextlib, dataclasses, datetime, enum, io, json, os, signal, socket, subprocess
 import concurrent.futures, queue, sys, threading, time, types, typing
 import httpx
-from micromcp import (MCP, Server, ASGIServer, Context, Principal,
+from halmcp import (MCP, Server, ASGIServer, Context, Principal,
                       PROTOCOL, META_VER, META_CAPS, META_LOG)
 from _helpers import free_port
 
@@ -140,7 +140,7 @@ def secret_prompt(topic: str) -> str:
 _FUTURE_SRC = '''
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from micromcp import Principal, Context
+from halmcp import Principal, Context
 if TYPE_CHECKING:
     from nowhere import Row
 def audit(street: str, who: Principal, rows: list[Row] = None) -> dict:
@@ -161,7 +161,7 @@ def auth(headers):
 wsgi_app = Server(mcp, allowed_origins={"https://ok.example"}, authenticate=auth)
 asgi_app = ASGIServer(mcp, allowed_origins={"https://ok.example"}, authenticate=auth)
 
-if os.environ.get("MICROMCP_WARMUP"):      # C6: import-time request before fork
+if os.environ.get("HALMCP_WARMUP"):      # C6: import-time request before fork
     _raw = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
                        "params": {"_meta": {META_VER: PROTOCOL, META_CAPS: {}}}}).encode()
     wsgi_app({"REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(_raw)),
@@ -457,7 +457,7 @@ def main():
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0)); gport = sk.getsockname()[1]
     check("gunicorn port is free beforehand", wait(gport, timeout=0.3), False)
-    env = {**os.environ, "MICROMCP_WARMUP": "1"}
+    env = {**os.environ, "HALMCP_WARMUP": "1"}
     p = subprocess.Popen([sys.executable, "-m", "gunicorn", "--preload", "-b", f"127.0.0.1:{gport}", "-w", "2",
                           "--timeout", "10", "--log-level", "error", "test_hardening:wsgi_app"],
                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -487,13 +487,13 @@ def main():
 # ═══════════════════════════════════════════════════════════════════════════
 # Medium findings (M1-M15) from the same review.
 # ═══════════════════════════════════════════════════════════════════════════
-import micromcp
+import halmcp
 
 def medium():
     global OK, FAIL
     print("\n— M2 serverInfo travels in _meta on every result —")
     s, r = rpc("tools/list")
-    check("_meta serverInfo on tools/list", r["result"]["_meta"][micromcp.META_SERVER],
+    check("_meta serverInfo on tools/list", r["result"]["_meta"][halmcp.META_SERVER],
           {"name": "hardening", "version": "0.1.0"})
     s, r = rpc("server/discover")
     check("discover has no top-level serverInfo", "serverInfo" in r["result"], False)
@@ -595,12 +595,12 @@ def medium():
     check("longest literal prefix wins", m2.match_resource("x://item/1")[0]["name"], "longer")
     for bad in ("+12", " 12 ", "1_2", "١٢"):
         try:
-            micromcp._coerce(bad, int); got = "accepted"
+            halmcp._coerce(bad, int); got = "accepted"
         except ValueError:
             got = "ValueError"
         check(f"int coercion rejects {bad!r}", got, "ValueError")
     try:
-        micromcp._coerce("banana", bool); got = "accepted"
+        halmcp._coerce("banana", bool); got = "accepted"
     except ValueError:
         got = "ValueError"
     check("bool coercion rejects 'banana'", got, "ValueError")
@@ -672,9 +672,9 @@ def medium():
     check("Any -> {}", sch["anything"], {"default": None})
     check("Args section stripped from description", m3.tools["typed"]["description"],
           "Do a thing.\n\nReturns:\n    Nothing useful.")
-    check("tuple length enforced", micromcp._check([1, "x", 3], sch["pair"], "pair"), "pair allows at most 2 items")
-    check("uniqueItems enforced", micromcp._check(["a", "a"], sch["tags"], "tags"), "tags must not contain duplicates")
-    check("dict values enforced", micromcp._check({"k": "v"}, sch["counts"], "counts"), "counts.k must be integer")
+    check("tuple length enforced", halmcp._check([1, "x", 3], sch["pair"], "pair"), "pair allows at most 2 items")
+    check("uniqueItems enforced", halmcp._check(["a", "a"], sch["tags"], "tags"), "tags must not contain duplicates")
+    check("dict values enforced", halmcp._check({"k": "v"}, sch["counts"], "counts"), "counts.k must be integer")
 
     @m3.prompt
     def review(street: str, year: int = 2025, who: Principal = None) -> str:
@@ -743,7 +743,7 @@ def medium():
         django.setup()
     from django.urls import path
     from django.test import AsyncClient
-    from micromcp import django_async_view
+    from halmcp import django_async_view
     global urlpatterns
     urlpatterns = [path("mcp", django_async_view(asgi_app))]
 
@@ -889,9 +889,9 @@ def round2():
     check("Mcp-Method is compared verbatim (no base64)",
           err(read(s2, "data:text/plain,hi", "data:text/plain,hi", {"HTTP_MCP_METHOD": "=?base64?cmVzb3VyY2VzL3JlYWQ=?="})),
           (400, -32020))
-    check("non-canonical base64 sentinel -> None", micromcp._decode_hdr("=?base64?cm1=?="), None)
-    check("empty sentinel is not a sentinel", micromcp._decode_hdr("=?base64?="), "=?base64?=")
-    check("canonical sentinel decodes", micromcp._decode_hdr("=?base64?aGk=?="), "hi")
+    check("non-canonical base64 sentinel -> None", halmcp._decode_hdr("=?base64?cm1=?="), None)
+    check("empty sentinel is not a sentinel", halmcp._decode_hdr("=?base64?="), "=?base64?=")
+    check("canonical sentinel decodes", halmcp._decode_hdr("=?base64?aGk=?="), "hi")
 
     print("— E7 notifications still pass transport checks —")
     raw = json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}).encode(); bx = {}
@@ -937,29 +937,29 @@ def round2():
         Args:
             a: the real one
         """
-    check("Returns: kept when it follows Args: directly", micromcp._parse_doc(inspect.getdoc(f1)),
+    check("Returns: kept when it follows Args: directly", halmcp._parse_doc(inspect.getdoc(f1)),
           ("Do a thing.\n\nReturns:\n    dict: the answer", {"a": "the first"}))
-    check("NumPy types are not shipped as descriptions", micromcp._parse_doc(inspect.getdoc(f4))[1],
+    check("NumPy types are not shipped as descriptions", halmcp._parse_doc(inspect.getdoc(f4))[1],
           {"a": "The first one.", "b": "The second one."})
-    check("NumPy Returns kept", "Returns" in micromcp._parse_doc(inspect.getdoc(f4))[0], True)
-    check("indented Args: inside an example is left alone", micromcp._parse_doc(inspect.getdoc(g)),
+    check("NumPy Returns kept", "Returns" in halmcp._parse_doc(inspect.getdoc(f4))[0], True)
+    check("indented Args: inside an example is left alone", halmcp._parse_doc(inspect.getdoc(g)),
           ("Example.\n\nUsage::\n\n    Args:\n        a: inside a code block, leave alone", {"a": "the real one"}))
 
     print("— E12/E13 strictness —")
-    check("True does not satisfy Literal[1,2,3]", micromcp._check(True, {"enum": [1, 2, 3]}), "value must be one of [1, 2, 3]")
+    check("True does not satisfy Literal[1,2,3]", halmcp._check(True, {"enum": [1, 2, 3]}), "value must be one of [1, 2, 3]")
     # JSON Schema compares numbers by value: 1.0 is the integer 1 (both SDKs
     # accept it too). A boolean is still never a number.
-    check("1.0 satisfies Literal[1], as JSON Schema says", micromcp._check(1.0, {"enum": [1]}), None)
-    check("1.5 does not", micromcp._check(1.5, {"enum": [1]}), "value must be one of [1]")
-    check("True does not satisfy const 1", micromcp._check(True, {"const": 1}), "value must be 1")
-    check("1 does not satisfy const True", micromcp._check(1, {"const": True}), "value must be True")
+    check("1.0 satisfies Literal[1], as JSON Schema says", halmcp._check(1.0, {"enum": [1]}), None)
+    check("1.5 does not", halmcp._check(1.5, {"enum": [1]}), "value must be one of [1]")
+    check("True does not satisfy const 1", halmcp._check(True, {"const": 1}), "value must be 1")
+    check("1 does not satisfy const True", halmcp._check(1, {"const": True}), "value must be True")
     for bad in ("nan", "inf", "1e400", "1_0", "١٢", " 3.5 "):
         try:
-            micromcp._coerce(bad, float); got = "accepted"
+            halmcp._coerce(bad, float); got = "accepted"
         except ValueError:
             got = "ValueError"
         check(f"float coercion rejects {bad!r}", got, "ValueError")
-    check("float coercion accepts 3.5e2", micromcp._coerce("3.5e2", float), 350.0)
+    check("float coercion accepts 3.5e2", halmcp._coerce("3.5e2", float), 350.0)
 
     print("— E14/E15/E16/F7 transport details —")
     pathed = Server(mcp, path="/mcp")
@@ -973,7 +973,7 @@ def round2():
     bx = {}
     b"".join(wsgi_app({"REQUEST_METHOD": "OPTIONS", "wsgi.input": io.BytesIO(b""), "HTTP_ORIGIN": "https://ok.example",
                        "HTTP_ACCESS_CONTROL_REQUEST_HEADERS": "cookie, x-admin"}, lambda st, h: bx.update(s=st, h=dict(h))))
-    check("preflight does not echo requested headers", bx["h"]["Access-Control-Allow-Headers"], micromcp.CORS_HEADERS)
+    check("preflight does not echo requested headers", bx["h"]["Access-Control-Allow-Headers"], halmcp.CORS_HEADERS)
     bx = {}
     b"".join(wsgi_app({"REQUEST_METHOD": "OPTIONS", "wsgi.input": io.BytesIO(b""), "HTTP_ORIGIN": "https://evil.example"},
                       lambda st, h: bx.update(s=st, h=dict(h))))
@@ -1118,7 +1118,7 @@ def round2():
     seen = []
     class Capture(logging.Handler):
         def emit(self, record): seen.append(record.getMessage())
-    micromcp.log.addHandler(Capture())
+    halmcp.log.addHandler(Capture())
     flag = {}
     stuck = MCP("stuck")
     @stuck.tool
@@ -1159,7 +1159,7 @@ from __future__ import annotations
 import typing as t
 from typing import TYPE_CHECKING, Annotated, Union
 if TYPE_CHECKING:
-    from micromcp import Principal, Context
+    from halmcp import Principal, Context
 def c_alias(role: str, who: t.Optional[Principal]) -> dict: return {"who": who}
 def d_union(role: str, who: Union[Principal, None] = None) -> dict: return {"who": who}
 def e_annot(role: str, who: Annotated[Principal, "inject"]) -> dict: return {"who": who}
@@ -1191,7 +1191,7 @@ def round3():
         except TypeError:
             got = "TypeError"
         check(f"{fn.__name__}: TYPE_CHECKING-only wrapped marker -> TypeError", got, "TypeError")
-    src2 = "import typing as t\nfrom typing import Annotated\nfrom micromcp import Principal\n" \
+    src2 = "import typing as t\nfrom typing import Annotated\nfrom halmcp import Principal\n" \
            "def e2(role: str, who: Annotated[Principal, 'x'], r: 'Row' = None) -> dict: return {'who': who}\n"
     mod2 = types.ModuleType("tc3b"); sys.modules["tc3b"] = mod2
     exec(compile("from __future__ import annotations\n" + src2, "<tc3b>", "exec"), mod2.__dict__)
@@ -1241,7 +1241,7 @@ def round3():
     def out() -> Top: return {"inner": {"deep": {"z": "NOT-AN-INT"}}}  # type: ignore
     check("outputSchema $defs hoisted to root", "$defs" in m.tools["out"]["outputSchema"] and '"$defs":' not in json.dumps(m.tools["out"]["outputSchema"]["properties"]), True)
     check("nested garbage caught by outputSchema", call(s3, "out", {})[1]["result"].get("isError"), True)
-    check("unresolvable $ref is a problem", micromcp._check({}, {"$ref": "#/definitions/X"}) is None, False)
+    check("unresolvable $ref is a problem", halmcp._check({}, {"$ref": "#/definitions/X"}) is None, False)
 
     print("— G5 constructor/validator text stays server-side —")
     class Secretive(pydantic.BaseModel):
@@ -1321,7 +1321,7 @@ def round3():
             note that b is special
             b: bravo
         """
-    check("prose line inside Args attaches to the parameter above", micromcp._parse_doc(inspect.getdoc(prose)),
+    check("prose line inside Args attaches to the parameter above", halmcp._parse_doc(inspect.getdoc(prose)),
           ("Do.", {"a": "alpha note that b is special", "b": "bravo"}))
 
     print("— H1/H2/H5 pools: auth lane, 503 when full, daemon threads, fork-aware —")
@@ -1350,7 +1350,7 @@ def round3():
             check("pool recovers once the blockers return", r.status_code, 200)
         srv.should_exit = True
     asyncio.run(pools())
-    check("pool threads are daemons", all(t.daemon for t in threading.enumerate() if t.name.startswith("micromcp-")), True)
+    check("pool threads are daemons", all(t.daemon for t in threading.enumerate() if t.name.startswith("halmcp-")), True)
     # A forked pool is checked in pool_slot (forked while busy, which this
     # check, forked while idle, did not catch).
 
@@ -1377,7 +1377,7 @@ def round3():
     fr = asyncio.run(budget())
     check("stream budget ends the call with an in-band error", (len(fr) < 1000, fr[-1].get("result", {}).get("isError")), (True, True))
     check("timeout=0 means no cap", Server(bm, timeout=0).timeout, None)
-    lp = micromcp._Loop()
+    lp = halmcp._Loop()
     lp.run(asyncio.sleep(0))
     lp._loop.call_soon_threadsafe(lp._loop.stop); time.sleep(0.2)
     check("a stopped loop is rebuilt", lp.run(asyncio.sleep(0), 2), None)
@@ -1394,7 +1394,7 @@ import logging as _logging
 
 def apps():
     global OK, FAIL
-    from micromcp import embedded_resource, result, Result, META_SERVER, MCP_APP_MIME
+    from halmcp import embedded_resource, result, Result, META_SERVER, MCP_APP_MIME
     try:
         from mcp_types import _v2026_07_28 as V
         STRICT = {"tools/call": V.CallToolResult, "resources/read": V.ReadResourceResult,
@@ -1407,7 +1407,7 @@ def apps():
     seen = []
     class Capture(_logging.Handler):
         def emit(self, record): seen.append(record.getMessage())
-    micromcp.log.addHandler(Capture())
+    halmcp.log.addHandler(Capture())
     ma = MCP("ui-demo", "0.1.0")
     @ma.resource("ui://widget", meta={"ui": {"csp": {"resourceDomains": []}}})   # mime defaults to the profile
     def widget() -> str: return HTML
@@ -1566,7 +1566,7 @@ def conformance():
     @m.tool
     def half(shape: str):
         return {"dict": {"text": "\ud83c"}, "str": "x\ud83c",
-                "result": micromcp.result([{"type": "text", "text": "\udff4"}])}[shape]
+                "result": halmcp.result([{"type": "text", "text": "\udff4"}])}[shape]
 
     @m.prompt
     def good() -> list:
@@ -1630,7 +1630,7 @@ def conformance():
         check(f"{label}: 400/-32600", (st, j["error"]["code"]), (400, -32600))
     st, j, _ = send(app, b"")
     check("an empty body: 400/-32700", (st, j["error"]["code"]), (400, -32700))
-    # Found by an outside review of a server built on micromcp (after 0.6.1):
+    # Found by an outside review of a server built on halmcp (after 0.6.1):
     # RFC 8259 leaves which of two equal keys wins to each parser, so a
     # gateway in front could read another call than the one this server ran.
     # A body that repeats a key in any object is a parse error.
@@ -1716,7 +1716,7 @@ def conformance():
     check("  and it is still not a 2026-07-28 method", send(app, raw, h)[0], 404)
 
     # An output schema with a rule this server cannot check is refused, not ignored.
-    from micromcp import parse_frontmatter, FrontmatterError
+    from halmcp import parse_frontmatter, FrontmatterError
     for kw, sub in [("not", {"not": {"const": 0}}), ("minProperties", {"minProperties": 1}),
                     ("propertyNames", {"propertyNames": {"maxLength": 1}}),
                     ("contains", {"contains": {"type": "string"}}),
@@ -1751,7 +1751,7 @@ def conformance():
         "type": "object", "title": "T", "description": "d", "x-note": 1,
         "properties": {"n": {"type": "integer", "default": 0, "examples": [1]}}, "required": ["n"]})
     check("annotations and checked keywords are still accepted", "ok" in m2.tools, True)
-    from micromcp import _check
+    from halmcp import _check
     check("a keyword beside anyOf applies too",
           _check({}, {"anyOf": [{"type": "object"}], "required": ["x"]}) is not None, True)
     check("  and a value that satisfies both passes",
@@ -1808,7 +1808,7 @@ def conformance():
 
     @m5.tool
     def boom() -> str:
-        raise micromcp.Error(-32099, "conflict", status=409)
+        raise halmcp.Error(-32099, "conflict", status=409)
 
     @m5.resource("r://{n}")
     def res(n: int) -> str:
@@ -1886,7 +1886,7 @@ def pool_slot():
     running, and the call was answered 503 "server busy"."""
     print("\n— a pool slot is free when its future resolves —")
     for outcome in ("a result", "an exception"):
-        pool, seen, ready = micromcp._Pool(1, "slot-test"), [], threading.Event()
+        pool, seen, ready = halmcp._Pool(1, "slot-test"), [], threading.Event()
 
         def work(fail=outcome == "an exception"):
             ready.wait(30)          # the callback is attached before the job ends
@@ -1905,7 +1905,7 @@ def pool_slot():
     # Found by the review of that fix (after 0.5.2): after shutdown() a job still running
     # freed a slot in the new generation (inflight -1), and its worker took
     # the new queue's jobs; a pool forked while busy was full forever.
-    pool, go = micromcp._Pool(1, "slot-test"), threading.Event()
+    pool, go = halmcp._Pool(1, "slot-test"), threading.Event()
     running = pool.submit(go.wait, 30)
     pool.shutdown()
     go.set()
@@ -1914,7 +1914,7 @@ def pool_slot():
     check("after shutdown() with a job running, the count ends at 0", pool.inflight, 0)
     pool.shutdown()
     if hasattr(os, "fork"):
-        pool, go = micromcp._Pool(1, "slot-test"), threading.Event()
+        pool, go = halmcp._Pool(1, "slot-test"), threading.Event()
         running = pool.submit(go.wait, 30)
         r, w = os.pipe()
         pid = os.fork()
@@ -1948,7 +1948,7 @@ def pool_slot():
 
         def __exit__(self, *exc):
             self.lock.release()
-    pool = micromcp._Pool(1, "race-test")
+    pool = halmcp._Pool(1, "race-test")
     pool._lock = Watched()
     stopped = threading.Event()
 
@@ -2098,7 +2098,7 @@ def _text(r):
 
 
 def _visits(value, schema):
-    from micromcp import _check
+    from halmcp import _check
     st = {}
     return _check(value, schema, stats=st), st["visits"], st["memo"]
 
@@ -2124,7 +2124,7 @@ def _dag_value(depth, width):
 
 def checker_work(pydantic):
     import tracemalloc
-    from micromcp import _check
+    from halmcp import _check
     g = _check.__globals__
 
     # anyOf between two mutually recursive objects (what pydantic publishes
@@ -2392,7 +2392,7 @@ def checker_patterns(pydantic):
 def checker_keywords():
     """Keywords whose meaning changed after 0.5.2, through a call: a tool with
     an input_schema= is checked by the same checker as every other."""
-    from micromcp import _check
+    from halmcp import _check
     sch = {"type": "object", "properties": {
         "u": {"type": "array", "uniqueItems": True},
         "c": {"const": [False, 2]},
@@ -2443,7 +2443,7 @@ def checker_keywords():
     # The verdict depended on the order of anyOf (a "nested too deeply"
     # found under a long chain was reused where the same value was reached
     # in fewer steps), and under oneOf a wrong failure became a wrong pass.
-    from micromcp import MAX_DEPTH
+    from halmcp import MAX_DEPTH
     defs = {"R": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R"}}]},
             "R2": {"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/$defs/R2"}}]}}
     chain = {"$ref": "#/$defs/R"}
@@ -2484,7 +2484,7 @@ def checker_keywords():
         def emit(self, record):
             self.records.append(record)
     cap = Capture()
-    logging.getLogger("micromcp").addHandler(cap)
+    logging.getLogger("halmcp").addHandler(cap)
     try:
         for T, go in _transports(m2):
             check(T + " a value 600 deep in a set, uniqueItems, const, enum: refused, never "
@@ -2497,7 +2497,7 @@ def checker_keywords():
                    "Invalid arguments for tool raw: c must be [[1]]",
                    "Invalid arguments for tool raw: e must be one of [[[1]]]"])
     finally:
-        logging.getLogger("micromcp").removeHandler(cap)
+        logging.getLogger("halmcp").removeHandler(cap)
     check("  and nothing is logged for them", [r.getMessage()[:60] for r in cap.records], [])
     deep = 0
     for _ in range(MAX_DEPTH + 1):
@@ -2519,7 +2519,7 @@ def checker_keywords():
                ("str < int", {"minLength": "3"}, "abc"),
                ("mixed keys", {"uniqueItems": True}, [{1: "a", "b": 2}, {1: "a", "b": 2}])]
     cap = Capture()
-    logging.getLogger("micromcp").addHandler(cap)
+    logging.getLogger("halmcp").addHandler(cap)
     try:
         for label, schema, value in hostile:
             try:
@@ -2530,7 +2530,7 @@ def checker_keywords():
             check(f"_check with a hostile schema ({label}) answers without raising", got,
                   "NoneType" if label in ("format {}", "OverflowError") else "str")
     finally:
-        logging.getLogger("micromcp").removeHandler(cap)
+        logging.getLogger("halmcp").removeHandler(cap)
     check("  what failed inside is logged in one line, never with a traceback",
           [(r.exc_info, "\n" in r.getMessage()) for r in cap.records],
           [(None, False)] * len(cap.records))
@@ -2538,7 +2538,7 @@ def checker_keywords():
 
 def checker_derived(pydantic):
     from typing import Optional
-    from micromcp import _check
+    from halmcp import _check
 
     # Two models' same-named inner classes in one derived output schema:
     # hoisting let the second replace the first.
@@ -2795,7 +2795,7 @@ def checker_derived(pydantic):
     # they cannot show which: a conversion that can check a member's schema
     # must start on the pool (a constrained member, and only that), or one
     # that goes over INLINE_WORK partway runs its constructors twice.
-    picked = {f"{label}_{tag}": micromcp._converts_by_check(
+    picked = {f"{label}_{tag}": halmcp._converts_by_check(
         {"x": list[(typing.Annotated[member, gt] if tag == "gt" else member) | float]})
         for label, member in members.items() for tag in ("bare", "gt")}
     check("a conversion starts on the pool when, and only when, a member has constraints",
@@ -2851,7 +2851,7 @@ def checker_derived(pydantic):
     # Registration missed a cycle with no value in between when its first
     # node had been reached through `properties`, and a chain of allOf
     # longer than the checker follows registered and refused every call.
-    from micromcp import MAX_DEPTH
+    from halmcp import MAX_DEPTH
     cyc = {"type": "object", "properties": {"a": {"$ref": "#/$defs/Y"}}, "$defs": {
         "Y": {"anyOf": [{"$ref": "#/$defs/Z"}, {"$ref": "#/$defs/V"}]},
         "Z": {"type": "object", "properties": {"p": {"$ref": "#/$defs/V"}}},
@@ -2890,7 +2890,7 @@ def checker_derived(pydantic):
 
 def checker_conversion(pydantic):
     from typing import Literal, Union
-    from micromcp import _check
+    from halmcp import _check
     g = _check.__globals__
 
     # Conversion re-checked every element of a Union (and derived a pydantic
@@ -3121,7 +3121,7 @@ def checker_annotated(pydantic):
     PositiveInt and the like); anything else is a TypeError at registration."""
     import annotated_types as at
     from typing import Annotated, NewType, Optional
-    from micromcp import _check
+    from halmcp import _check
 
     class MyFieldInfo(pydantic.fields.FieldInfo):
         pass

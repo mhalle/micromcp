@@ -2,7 +2,7 @@
 inside Starlette with no WSGI bridge. Driven by the official mcp SDK client.
 """
 import asyncio, json, socket, threading, time
-from micromcp import MCP, ASGIServer
+from halmcp import MCP, ASGIServer
 from _helpers import free_port
 
 mcp = MCP("demo", "0.1.0")

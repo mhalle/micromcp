@@ -1,5 +1,5 @@
 {
-  "name": "micromcp-bundled-ui",
+  "name": "halmcp-bundled-ui",
   "private": true,
   "type": "module",
   "scripts": { "build": "vite build" },

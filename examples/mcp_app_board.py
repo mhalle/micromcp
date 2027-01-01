@@ -23,8 +23,8 @@ from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
 
-from micromcp import MCP, Server
-from micromcp.apps import DEVHOST_HTML, Channel, Widget, fragment, tool_url
+from halmcp import MCP, Server
+from halmcp.apps import DEVHOST_HTML, Channel, Widget, fragment, tool_url
 
 HERE = Path(__file__).parent
 PORT = int(os.environ.get("PORT", "8774"))

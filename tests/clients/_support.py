@@ -20,7 +20,7 @@ FIXTURE = HERE / "fixture_server.py"
 
 # CI sets this: there a missing client or tool means the suite did not run,
 # which must not read as green.
-REQUIRE = os.environ.get("MICROMCP_REQUIRE") == "1"
+REQUIRE = os.environ.get("HALMCP_REQUIRE") == "1"
 
 OK = FAIL = 0
 PREFIX = ""
@@ -53,9 +53,9 @@ def tally():
 
 def skip(what):
     """A prerequisite is missing: exit 0 with a SKIP line, or 1 under
-    MICROMCP_REQUIRE=1."""
+    HALMCP_REQUIRE=1."""
     if REQUIRE:
-        print(f"FAIL  {what} (MICROMCP_REQUIRE=1: a missing prerequisite is a failure)",
+        print(f"FAIL  {what} (HALMCP_REQUIRE=1: a missing prerequisite is a failure)",
               flush=True)
         sys.exit(1)
     print(f"SKIP  {what}", flush=True)

@@ -6,7 +6,7 @@ import time
 
 from django.tasks import task
 
-from micromcp import MCP, DjangoTasks
+from halmcp import MCP, DjangoTasks
 
 mcp = MCP("django-live", "0.0.1")
 # Signs task IDs with SECRET_KEY (and verifies with SECRET_KEY_FALLBACKS).

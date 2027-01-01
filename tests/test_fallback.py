@@ -5,7 +5,7 @@ import io
 import json
 import sys
 
-from micromcp import MCP, META_CAPS, META_VER, PROTOCOL, ASGIServer, Server
+from halmcp import MCP, META_CAPS, META_VER, PROTOCOL, ASGIServer, Server
 
 OK = FAIL = 0
 
@@ -117,9 +117,9 @@ s, h, out = wsgi(app, "/mcp/", method="POST", body=RPC, headers=MCP_HDRS)
 check("... with a trailing slash too", s, 200)
 n = len(seen)
 s, h, out = wsgi(app, "/mcp/server-card")
-check("the Server Card stays micromcp's", (s, (j(out) or {}).get("name"), len(seen)), (200, "test.example/fb", n))
+check("the Server Card stays halmcp's", (s, (j(out) or {}).get("name"), len(seen)), (200, "test.example/fb", n))
 s, h, out = wsgi(app, "/.well-known/oauth-protected-resource/mcp")
-check("the RFC 9728 document stays micromcp's", (s, (j(out) or {}).get("resource"), len(seen)),
+check("the RFC 9728 document stays halmcp's", (s, (j(out) or {}).get("resource"), len(seen)),
       (200, META["resource"], n))
 s, h, out = wsgi(app, "/.well-known/something-else")
 check("another well-known path is the fallback's", (s, len(seen)), (200, n + 1))
@@ -167,14 +167,14 @@ import logging  # noqa: E402
 records = []
 handler = logging.Handler()
 handler.emit = records.append
-logging.getLogger("micromcp").addHandler(handler)
+logging.getLogger("halmcp").addHandler(handler)
 Server(mcp, path="/mcp", fallback=render)
 check("warned", any("allowed_hosts" in r.getMessage() for r in records), True)
 records.clear()
 Server(mcp, path="/mcp", fallback=render, allowed_hosts={"example.test"})
 Server(mcp, path="/mcp")
 check("not warned with allowed_hosts, or without a fallback", records, [])
-logging.getLogger("micromcp").removeHandler(handler)
+logging.getLogger("halmcp").removeHandler(handler)
 
 # ── ASGI ─────────────────────────────────────────────────────────────────────
 print("\nASGI routing")
@@ -219,7 +219,7 @@ async def run_asgi():
           (200, "ping"))
     n = len(calls)
     sent = await asgi(aapp, "/mcp/server-card")
-    check("the Server Card stays micromcp's", (sent[0]["status"], len(calls)), (200, n))
+    check("the Server Card stays halmcp's", (sent[0]["status"], len(calls)), (200, n))
     sent = await asgi(aapp, "/live", kind="websocket")
     check("a WebSocket on another path reaches the fallback",
           (sent[0]["type"], calls[-1]), ("websocket.accept", ("websocket", "/live")))
@@ -236,7 +236,7 @@ async def run_asgi():
         sent.append(msg["type"])
 
     await aapp({"type": "lifespan"}, receive, send)
-    check("the lifespan stays micromcp's", (sent, len(calls)),
+    check("the lifespan stays halmcp's", (sent, len(calls)),
           (["lifespan.startup.complete", "lifespan.shutdown.complete"], n))
 
     print("\nASGI allowed_hosts")

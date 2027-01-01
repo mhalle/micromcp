@@ -1,5 +1,5 @@
 """The OLD official Python client, `mcp` 1.x (the 2025 handshake era), against
-micromcp servers built with legacy="stateless", on uvicorn (ASGI) and
+halmcp servers built with legacy="stateless", on uvicorn (ASGI) and
 waitress (WSGI).
 
     python tests/clients/legacy_v1.py [--fresh]
@@ -7,11 +7,11 @@ waitress (WSGI).
 mcp 1.x cannot be installed beside mcp 2.x, so the client runs in its own
 virtual environment, which this file builds with `uv` the first time (into
 tests/clients/.cache/, git-ignored; --fresh rebuilds it). The servers run in
-the interpreter that runs this file, which needs micromcp, uvicorn, and
+the interpreter that runs this file, which needs halmcp, uvicorn, and
 waitress; the checks themselves are in legacy_v1_client.py.
 
 Needs `uv` on PATH, and the network for the first build. Without either the
-suite SKIPs; MICROMCP_REQUIRE=1 makes that a failure.
+suite SKIPs; HALMCP_REQUIRE=1 makes that a failure.
 """
 import argparse
 import os
@@ -40,7 +40,7 @@ def ensure_env(uv, fresh):
     """The isolated client environment, built once. Built beside its final
     place and renamed into it, so an interrupted build is never mistaken for
     a finished one."""
-    ready = ENV_DIR / ".micromcp-ready"
+    ready = ENV_DIR / ".halmcp-ready"
     if fresh and ENV_DIR.exists():
         shutil.rmtree(ENV_DIR)
     if ready.exists() and env_python(ENV_DIR).exists():
@@ -66,7 +66,7 @@ def ensure_env(uv, fresh):
             shutil.rmtree(tmp, ignore_errors=True)
             skip(f"legacy_v1: could not build the mcp {MCP_V1} environment (no network?): "
                  f"{' '.join(cmd[:3])} said: {(p.stderr or p.stdout).strip()[-800:]}")
-    (tmp / ".micromcp-ready").write_text(f"mcp=={MCP_V1}\n")
+    (tmp / ".halmcp-ready").write_text(f"mcp=={MCP_V1}\n")
     try:
         tmp.rename(ENV_DIR)
     except OSError:              # another run finished first; use its environment

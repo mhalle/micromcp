@@ -1,4 +1,4 @@
-"""The micromcp.django test site (tests/live/django_app_site) on Modal, for
+"""The halmcp.django test site (tests/live/django_app_site) on Modal, for
 checking a hosted MCP client, such as a Claude.ai connector, against it: the
 site, django-oauth-toolkit as its authorization server, and `manage.py
 db_worker` beside it, in one container.
@@ -7,7 +7,7 @@ db_worker` beside it, in one container.
                                                  # test passwords into a git-ignored file
                                                  # and stores them as a Modal Secret
     modal deploy examples/django_app_modal.py    # prints the public URL; the endpoint is <URL>/mcp
-    modal app stop micromcp-django-test          # when the check is done
+    modal app stop halmcp-django-test          # when the check is done
 
 A throwaway: the database is a SQLite file on the container's own disk, so
 registered clients, tokens, and queued jobs last as long as the container
@@ -22,13 +22,13 @@ import sys
 
 import modal
 
-APP = "micromcp-django-test"
+APP = "halmcp-django-test"
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SECRETS_FILE = pathlib.Path(__file__).with_name(".django_app_modal.json")
 
 image = (modal.Image.debian_slim(python_version="3.13")
          .pip_install("django>=6.0,<7", "django-tasks-db", "django-oauth-toolkit>=3.4")
-         .add_local_dir(REPO / "src" / "micromcp", "/root/lib/micromcp")
+         .add_local_dir(REPO / "src" / "halmcp", "/root/lib/halmcp")
          .add_local_dir(REPO / "tests" / "live" / "django_app_site", "/root/site"))
 app = modal.App(APP)
 

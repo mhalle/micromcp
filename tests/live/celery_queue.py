@@ -1,5 +1,5 @@
 """CeleryTasks against real processes: uvicorn with two web processes serving
-micromcp, and a separate `celery worker` process doing the work, sharing a
+halmcp, and a separate `celery worker` process doing the work, sharing a
 file-based broker and result backend (celery_app/jobs.py), so no Redis or
 RabbitMQ is needed. Covers what docs/design/tasks.md 13.5 promises of a real
 deployment: a handle at once with no worker up, readable from every web
@@ -10,7 +10,7 @@ processes; inline results for a client without the extension; forged IDs and
 bad arguments refused.
 
 Run: python tests/live/celery_queue.py [--keep]
-Needs celery, uvicorn, and httpx; skips without them (MICROMCP_REQUIRE=1
+Needs celery, uvicorn, and httpx; skips without them (HALMCP_REQUIRE=1
 makes that a failure). Takes about 20 seconds.
 Verified with Python 3.12.14, celery 5.7.0 (kombu 5.7.0), uvicorn 0.53.0 and
 0.55.0, httpx 0.28.1 and 0.29.0."""

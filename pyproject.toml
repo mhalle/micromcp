@@ -3,14 +3,14 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "micromcp"
+name = "halmcp"
 dynamic = ["version"]
 description = "A minimum-viable, dependency-free MCP server for the stateless 2026-07-28 protocol revision (WSGI and ASGI)."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
-authors = [{ name = "the micromcp authors" }]
+authors = [{ name = "the halmcp authors" }]
 keywords = ["mcp", "model-context-protocol", "wsgi", "asgi", "server"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -28,8 +28,8 @@ dependencies = []
 
 [project.optional-dependencies]
 django = ["django>=5.2"]               # 5.2 LTS: the oldest Django still supported
-celery = ["celery>=5.3"]            # micromcp.contrib.celery: CeleryTasks (experimental)
-oauth = ["PyJWT[crypto]>=2.14"]      # micromcp.contrib.oauth: JWT signatures (2.x security fixes)
+celery = ["celery>=5.3"]            # halmcp.contrib.celery: CeleryTasks (experimental)
+oauth = ["PyJWT[crypto]>=2.14"]      # halmcp.contrib.oauth: JWT signatures (2.x security fixes)
 
 # Test dependencies are a PEP 735 group, not a published extra: they resolve to
 # ~100 packages, which has no place in the metadata of a zero-dependency library.
@@ -69,17 +69,17 @@ live = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mhalle/micromcp"
-Changelog = "https://github.com/mhalle/micromcp/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/mhalle/halmcp"
+Changelog = "https://github.com/mhalle/halmcp/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
-path = "src/micromcp/__init__.py"
+path = "src/halmcp/__init__.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/micromcp", "tests", "tools", "docs", "examples", ".github", "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "NOTICE"]
+include = ["src/halmcp", "tests", "tools", "docs", "examples", ".github", "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE", "NOTICE"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/micromcp"]
+packages = ["src/halmcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

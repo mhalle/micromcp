@@ -1,5 +1,5 @@
 """OAuth end to end with the official mcp SDK client: an ASGIServer using
-micromcp.contrib.oauth, served by uvicorn, and a local fake authorization
+halmcp.contrib.oauth, served by uvicorn, and a local fake authorization
 server that registers clients, takes the user's consent, and issues tokens.
 Sign-in from a 401; 403 step-up through a guard, through check() in a
 streaming tool, and through two guards in one step; the 2025 (legacy) mode;
@@ -18,8 +18,8 @@ try:
     from mcp.client.auth import OAuthClientProvider
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.auth import AuthorizationCodeResult, OAuthClientMetadata, OAuthToken
-    from micromcp import MCP, ASGIServer, Context, Principal
-    from micromcp.contrib.oauth import OAuth
+    from halmcp import MCP, ASGIServer, Context, Principal
+    from halmcp.contrib.oauth import OAuth
 except ModuleNotFoundError as exc:
     print(f"skip: needs {exc.name} (the single-file bundle carries only the core)")
     sys.exit(0)
@@ -197,7 +197,7 @@ def client(url, provider, mode="auto", tokens=None, redirected=None):
         return AuthorizationCodeResult(code=box["code"], state=box["state"])
 
     metadata = OAuthClientMetadata(redirect_uris=["http://localhost:9/cb"],
-                                   client_name="micromcp tests", grant_types=["authorization_code"],
+                                   client_name="halmcp tests", grant_types=["authorization_code"],
                                    response_types=["code"], token_endpoint_auth_method="none")
     oauth = OAuthClientProvider(server_url=url, client_metadata=metadata, storage=storage,
                                 redirect_handler=redirect, callback_handler=callback)

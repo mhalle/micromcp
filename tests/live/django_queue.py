@@ -1,6 +1,6 @@
 """DjangoTasks against real processes, in both of the ways a Django user would
-deploy it: micromcp mounted in a Django site (django_site/urls.py) under
-gunicorn with three workers, and micromcp served by uvicorn directly with
+deploy it: halmcp mounted in a Django site (django_site/urls.py) under
+gunicorn with three workers, and halmcp served by uvicorn directly with
 Django only configured (django_site/standalone.py) under two workers. In each,
 the queue is Django 6.0's Tasks framework with django-tasks-db on SQLite, and
 `manage.py db_worker` runs as a separate process. Covers what
@@ -13,7 +13,7 @@ client without the extension; forged IDs and bad arguments refused.
 
 Run: python tests/live/django_queue.py [--keep]
 Needs Django 6.0 or later, django-tasks-db, gunicorn, uvicorn, and httpx;
-skips without them (MICROMCP_REQUIRE=1 makes that a failure). Takes about
+skips without them (HALMCP_REQUIRE=1 makes that a failure). Takes about
 15 seconds.
 Verified with Python 3.12.14, Django 6.1.3, django-tasks-db 0.13.0,
 gunicorn 27.0.1, uvicorn 0.55.0, httpx 0.29.0."""
@@ -127,11 +127,11 @@ def arrangement(live, name, title, workers, web_command, path):
 
 
 with Live("django") as live:
-    arrangement(live, "site", "micromcp in a Django site, gunicorn with 3 workers", 3,
+    arrangement(live, "site", "halmcp in a Django site, gunicorn with 3 workers", 3,
                 lambda port: ["-m", "gunicorn", "-w", "3", "-b", f"127.0.0.1:{port}", "--log-level", "warning",
                               "wsgi:application"],
                 "mcp")
-    arrangement(live, "standalone", "micromcp served by uvicorn, Django only configured, 2 workers", 2,
+    arrangement(live, "standalone", "halmcp served by uvicorn, Django only configured, 2 workers", 2,
                 lambda port: ["-m", "uvicorn", "standalone:app", "--host", "127.0.0.1", "--port", str(port),
                               "--workers", "2", "--log-level", "warning"],
                 "")

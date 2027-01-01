@@ -1,6 +1,6 @@
 """Conformance harness using only mcp-types (MIT, 6 packages).
 
-Drives micromcp in-process over WSGI — no sockets, no client library — and
+Drives halmcp in-process over WSGI — no sockets, no client library — and
 validates every result against the STRICT per-version wire surface. This is
 the check that catches results which parse loosely but are rejected by a real
 client: notably a result missing resultType / ttlMs / cacheScope.
@@ -8,7 +8,7 @@ client: notably a result missing resultType / ttlMs / cacheScope.
 import io, json
 from mcp_types.methods import (validate_server_result, validate_client_request,
                                parse_server_notification)
-from micromcp import MCP, Server, PROTOCOL, META_VER, META_CAPS
+from halmcp import MCP, Server, PROTOCOL, META_VER, META_CAPS
 
 # Every optional identity field and icon is set, and the server declares an
 # extension and serves a skill, so the strict schema checks serverInfo, each

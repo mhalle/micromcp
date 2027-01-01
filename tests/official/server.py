@@ -3,7 +3,7 @@
 The suite (modelcontextprotocol/conformance) calls tools, resources, and
 prompts by fixed names, the ones its reference everything-server.ts and its
 scenario sources define. This server provides each of them, written against
-micromcp's public API the way a user would write them, so a failure here is a
+halmcp's public API the way a user would write them, so a failure here is a
 failure a user would see too. run.py starts it; to poke at it by hand:
 
     python tests/official/server.py --port 3001 --transport asgi|wsgi
@@ -17,8 +17,8 @@ import json
 import logging
 import sys
 
-import micromcp
-from micromcp import (MCP, ASGIServer, CannotAsk, Context, Error, MemoryTaskStore, Server,
+import halmcp
+from halmcp import (MCP, ASGIServer, CannotAsk, Context, Error, MemoryTaskStore, Server,
                       audio_content, embedded_resource, image_content, input_request, question,
                       result, text_content)
 
@@ -33,32 +33,32 @@ mcp = MCP("mcp-conformance-test-server", version="1.0.0")
 
 # ----- content tools: tools-list, tools-call-* (everything-server.ts) -----
 @mcp.tool
-def test_simple_text() -> micromcp.Result:
+def test_simple_text() -> halmcp.Result:
     """Tests simple text content response"""
     return result([text_content("This is a simple text response for testing.")])
 
 
 @mcp.tool
-def test_image_content() -> micromcp.Result:
+def test_image_content() -> halmcp.Result:
     """Tests image content response"""
     return result([image_content(IMG, "image/png")])
 
 
 @mcp.tool
-def test_audio_content() -> micromcp.Result:
+def test_audio_content() -> halmcp.Result:
     """Tests audio content response"""
     return result([audio_content(WAV, "audio/wav")])
 
 
 @mcp.tool
-def test_embedded_resource() -> micromcp.Result:
+def test_embedded_resource() -> halmcp.Result:
     """Tests embedded resource content response"""
     return result([embedded_resource("test://embedded-resource", mime_type="text/plain",
                                      text="This is an embedded resource content.")])
 
 
 @mcp.tool
-def test_multiple_content_types() -> micromcp.Result:
+def test_multiple_content_types() -> halmcp.Result:
     """Tests response with multiple content types (text, image, resource)"""
     return result([
         text_content("Multiple content types test:"),
@@ -95,7 +95,7 @@ def test_error_handling() -> str:
 
 # ----- json-schema-2020-12 (SEP-1613) -----
 # The scenario checks that a 2020-12 schema ($defs, $anchor, if/then/else,
-# additionalProperties) reaches the client untouched. micromcp builds a tool's
+# additionalProperties) reaches the client untouched. halmcp builds a tool's
 # schema from its signature and has no parameter for a hand-written one, so
 # this fixture replaces the published schema in the registry after
 # registration; the signature still accepts every property it names.
@@ -166,7 +166,7 @@ async def test_streaming_elicitation(ctx: Context) -> str:
 
 # ----- tasks-* extension scenarios (src/scenarios/server/tasks/*.ts) -----
 @mcp.tool
-def greet(name: str) -> micromcp.Result:
+def greet(name: str) -> halmcp.Result:
     """Sync-only greeting."""
     return result([text_content(f"Hello, {name}!")])
 
@@ -215,7 +215,7 @@ async def multi_input(ctx: Context) -> str:
 
 
 # tasks-mrtr-input and tasks-mrtr-composition. The latter wants the question
-# asked inline (MRTR) before the task exists; micromcp asks through the task
+# asked inline (MRTR) before the task exists; halmcp asks through the task
 # instead, by design (docs/design/ask.md section 4), so that one is a baseline
 # failure.
 @mcp.tool(task="required")
@@ -292,7 +292,7 @@ async def test_input_required_result_multi_round(ctx: Context) -> str:
 
 @mcp.tool
 async def test_input_required_result_tampered_state(ctx: Context) -> str:
-    """Asks for confirmation; micromcp signs requestState, so a tampered one
+    """Asks for confirmation; halmcp signs requestState, so a tampered one
     is refused before this runs."""
     answer = await ctx.ask("Please confirm", {"ok": bool}, key="confirm")
     return f"confirmed={answer.get('ok')}"
@@ -416,9 +416,9 @@ def build(transport: str, port: int):
         tasks=MemoryTaskStore(), task_poll=0.1,
         # Signs requestState for the input-required-result-* scenarios. A
         # fresh secret per start is right here: this server is one process.
-        secret=micromcp.new_secret(),
+        secret=halmcp.new_secret(),
         # dns-rebinding-protection wants a foreign Host or Origin refused, and
-        # micromcp checks them only when told which ones are allowed.
+        # halmcp checks them only when told which ones are allowed.
         allowed_hosts=hosts, allowed_origins=origins, path="/mcp")
     if transport == "asgi":
         return ASGIServer(mcp, **common)
@@ -431,7 +431,7 @@ def main():
     ap.add_argument("--transport", choices=["asgi", "wsgi"], default="asgi")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
-    print(f"micromcp from {micromcp.__file__}", file=sys.stderr, flush=True)
+    print(f"halmcp from {halmcp.__file__}", file=sys.stderr, flush=True)
     app = build(a.transport, a.port)
     if a.transport == "asgi":
         import uvicorn

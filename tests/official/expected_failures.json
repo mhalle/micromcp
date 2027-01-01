@@ -15,7 +15,7 @@
     },
     "http-custom-header-server-validation": {
       "transports": ["asgi", "wsgi"],
-      "reason": "no tool publishes the optional x-mcp-header annotation (micromcp refuses it at registration), so the suite reports every check as not testable",
+      "reason": "no tool publishes the optional x-mcp-header annotation (halmcp refuses it at registration), so the suite reports every check as not testable",
       "documented": "CHANGELOG.md, Unreleased, Conformance (an input schema carrying x-mcp-header is refused at registration)",
       "checks": [
         "sep-2243-server-no-xmcp-tool",

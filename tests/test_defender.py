@@ -2,7 +2,7 @@
 
 Two groups, same `check()` style as test_hardening.py:
 
-  U1-U10  pin defenses that exist in micromcp.py today but whose removal left
+  U1-U10  pin defenses that exist in halmcp.py today but whose removal left
           the 171-check suite green in the mutation run (untested defenses).
           These PASS on the current code and FAIL on the corresponding mutant.
   N1-N9   pin invariants that the current code does NOT hold (fail-open paths
@@ -14,8 +14,8 @@ No fixed ports: everything is in-process except N9 (gunicorn), which picks a
 free ephemeral port.
 """
 import asyncio, io, json, logging, os, socket, subprocess, sys, time, types
-import micromcp
-from micromcp import MCP, Server, ASGIServer, Context, Principal, PROTOCOL, META_VER, META_CAPS
+import halmcp
+from halmcp import MCP, Server, ASGIServer, Context, Principal, PROTOCOL, META_VER, META_CAPS
 
 OK = FAIL = 0
 def check(label, got, want):
@@ -115,7 +115,7 @@ class LogCapture(logging.Handler):
 # U: untested defenses (present today; mutation run showed no check pins them)
 # ═══════════════════════════════════════════════════════════════════════════
 def untested_defenses():
-    logcap = LogCapture(); micromcp.log.addHandler(logcap)
+    logcap = LogCapture(); halmcp.log.addHandler(logcap)
     m = MCP("u")
     SECRET = "ldap://svc:hunter2@ldap.internal"
 
@@ -274,7 +274,7 @@ def untested_defenses():
     check("no id -> 202, handler did not run", (s, r, RAN), (202, None, []))
     s, r, _ = wsgi(srv, "tools/call", {"name": "side_effect", "arguments": {}})
     check("same call with an id -> handler ran once", (s, RAN), (200, [1]))
-    micromcp.log.removeHandler(logcap)
+    halmcp.log.removeHandler(logcap)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -284,7 +284,7 @@ _TC_SRC = '''
 from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Union, Optional
 if TYPE_CHECKING:
-    from micromcp import Principal, Context
+    from halmcp import Principal, Context
 def ann(street: str, who: Annotated[Principal, "doc"]) -> dict: return {"who": who}
 def uni(street: str, who: Union[Principal, None] = None) -> dict: return {"who": who}
 def mix(street: str, who: Union[Principal, int]) -> dict: return {"who": who}
@@ -341,15 +341,15 @@ def new_invariants():
     check("method missing -> 400/-32600", (s, r["error"]["code"]), (400, -32600))
 
     print("— N5 _check fails closed on schema constructs it does not implement —")
-    check("an unresolvable $ref is a problem, not a pass", micromcp._check({"z": 1}, {"$ref": "#/definitions/X"}) is None, False)
+    check("an unresolvable $ref is a problem, not a pass", halmcp._check({"z": 1}, {"$ref": "#/definitions/X"}) is None, False)
     # A type list was a problem on every call until the 2026-12 review, which
     # made it supported: `_check` now applies it.
     try:
-        got = (micromcp._check("s", {"type": ["string", "null"]}), micromcp._check(5, {"type": ["string", "null"]}) is None)
+        got = (halmcp._check("s", {"type": ["string", "null"]}), halmcp._check(5, {"type": ["string", "null"]}) is None)
     except Exception as e:
         got = f"raises {type(e).__name__}"
     check("type given as a list is applied, not an exception or a vacuous pass", got, (None, False))
-    check("unknown type name is a problem, not a pass", micromcp._check(5, {"type": "strng"}) is None, False)
+    check("unknown type name is a problem, not a pass", halmcp._check(5, {"type": "strng"}) is None, False)
     # Since the 2026-12 review an output_schema `_check` could not apply is
     # refused at registration rather than failing every call.
     try:
@@ -421,7 +421,7 @@ def new_invariants():
     check("port is free before gunicorn starts", listening(), False)
     p = subprocess.Popen([sys.executable, "-m", "gunicorn", "--preload", "-b", f"127.0.0.1:{port}", "-w", "2", "--timeout", "10",
                           "--log-level", "error", "test_defender:_gunicorn_app"],
-                         env={**os.environ, "MICROMCP_WARMUP": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         env={**os.environ, "HALMCP_WARMUP": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                          cwd=os.path.dirname(os.path.abspath(__file__)), start_new_session=True)   # own process group
     try:
         end = time.time() + 20
@@ -450,7 +450,7 @@ _gm = MCP("gun")
 def add(a: int, b: int) -> dict:
     return {"sum": a + b}
 _gunicorn_app = Server(_gm, authenticate=lambda h: {"sub": "x"})
-if os.environ.get("MICROMCP_WARMUP"):
+if os.environ.get("HALMCP_WARMUP"):
     wsgi(_gunicorn_app, "tools/call", {"name": "add", "arguments": {"a": 1, "b": 1}})
     _WARM_PID = os.getpid()
 

@@ -7,7 +7,7 @@ import io
 import json
 import sys
 
-from micromcp import (MCP, META_CAPS, META_VER, PROTOCOL, Server, audio_content,
+from halmcp import (MCP, META_CAPS, META_VER, PROTOCOL, Server, audio_content,
                       embedded_resource, image_content, resource_link, result, text_content)
 
 OK = FAIL = 0
@@ -194,7 +194,7 @@ else:
 
 print("\nNovember review: a Result controls content, not the protocol fields")
 import datetime as _dt  # noqa: E402
-from micromcp import Result  # noqa: E402
+from halmcp import Result  # noqa: E402
 
 rmcp = MCP("result-review")
 BAD = {

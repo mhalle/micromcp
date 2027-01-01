@@ -16,8 +16,8 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
-from micromcp import MCP, Server
-from micromcp.apps import DEVHOST_HTML, Channel, Widget
+from halmcp import MCP, Server
+from halmcp.apps import DEVHOST_HTML, Channel, Widget
 
 PORT = int(os.environ.get("PORT", "8773"))
 ORIGIN = f"http://127.0.0.1:{PORT}"

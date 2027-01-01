@@ -16,7 +16,7 @@ import time
 from celery import Celery
 from celery.backends.filesystem import FilesystemBackend
 
-from micromcp import MCP, CeleryTasks
+from halmcp import MCP, CeleryTasks
 
 SPOOL = pathlib.Path(os.environ["CELERY_SPOOL"])
 for sub in ("queue", "control", "results"):
@@ -55,7 +55,7 @@ app.conf.broker_transport_options = {
 }
 app.conf.broker_connection_retry_on_startup = True
 # Without this a job reads "queued" until it finishes: Celery records STARTED
-# only when asked to, and STARTED is what micromcp reports as "running".
+# only when asked to, and STARTED is what halmcp reports as "running".
 app.conf.task_track_started = True
 # Take one job at a time, so a job waiting behind a busy worker is still in
 # the broker, where a revoke drops it, rather than reserved by the worker.

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 # From the top level, so the suite runs against the single-file bundle too.
-from micromcp import (DIRECTORY_MIME, MCP, META_CAPS, META_VER, PROTOCOL, SKILLS_EXT,
+from halmcp import (DIRECTORY_MIME, MCP, META_CAPS, META_VER, PROTOCOL, SKILLS_EXT,
                       FrontmatterError, Server, parse_frontmatter)
 
 OK = FAIL = 0

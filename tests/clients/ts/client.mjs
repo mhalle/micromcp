@@ -1,5 +1,5 @@
 // The official TypeScript Tasks client (@modelcontextprotocol/ext-tasks) against
-// micromcp's in-process tasks; run through ../ts_tasks.py, which installs the
+// halmcp's in-process tasks; run through ../ts_tasks.py, which installs the
 // pinned packages and starts the servers ("tasks" app of fixture_server.py).
 //
 //     node client.mjs LABEL=URL [LABEL=URL ...]

@@ -1,6 +1,6 @@
 # Security
 
-micromcp is a small server that sits between a language model and your code.
+halmcp is a small server that sits between a language model and your code.
 Its trust boundaries are: the HTTP client, the validation ladder,
 `authenticate`, per-entry guards, argument validation and conversion, the
 handler, result serialization, and the SSE stream. `test_hardening.py` and

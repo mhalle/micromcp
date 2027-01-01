@@ -1,5 +1,5 @@
 """The official `mcp` 2.x client and FastMCP's client (with fastmcp-tasks)
-against micromcp servers on both transports: uvicorn (ASGI) and waitress
+against halmcp servers on both transports: uvicorn (ASGI) and waitress
 (WSGI), each plain and with legacy="stateless", plus a pair started with
 max_tasks=2 and task_timeout=2.
 
@@ -10,9 +10,9 @@ task support on for the whole process, and one group must run without it);
 the groups are in _mcp_sdk_checks.py and _fastmcp_checks.py, the servers in
 fixture_server.py.
 
-Prerequisites, beyond micromcp: uvicorn, waitress, and the clients pinned
+Prerequisites, beyond halmcp: uvicorn, waitress, and the clients pinned
 below. Without `mcp` 2.x the suite SKIPs; without fastmcp/fastmcp-tasks it
-runs the mcp groups and SKIPs the FastMCP ones. MICROMCP_REQUIRE=1 turns
+runs the mcp groups and SKIPs the FastMCP ones. HALMCP_REQUIRE=1 turns
 either skip, and a version that differs from a pin, into a failure.
 """
 import argparse
@@ -127,7 +127,7 @@ def main():
         what = ("FastMCP client groups: missing "
                 + ", ".join(missing_modules("fastmcp", "fastmcp_tasks")))
         if REQUIRE:
-            check(f"{what} (MICROMCP_REQUIRE=1)", "missing", "installed")
+            check(f"{what} (HALMCP_REQUIRE=1)", "missing", "installed")
         else:
             print(f"SKIP  {what}; running the mcp client groups only")
             skipped = 1

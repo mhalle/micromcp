@@ -14,8 +14,8 @@ constraints are published and enforced, JSON types are not coerced, the
 guard is the tool's access rule, and the HTTP API answers from the same
 function. Every check runs under both of Django's handlers.
 
-Skips (exit 0, with the reason): Django missing or older than 5.2; micromcp
-being the one-file bundle (no `micromcp.django`); django-ninja missing or
+Skips (exit 0, with the reason): Django missing or older than 5.2; halmcp
+being the one-file bundle (no `halmcp.django`); django-ninja missing or
 older than 1.6 (`pip install -e . --group test` installs it).
 """
 import asyncio
@@ -38,14 +38,14 @@ except ImportError:
     print("  SKIP  django is not installed")
     sys.exit(0)
 if django.VERSION < (5, 2):
-    print(f"  SKIP  micromcp.django needs Django 5.2+; found {django.get_version()}")
+    print(f"  SKIP  halmcp.django needs Django 5.2+; found {django.get_version()}")
     sys.exit(0)
 
-import micromcp
+import halmcp
 
-if not hasattr(micromcp, "__path__"):
-    # The single-file bundle carries only the core: micromcp.django is not in it.
-    print("  SKIP  micromcp.django is not part of the single-file bundle")
+if not hasattr(halmcp, "__path__"):
+    # The single-file bundle carries only the core: halmcp.django is not in it.
+    print("  SKIP  halmcp.django is not part of the single-file bundle")
     sys.exit(0)
 if importlib.util.find_spec("ninja") is None:
     print("  SKIP  django-ninja is not installed: the Ninja section of "
@@ -56,7 +56,7 @@ if tuple(int(p) for p in re.findall(r"\d+", NINJA_VERSION)[:2]) < (1, 6):
     print(f"  SKIP  the section needs django-ninja 1.6+; found {NINJA_VERSION}")
     sys.exit(0)
 
-from micromcp import META_CAPS, META_VER, PROTOCOL
+from halmcp import META_CAPS, META_VER, PROTOCOL
 
 HERE = pathlib.Path(__file__).resolve()
 DOC = HERE.parent.parent / "docs" / "django.md"
@@ -87,7 +87,7 @@ def block(first_line):
     return found[0]
 
 
-TMP = tempfile.mkdtemp(prefix="micromcp-django-ninja-tools-")
+TMP = tempfile.mkdtemp(prefix="halmcp-django-ninja-tools-")
 sys.path.insert(0, TMP)
 
 
@@ -117,7 +117,7 @@ from django.urls import include, path
 
 from shop.api import api
 
-urlpatterns = [path("api/", api.urls), path("", include("micromcp.django.urls"))]
+urlpatterns = [path("api/", api.urls), path("", include("halmcp.django.urls"))]
 ''')
 
 from django.conf import settings
@@ -129,13 +129,13 @@ settings.configure(
     USE_TZ=True,
     ROOT_URLCONF="mysite.urls",
     INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes",
-                    "django.contrib.sessions", "shop", "micromcp.django"],
+                    "django.contrib.sessions", "shop", "halmcp.django"],
     MIDDLEWARE=["django.contrib.sessions.middleware.SessionMiddleware",
                 "django.contrib.auth.middleware.AuthenticationMiddleware"],
     DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
                            "NAME": os.path.join(TMP, "db.sqlite3")}},
     DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
-    MICROMCP={"MCP": {"name": "shop", "version": "1.0.0"}},
+    HALMCP={"MCP": {"name": "shop", "version": "1.0.0"}},
 )
 django.setup()
 

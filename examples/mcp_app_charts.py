@@ -17,8 +17,8 @@ from socketserver import ThreadingMixIn
 from typing import Literal
 from wsgiref.simple_server import WSGIServer, make_server
 
-from micromcp import MCP, Server
-from micromcp.apps import DEVHOST_HTML, Channel, Widget
+from halmcp import MCP, Server
+from halmcp.apps import DEVHOST_HTML, Channel, Widget
 
 HERE = pathlib.Path(__file__).resolve().parent
 PORT = int(os.environ.get("PORT", "8775"))

@@ -11,7 +11,7 @@ user's own Redis or Postgres store.
 """
 import threading
 
-from micromcp import TaskRecord, TaskStore
+from halmcp import TaskRecord, TaskStore
 
 T0 = 1000.0       # creation time used throughout
 EXP = 2000.0      # default expiry of a record made by `rec`
